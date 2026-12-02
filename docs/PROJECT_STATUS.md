@@ -12,11 +12,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Windows development tools | Inspected | See dated toolchain below |
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
-| POC-02–09 | Not started | Roadmap/prompt files |
+| POC-02/03 | Implemented and automated-verified | Owner Windows Chrome verification and review pending. See experiments/poc-02-03/RESULTS.md. |
+| POC-04–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Owner review of the POC-01 closure and separate approval of POC-02/03.
+Owner review and regular Windows Chrome verification of POC-02/03. POC-04/07 awaits separate approval.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -71,3 +72,10 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - The owner verified the production build and reload in regular Windows Chrome on the server-generated fixture URL, with successful and repeatable downloads, all three expected warnings, and no unexpected extension errors. Capture was rejected on ChatGPT and on the fixture URL with `#other`, with no file produced during rejection. Removing `#other` restored export. The exact server-generated URL also resolved a stale port and a query-parameter HTTP 404.
 - ChatGPT independently compared two owner-uploaded synthetic exports. Both matched the expected 571-byte UTF-8 output exactly. The filenames, shared SHA-256, warning details and Chrome version caveat are in the [experiment results](../experiments/poc-01/RESULTS.md).
 - The fixture portions of AC-04, AC-10, AC-14 and AC-17 passed. Node.js 24 LTS remains untested. The UDM is provisional. Renderer compatibility, complex HTML, semantic equations, dynamic capture and virtualized conversations need further verification. The route and marker restrict experiment scope. Full V1 release gates remain open.
+
+## POC-02/03 evidence — 2026-12-02
+
+- M0 fixture portions of AC-01, AC-02, AC-03, AC-09 and AC-18. The production toolbar launched a dedicated capture tab with bounded in-memory work, progress, cancellation and local report inspection. ADRs 028–031 record the approved prototype decisions.
+- The complete fixture captured 12/12 IDs in order, with exact roles and supported text, 100% fixture recall and precision, no duplicate output IDs, and no missing, extra or inactive-branch records. Delayed loading, slot recycling, final streaming text, safe expansion and zero trap activations were observed. The monitored requests were the three expected localhost fixture resources. MV3 still declares activeTab and scripting only.
+- Automated evidence includes 14 passing Vitest and 14 passing Playwright tests, including the prior static export. Separate cases checked missing and unknown coverage, ordering conflict, step and stream limits, toolbar reopen and job exclusion, cancellation, source navigation and loss, and scroll restoration when the original document remained available.
+- Owner Windows Chrome verification is pending. The [experiment results](../experiments/poc-02-03/RESULTS.md) record exact test evidence, local fixture commands and prototype limits. Node.js 24 LTS remains untested. The UDM and capture budgets remain provisional, and full V1 release gates remain open.

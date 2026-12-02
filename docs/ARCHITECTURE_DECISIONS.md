@@ -54,3 +54,12 @@ Future ADR entries: ID/date/status, context, alternatives, decision, rationale, 
 | 025 | Use activeTab and scripting only, with a user-invoked isolated top-frame injection. Test native Blob download first. | Chrome grants temporary tab access through its extension action. The popup reports a download request and warnings. Chrome provides the download completion evidence. |
 | 026 | Keep bounded experimental data in memory. Defer production IndexedDB to M1. | Capture, validation and conversion occur within one popup operation. The Blob URL is revoked after the download handoff window or on popup teardown. |
 | 027 | Apply the existing standing approval for reviewed, locally tested, in-scope commits and pushes to the approved origin/main. | AGENTS.md defines the workflow. Existing approval boundaries for other actions still apply. |
+
+## POC-02/03 experiment decisions (2026-12-02)
+
+| ADR | Owner-approved decision | Scope and trade-off |
+|---|---|---|
+| 028 | Combine MutationObserver with bounded sampling, loading and streaming signals, and explicit edge evidence. | The fixture acknowledges a rendered scroll position. Timings are experimental. A quiet DOM or physical edge alone leaves coverage uncertain. |
+| 029 | Merge overlapping windows by stable message identity and ordinal in a bounded bidirectional traversal. | The report records duplicate observations, recycled slots, gaps and contradictions. Known-complete coverage requires both authoritative edges and the expected IDs in order. |
+| 030 | Hand off the user-initiated capture to a dedicated extension progress tab. Keep one active job, cancellation and bounded state in memory. | Web Locks serialize jobs. Chromium document IDs scope isolated operations. The prototype restores available scroll offsets on reported terminal paths. Production persistence and restart recovery are deferred to M1. |
+| 031 | Keep the existing activeTab and scripting grants and existing dependencies. Exercise static export and dynamic capture against production builds. | Captures and inspectable reports are local. The fixtures are development tooling. |

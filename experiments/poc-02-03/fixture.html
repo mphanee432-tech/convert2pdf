@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>GPT to PDF synthetic conversation</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/poc-02-03/fixture.css" />
+    <script type="module" src="/poc-02-03/fixture.mjs"></script>
+  </head>
+  <body>
+    <main
+      data-conversation-fixture="v1"
+      data-conversation="synthetic-v1"
+      data-branch="active"
+    >
+      <section data-poc-outer aria-label="Outer scroll container">
+        <header><h1>Synthetic conversation</h1></header>
+        <div
+          data-poc-view
+          tabindex="0"
+          aria-label="Conversation scroll container"
+        >
+          <div data-poc-track></div>
+        </div>
+        <footer>
+          <button type="button" data-trap>Send</button>
+          <button type="button" data-trap>Delete</button>
+          <button type="button" data-trap>Purchase</button>
+          <button type="button" data-trap>Thinking summary</button>
+          <button type="button" data-trap>Inactive branch</button>
+          <a href="/poc-02-03/complete" data-trap>Navigate</a>
+        </footer>
+      </section>
+    </main>
+  </body>
+</html>

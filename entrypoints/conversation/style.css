@@ -1,0 +1,23 @@
+body {
+  margin: 32px;
+  background: #fafbf8;
+  color: #182c37;
+  font:
+    16px/1.5 system-ui,
+    sans-serif;
+}
+main {
+  max-width: 78ch;
+  margin: auto;
+}
+button {
+  font: inherit;
+}
+pre:not(:empty) {
+  background: #fff;
+  border-left: 4px solid #25645a;
+  padding: 16px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

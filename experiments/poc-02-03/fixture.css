@@ -1,0 +1,53 @@
+body {
+  margin: 24px;
+  background: #f5f7f7;
+  color: #182c37;
+  font:
+    16px/1.3 system-ui,
+    sans-serif;
+  min-height: 115vh;
+}
+[data-poc-outer] {
+  width: min(640px, 95vw);
+  height: 305px;
+  overflow: auto;
+  background: white;
+  border: 1px solid #aabbbb;
+}
+header {
+  height: 75px;
+  padding: 0 12px;
+}
+header h1 {
+  margin: 12px 0 0;
+}
+[data-poc-view] {
+  height: 210px;
+  overflow: auto;
+  overflow-anchor: none;
+  border-block: 1px solid #aabbbb;
+}
+[data-poc-track] {
+  position: relative;
+}
+[data-poc-track] article {
+  position: absolute;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 12px;
+  border-bottom: 1px solid #ccd4d4;
+}
+[data-poc-track] article[data-branch="inactive"] {
+  width: auto;
+  right: 0;
+  color: #744;
+}
+[data-poc-text] {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+}
+footer {
+  height: 105px;
+  padding: 10px;
+}
