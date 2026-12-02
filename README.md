@@ -1,11 +1,11 @@
 # GPT to PDF — Web-to-Document
 
-Windows-first Chrome Manifest V3 extension | INIT-001 popup scaffold
+Windows-first Chrome Manifest V3 extension | POC-01 static Markdown experiment
 
 ## Purpose
 Standalone Chrome MV3 extension: capture long dynamic webpages once and export Markdown, PDF and DOCX while preserving source content, mathematics and Unicode. ChatGPT is the specialized target; generic websites receive best-effort support. Local processing only.
 
-For setup and manual testing, see **INIT-001 on Windows** below. The evidence ledger is in docs/PROJECT_STATUS.md.
+For setup, see **Windows development** below. See [POC-01 results and manual check](experiments/poc-01/RESULTS.md) for the fixture export workflow and [the evidence ledger](docs/PROJECT_STATUS.md) for project status.
 
 ## Documentation map
 | File | Role |
@@ -36,13 +36,13 @@ Owner-approved requirements and guardrails are binding. Draft implementation det
 
 The Git repository is the source of truth. Optionally upload Markdown docs (not private captures) into the GPT to PDF ChatGPT project and refresh those copies when the repository changes.
 
-## INIT-001 on Windows
+## Windows development
 
 From the repository root, run `pnpm install --frozen-lockfile`, then `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm build`. The development baseline in the stack document is Node.js 24 LTS. The owner's INIT-001 machine uses Node.js 26.8.1 and pnpm 12.6.0.
 
 For automation, set `$env:PLAYWRIGHT_BROWSERS_PATH = 'D:\DevCache\Playwright'` in PowerShell and run `pnpm exec playwright install chromium --no-shell` once. Run `pnpm test:e2e` to rebuild the production extension and test it in a fresh Chromium profile on D:.
 
-### Manually check the toolbar popup
+### Historical INIT-001 toolbar check
 
 1. After a successful build, open `chrome://extensions` in Windows Chrome and enable **Developer mode**.
 2. Click **Load unpacked** and select `G:\AI Tools and Resources\Gpt To PDF\Projects\.output\chrome-mv3`, the directory containing `manifest.json`.

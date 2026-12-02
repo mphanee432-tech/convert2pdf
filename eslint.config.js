@@ -9,7 +9,7 @@ export default [
     ],
   },
   {
-    files: ["**/*.{js,ts,tsx}"],
+    files: ["**/*.{js,mjs,ts,tsx}"],
     languageOptions: { parser, parserOptions: { ecmaFeatures: { jsx: true } } },
     rules: {
       "no-debugger": "error",

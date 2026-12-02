@@ -3,20 +3,21 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 const build = path.resolve(".output/chrome-mv3");
 
-test("production manifest exposes only a local MV3 popup", async () => {
+test("production manifest declares only activeTab and scripting for a local MV3 popup", async () => {
   const manifest = JSON.parse(
     await readFile(path.join(build, "manifest.json"), "utf8"),
   );
   expect(manifest.manifest_version).toBe(3);
   expect(manifest.name).toBe("GPT to PDF");
   expect(manifest.action.default_popup).toBe("popup.html");
+  expect(manifest.permissions).toEqual(["activeTab", "scripting"]);
   for (const key of [
-    "permissions",
     "host_permissions",
     "optional_permissions",
     "optional_host_permissions",
     "content_scripts",
     "background",
+    "web_accessible_resources",
     "externally_connectable",
     "content_security_policy",
   ]) {
@@ -54,8 +55,16 @@ test("installed popup renders in an isolated bundled Chromium profile", async ()
         page.getByRole("heading", { name: "GPT to PDF" }),
       ).toBeVisible();
       await expect(
-        page.getByText("Capture and export are not available yet."),
+        page.getByText(
+          "Capture is available for the POC-01 localhost fixture.",
+        ),
       ).toBeVisible();
+      await page
+        .getByRole("button", { name: "Capture fixture and download Markdown" })
+        .click();
+      await expect(page.getByRole("status")).toHaveText(
+        "Open the POC-01 localhost fixture before capturing.",
+      );
       expect(errors).toEqual([]);
     } finally {
       await context.close();

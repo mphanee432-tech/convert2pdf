@@ -45,3 +45,12 @@ Future ADR entries: ID/date/status, context, alternatives, decision, rationale, 
 | 021 | Adopt ENG-01 for initialization. Consolidate the existing WXT React/TypeScript starter into one root pnpm package. Preserve the nested repository in an intact sibling backup. | The production build and tests use the root package and lockfile. |
 | 022 | Use Playwright's bundled Chromium and fresh isolated profiles on D: for automated extension tests. | The toolbar interaction in installed Windows Chrome has a separate manual evidence gate. |
 | 023 | Allow `@typescript-eslint/parser` as development tooling for ESLint. | ESLint can parse TS and TSX. The parser stays outside the popup bundle. |
+
+## POC-01 experiment decisions (2026-12-02)
+
+| ADR | Owner-approved decision | Scope and trade-off |
+|---|---|---|
+| 024 | Use native DOM extraction, existing Zod and a small custom Markdown serializer. | Applies to the marked synthetic localhost fixture. The draft schema is versioned for this experiment. Broader GFM fidelity and schema design require separate evidence. |
+| 025 | Use activeTab and scripting only, with a user-invoked isolated top-frame injection. Test native Blob download first. | Chrome grants temporary tab access through its extension action. The popup reports a download request and warnings. Chrome provides the download completion evidence. |
+| 026 | Keep bounded experimental data in memory. Defer production IndexedDB to M1. | Capture, validation and conversion occur within one popup operation. The Blob URL is revoked after the download handoff window or on popup teardown. |
+| 027 | Apply the existing standing approval for reviewed, locally tested, in-scope commits and pushes to the approved origin/main. | AGENTS.md defines the workflow. Existing approval boundaries for other actions still apply. |

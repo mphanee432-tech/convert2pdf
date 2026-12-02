@@ -7,8 +7,8 @@
   "packageManager": "pnpm@12.6.0",
   "scripts": {
     "typecheck": "wxt prepare && tsc --noEmit",
-    "lint": "eslint entrypoints tests *.config.* && pnpm format:check",
-    "format:check": "prettier --check entrypoints tests *.config.* package.json tsconfig.json",
+    "lint": "eslint entrypoints src tests experiments/poc-01/serve-fixture.mjs *.config.* && pnpm format:check",
+    "format:check": "prettier --check entrypoints src tests experiments/poc-01/serve-fixture.mjs experiments/poc-01/fixture.html *.config.* package.json tsconfig.json",
     "test": "vitest run",
     "build": "wxt build -b chrome --mv3",
     "test:e2e": "pnpm build && playwright test"

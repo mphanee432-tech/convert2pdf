@@ -26,4 +26,4 @@ No calendar estimates or claims of completed code. M0 experiments and minimal se
 | POC-08/09 | Performance and privacy experiments | prompts/06-Performance-POC.md |
 | M1 follow-up | Review findings; finalize schema and foundations | Draft next task from evidence, not speculation |
 
-Use one prompt per reviewed task. Prototype code stays isolated until reviewed; no production claims. After each: run relevant checks, record actual outcomes, update status/ADR when appropriate, review diff, owner approves commit. Do not scaffold dozens of unused files.
+Use one prompt per reviewed task. Prototype code stays isolated until reviewed; no production claims. After each: run relevant checks, record actual outcomes, update status/ADR when appropriate, review the diff, and follow the standing commit and push approval in AGENTS.md. Do not scaffold dozens of unused files.

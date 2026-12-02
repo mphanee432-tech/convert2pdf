@@ -11,11 +11,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Test and release criteria | Defined, unverified | TESTING_STRATEGY, ACCEPTANCE_CRITERIA |
 | Windows development tools | Inspected | See dated toolchain below |
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
-| POC-01–09 | Not started | Roadmap/prompt files |
+| POC-01 | Automated verification passed | Owner Windows Chrome verification and review pending. See experiments/poc-01/RESULTS.md. |
+| POC-02–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-INIT-001 is closed. POC-01 awaits owner review and a separate assignment.
+Review POC-01 and verify the fixture capture and download in regular Windows Chrome. POC-02 and POC-03 await separate approval.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -56,3 +57,10 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - Closure checks at scaffold commit b05883c679ba956f935846494b9e29a51e90e09e confirmed local and remote main matched. The generated manifest still declares MV3 and zero permissions. The lint and formatting checks passed, and the Vitest smoke test passed again.
 - The owner verified the popup in Windows Chrome Version 158.0.8127.108 (Official Build) (64-bit). Closing and reopening the popup passed. Reloading the extension and verifying the popup again passed. The owner observed no unexpected errors and provided no additional observations.
 - INIT-001 acceptance is satisfied by the preserved documentation, passing build, strict TypeScript and lint checks, unit and Playwright smoke tests, inspected MV3 manifest, and verified Windows Chrome toolbar popup. Node.js 24 LTS remains untested. The V1 release gates remain open.
+
+## POC-01 evidence — 2026-12-02
+
+- M0 experiment covering the fixture portions of AC-04, AC-10, AC-14 and AC-17. The marked loopback fixture flows through DOM extraction, a bounded Zod-validated draft UDM and the local Markdown serializer. See [results and manual steps](../experiments/poc-01/RESULTS.md) and ADRs 024–027.
+- All requested commands exited 0 on Node.js 26.8.1. Typecheck and lint passed, 7 Vitest tests passed, production build succeeded and all 5 Playwright tests passed with zero retries against a fresh build. Node.js 24 LTS remains untested.
+- Bundled Chromium opened the production toolbar popup and confirmed a completed Blob download with the expected safe filename and exact UTF-8 fixture bytes. The fixture load was the only HTTP request in the monitored capture/download run. The built manifest declares activeTab and scripting only. Isolated test profiles and downloads were cleaned up.
+- Regular Windows Chrome owner verification is pending. The fixture reports unsafe URLs and unsupported content, and aborts over-limit capture. Schema gaps and representation limits remain documented. The full V1 release gates remain open.
