@@ -1,0 +1,129 @@
+# Functional specification — V1
+
+Stable IDs are carried forward from the reviewed feature specification. All listed capabilities are in planned V1 scope, with feasibility limitations where stated. Implement P0 core before advanced presentation; deferring a release requirement needs owner approval.
+
+| ID | Requirement |
+|---|---|
+| CAP-001 | Entire page/conversation |
+| CAP-002 | Main content |
+| CAP-003 | Selected text with recoverable structure |
+| CAP-004 | Individual conversation messages in original order |
+| CAP-005 | Bounded automatic scrolling |
+| CAP-006 | Lazy-load detection |
+| CAP-007 | Incremental virtualized capture |
+| CAP-008 | Safe recognized expansion |
+| CAP-009 | Configurable infinite-scroll limits |
+| CAP-010 | Streaming detection |
+| CAP-011 | Bounded wait for stabilization |
+| CAP-012 | Restore scroll on success/cancel/error where possible |
+| CAP-013 | Source order |
+| CAP-014 | Deduplicate capture artifacts, not genuine repeated content |
+| CAP-015 | Progress indicator (indeterminate if total unknown) |
+| CAP-016 | Cancel |
+| CAP-017 | Incomplete capture warnings |
+| CAP-018 | Authorized site-specific extraction |
+| CNT-001 | Headings/paragraphs |
+| CNT-002 | Rich text marks |
+| CNT-003 | Ordered/unordered/nested lists |
+| CNT-004 | Blockquotes |
+| CNT-005 | Hyperlinks |
+| CNT-006 | Citations/references |
+| CNT-007 | Code and exact indentation |
+| CNT-008 | Language metadata when available |
+| CNT-009 | Syntax highlighting where supported |
+| CNT-010 | Standard tables |
+| CNT-011 | Merged/nested tables |
+| CNT-012 | Wide-table handling |
+| CNT-013 | Raster images |
+| CNT-014 | SVG/vector graphics |
+| CNT-015 | Charts/graphs/diagrams |
+| CNT-016 | Canvas snapshots where feasible |
+| CNT-017 | Widget accessible data and static appearance |
+| CNT-018 | Unicode and special symbols |
+| CNT-019 | Multilingual and bidi text |
+| CNT-020 | Source metadata |
+| MAT-001 | Inline math |
+| MAT-002 | Display math |
+| MAT-003 | LaTeX extraction |
+| MAT-004 | MathML extraction |
+| MAT-005 | KaTeX recognition |
+| MAT-006 | MathJax recognition |
+| MAT-007 | Fractions/radicals/nested expressions |
+| MAT-008 | Matrices/arrays |
+| MAT-009 | Integrals/limits/sums |
+| MAT-010 | Superscripts/subscripts |
+| MAT-011 | Greek/operator symbols |
+| MAT-012 | Native OMML where recoverable |
+| MAT-013 | Visual math fallback |
+| MAT-014 | Math diagnostics |
+| GPT-001 | ChatGPT detection |
+| GPT-002 | Conversation container |
+| GPT-003 | User/assistant roles |
+| GPT-004 | Title |
+| GPT-005 | Active branch order |
+| GPT-006 | Accessible timestamps only |
+| GPT-007 | Citations and links |
+| GPT-008 | Visible generated images |
+| GPT-009 | Message selection |
+| GPT-010 | Streaming detection |
+| GPT-011 | Exclude interface controls |
+| GPT-012 | Exclude thinking summaries and other branches |
+| EXP-001 | PDF |
+| EXP-002 | DOCX |
+| EXP-003 | GFM + LaTeX Markdown |
+| EXP-004 | All formats from one snapshot |
+| EXP-005 | Automatic filename |
+| EXP-006 | Custom filename |
+| EXP-007 | Online Markdown image links |
+| EXP-008 | Self-contained Markdown asset ZIP |
+| EXP-009 | Manual intermediate JSON |
+| EXP-010 | Same-session re-export |
+| EXP-011 | User-approved segmentation |
+| EXP-012 | Downloadable report |
+| EXP-013 | Browser print fallback |
+| EXP-014 | Direct PDF where feasible |
+| FMT-001 | Clean professional appearance |
+| FMT-002 | Best-effort original appearance |
+| FMT-003 | A4/A3/Letter |
+| FMT-004 | Portrait/landscape |
+| FMT-005 | Margins |
+| FMT-006 | Font family |
+| FMT-007 | Font size |
+| FMT-008 | Page numbers |
+| FMT-009 | Headers/footers |
+| FMT-010 | TOC |
+| FMT-011 | Light/dark themes |
+| UI-001 | Toolbar popup |
+| UI-002 | Settings page |
+| UI-003 | Full-page preview |
+| UI-004 | One-click export |
+| UI-005 | Optional preview |
+| UI-006 | Advanced settings |
+| UI-007 | Progress |
+| UI-008 | Cancellation |
+| UI-009 | Statistics |
+| UI-010 | Warnings |
+| UI-011 | Strict mode |
+| UI-012 | Narrow optional permission requests |
+| SEC-001 | Local processing |
+| SEC-002 | No remote backend |
+| SEC-003 | Least privilege |
+| SEC-004 | Narrow optional permissions |
+| SEC-005 | Sanitize untrusted HTML |
+| SEC-006 | No captured script execution |
+| SEC-007 | Local math rendering |
+| SEC-008 | No credential collection |
+| SEC-009 | No telemetry |
+| SEC-010 | Temporary capture storage |
+| SEC-011 | Cleanup |
+| SEC-012 | Abandoned-job cleanup |
+| SEC-013 | No access restriction bypass |
+
+## Format-specific behavior
+Markdown: UTF-8, proper escaping and fences, GFM for simple tables, safe HTML or explicit fallback for complex tables, original LaTeX where available. No pagination/visual reproduction guarantee. Assets use safe relative paths; remote URLs optional with warning. PDF: searchable text, print CSS, vector math/images where feasible, layout controls; browser print cannot confirm saved file by itself. DOCX: native editable text/tables, OMML math, image fallback with warning; fields may require refresh in Word. All format limitations reported independently. Export-all may need separate PDF print operation, rather than a single ZIP.
+
+## Interaction details
+Selection is captured when invoked, before focus/scroll changes; never assume selecting identical text identifies a unique block. Preserve source selection/order. No post-capture editing. Preview uses local sanitized content. Strict mode distinguishes detected omissions from accepted presentation fallbacks; unknown-coverage handling is a draft policy in architecture. Only user-selected exclusions are intentional. Downloads use safe filenames, no path traversal; report actual per-format outcomes. Page settings are not offered as meaningful Markdown settings.
+
+## Proposed defaults (not tested)
+PDF; conversation on ChatGPT/main content on generic sites; A4 portrait, 20 mm margins, 11 pt body, Noto Sans candidate, clean light theme, page numbers, minimal header/footer, TOC for longer structured docs; optional preview; self-contained Markdown assets; strict off. Keep preferences separate from captured data. No claim of exact appearance.

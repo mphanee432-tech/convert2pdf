@@ -1,0 +1,50 @@
+# Project status and evidence ledger
+
+The original planning baseline was recorded on 2026-12-01. Initialization evidence follows below.
+
+| Area | State | Evidence / next action |
+|---|---|---|
+| Product and architecture decisions | Defined | PRODUCT_REQUIREMENTS, ARCHITECTURE_DECISIONS |
+| V1 scope and exclusions | Defined | FEATURE_SPECIFICATION |
+| Guardrails | Written | AGENTS.md and docs/GUARDRAILS.md (unchanged) |
+| Engineering design | Draft | SYSTEM_ARCHITECTURE, DOCUMENT_MODEL, TECHNOLOGY_STACK |
+| Test and release criteria | Defined, unverified | TESTING_STRATEGY, ACCEPTANCE_CRITERIA |
+| Windows development tools | Inspected | See dated toolchain below |
+| INIT-001 | Implemented | Automated checks below. Manual Windows Chrome evidence pending. |
+| POC-01–09 | Not started | Roadmap/prompt files |
+| M1–M8 | Not started | Roadmap |
+
+## Current next task
+Owner review and manual Windows Chrome toolbar check for INIT-001. POC-01 awaits a separate assignment.
+
+## Open technical risks
+Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
+
+## Task log template
+- Task ID / date / status (not started, in progress, blocked, implemented-unverified, verified)
+- Requirement IDs and acceptance criteria
+- Files changed
+- Commands executed and actual results (exit status, counts)
+- Manual verification and unexecuted checks
+- Evidence paths / measurements / known limitations
+- Guardrail review and owner decisions needed
+- Next task; commit identifier if owner approved
+
+No status may be marked verified solely from code inspection or agent assertion.
+
+## INIT-001 evidence — 2026-12-02
+
+Scope covers the toolbar shell (UI-001), local operation and minimum permissions (SEC-001–003, SEC-009), and the initialization portion of AC-16, AC-17 and AC-20. The V1 release gates remain open.
+
+- Root and nested Git repositories had no commits or refs. Root branch was main with the approved origin. Nested master had no remote and only untracked starter files. The owner approved moving the intact starter repository to the sibling GPT-to-PDF-INIT-001-backup directory. The working application now has one root package and lockfile.
+- Changes cover the root package, lockfile, pnpm cache configuration, gitignore, WXT/TypeScript/ESLint/Prettier/Vitest/Playwright setup, popup entrypoint, unit and E2E tests, dependency inventory and bundled notices. See README for manual load steps and ADRs 021–023 for decisions. The template counter, logos, background and all-site content script are absent from the application.
+- Observed Node 26.8.1, npm 11.19.0, pnpm 12.6.0 and Git 2.55.0.windows.5. The design baseline is Node 24 LTS. This run covers Node 26.8.1 only. WXT 0.21.5 declares Node >=22. The existing template was reused.
+- Root direct dependency versions: React and React DOM 19.3.1 (popup), Zod 4.6.7 (pre-existing, unused), WXT 0.21.5 and React module 1.2.2 (build), TypeScript 5.9.3, React types 19.3.3 and React DOM types 19.3.0 (type checks), ESLint 10.16.0 with @typescript-eslint/parser 8.74.0, Prettier 3.10.1, Vitest 5.1.2 and Playwright Test 1.65.1. The approved parser's peer ranges cover the installed ESLint and TypeScript. Dexie 4.4.7 was installed without project approval and removed from the root manifest, installation and lockfile. Its candidate status is unchanged.
+- Frozen install succeeded. The license inventory at INIT-001-licenses.json records 226 installed records plus 41 additional lockfile records from registry metadata. License families: MIT, Apache-2.0, BlueOak-1.0.0, ISC, BSD-2-Clause, BSD-3-Clause and MPL-2.0. The three bundled React-family packages share the same MIT notice, copied to public/THIRD-PARTY-NOTICES.txt. No external fonts. The project distribution license remains undecided.
+- pnpm audit --json returned zero known advisories across 280 reported dependencies. This is a dated registry check. Audit status and inventory require review when the lockfile changes.
+- pnpm typecheck exited 0. pnpm lint exited 0 (ESLint plus Prettier). pnpm test exited 0 (one Vitest assertion group covering status, heading and absence of controls). pnpm build exited 0 with WXT 0.21.5 and Vite 8.4.0. Unpacked production output is .output/chrome-mv3, approximately 221 kB, including one local JavaScript chunk.
+- Inspected .output/chrome-mv3/manifest.json: manifest_version 3, name GPT to PDF, version 0.0.1, action.default_popup popup.html. No API, host or optional permissions, content scripts, background worker or custom CSP. The popup displays “Capture and export are not available yet.”
+- Playwright uses bundled Chromium revision 1255 (Chrome for Testing 159.0.8154.6) and newly created profiles under D:/DevCache/Playwright. The first full run passed the manifest assertion and exceeded the default 30-second browser-test timeout. The isolated rerun passed. Chromium launch now has a 45-second limit within a 90-second test budget. The abandoned test profile was removed.
+- Manual Windows Chrome toolbar verification awaits owner evidence. No capture or exports were attempted. No files were needed in D:/Exports.
+- Final pnpm test:e2e exited 0 after rebuilding production output; two tests passed in 31.2 seconds, with zero retries. One checks the built manifest and one opens the registered extension popup in Chromium. The five unpacked files total 221,018 bytes. The public GitHub origin was checked before staging.
+- A lint rerun also traversed generated vendor output through the local command wrapper. ESLint now excludes generated directories. The configured lint command checks the application, tests and configurations. Registry metadata dates parser 8.74.0 to 2026-11-23.

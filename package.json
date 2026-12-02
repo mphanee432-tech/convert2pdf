@@ -1,0 +1,33 @@
+{
+  "name": "gpt-to-pdf",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "GPT to PDF extension initialization preview.",
+  "packageManager": "pnpm@12.6.0",
+  "scripts": {
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "lint": "eslint entrypoints tests *.config.* && pnpm format:check",
+    "format:check": "prettier --check entrypoints tests *.config.* package.json tsconfig.json",
+    "test": "vitest run",
+    "build": "wxt build -b chrome --mv3",
+    "test:e2e": "pnpm build && playwright test"
+  },
+  "dependencies": {
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@typescript-eslint/parser": "8.74.0",
+    "@wxt-dev/module-react": "^1.1.5",
+    "eslint": "10.16.0",
+    "prettier": "3.10.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wxt": "0.21.5"
+  }
+}

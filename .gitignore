@@ -1,0 +1,14 @@
+node_modules/
+.wxt/
+.output/
+coverage/
+test-results/
+playwright-report/
+profiles/
+exports/
+captures/
+.env
+.env.*
+*.log
+*.pem
+*.key
