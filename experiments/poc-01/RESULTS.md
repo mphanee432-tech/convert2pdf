@@ -1,6 +1,6 @@
 # POC-01 results — static capture to Markdown
 
-**Milestone M0 · 2026-12-02 · Automated verification recorded below · Owner's regular Windows Chrome check pending**
+**Milestone M0 · 2026-12-02 · Verified and completed**
 
 ## Objective
 
@@ -16,7 +16,7 @@ The Node development server binds to 127.0.0.1 on an OS-assigned port and serves
 
 The independent oracle in [the Playwright tests](../../tests/e2e/fixture.spec.js) checks 12 top-level blocks, nested block order and IDs, headings, inline marks, nested lists starting at 3, two distinct repeated paragraphs, exact combining and multilingual code points, mathematical Unicode, and indentation, trailing spaces and backticks in the code block. It checks the safe link, the retained unsafe-link label, table rows and the exact exported UTF-8 bytes. Unsupported canvas content and subscript formatting produce warnings. The subscript label is retained as text.
 
-## Automated verification
+## Implementation-time automated verification
 
 | Command | Exit | Result | Elapsed |
 |---|---:|---|---:|
@@ -26,7 +26,7 @@ The independent oracle in [the Playwright tests](../../tests/e2e/fixture.spec.js
 | pnpm build | 0 | Chrome MV3 production build, 323,364 bytes in 5 files | 5.5 s |
 | pnpm test:e2e | 0 | Rebuilt production output and passed all 5 Playwright tests with zero retries | 26.5 s |
 
-Playwright measured 22.6 seconds for the test run, including 7.3 seconds for the actual toolbar download test. A final fixture-only formatting change encoded the two trailing source spaces as HTML entities. Prettier passed and a fresh production build passed all 5 Playwright tests again in 23.7 seconds. The toolbar download test took 7.0 seconds in that run. The isolated profile directory was empty after the run. The fixture server command also returned HTTP 200 for the printed URL and 404 for the root path in a separate smoke check. No manual POC-01 result has been received.
+Playwright measured 22.6 seconds for the test run, including 7.3 seconds for the actual toolbar download test. A final fixture-only formatting change encoded the two trailing source spaces as HTML entities. Prettier passed and a fresh production build passed all 5 Playwright tests again in 23.7 seconds. The toolbar download test took 7.0 seconds in that run. The isolated profile directory was empty after the run. The fixture server command also returned HTTP 200 for the printed URL and 404 for the root path in a separate smoke check. These runs verified implementation commit 3d46a037ce98351da062133d8e428168fdb5ad1f.
 
 ## Security and download evidence
 
@@ -41,7 +41,7 @@ Opening popup.html directly remains useful for a rendering and rejection check. 
 
 The draft schema covers ordered blocks, supported marks, lists, code, safe links and simple header-row tables. It has no rich style, direction/language metadata, asset references, complex tables, semantic equation nodes, streaming reader, migrations or resumable jobs. It checks visible fixture markup and collapses HTML layout whitespace in prose. Code fidelity is measured against the DOM; HTML parser newline handling occurs before capture. A fenced block whose DOM text lacks a terminal newline gets a warning because the closing fence requires one. Inline bold, italic and strike use fixed HTML tags supported by GFM. Broader renderer compatibility, visual bidi shaping, exact representation for other code shapes and results outside the fixture need their own evidence.
 
-## Owner's manual Windows Chrome check
+## Windows Chrome reproduction steps
 
 Run these commands in PowerShell from the repository root with the existing toolchain.
 
@@ -58,6 +58,33 @@ Open the exact URL printed by the running server. The fixture server CLI smoke c
 6. Check the extension card's **Errors** entry if Chrome shows it. Record your Chrome version, download outcome and filename, warnings, rejection check and unexpected errors. Report only synthetic content.
 7. Stop this fixture server with Ctrl+C in its PowerShell window.
 
+## Owner Windows Chrome verification — 2026-12-02
+
+- The owner built and reloaded the production extension in regular Windows Chrome, started the synthetic fixture server, and used `http://127.0.0.1:52676/poc-01/fixture.html`. The updated toolbar popup and capture button rendered correctly. The owner triggered and repeated successful Markdown downloads.
+- Screenshot evidence confirmed all three expected warnings. The unsafe link destination was omitted and its label retained. The embedded item was omitted. Unsupported inline content was reduced to text or omitted.
+- Capture from ChatGPT was rejected. Adding `#other` left the fixture accessible but blocked capture. The owner confirmed that rejected captures produced no additional file. Removing the fragment restored capture and download.
+- A stale port caused the initial connection failure. An added `utm_source` query parameter later caused HTTP 404. Using the exact URL printed by the current server resolved both issues without a code change. The owner observed no unexpected extension errors.
+- The last recorded regular Chrome version was 158.0.8127.108 during INIT-001. The exact POC-01 Chrome version was not independently rechecked.
+
+### Exported-file comparison
+
+ChatGPT independently inspected the owner's two uploaded synthetic exports, `gpt-to-pdf-poc-01.md` and `gpt-to-pdf-poc-01 (2).md`, and compared both byte-for-byte against the fixture oracle. The expected size and the size of each file were 571 bytes. Both matched the expected UTF-8 output exactly and had SHA-256 `24f16e2699b6fc7f84d4a46dc0e0d9f92d0580ca89cca9d69d434fba196af387`. Codex recorded that comparison as supplied evidence. The downloads and screenshots were kept out of the public repository.
+
+## Acceptance assessment
+
+| POC-01 fixture subset | Evidence |
+|---|---|
+| AC-04 | The comparison verified heading hierarchy, combining characters, Telugu, Hindi, Arabic and Chinese text, mathematical Unicode, both genuine repeats, and code indentation and trailing spaces. |
+| AC-10 | The UTF-8 output matched the oracle, including bold, italic and strikethrough representations, ordered and nested lists, Markdown escaping, four-backtick fences, the safe link, removal of the unsafe destination, and both table data rows. |
+| AC-14 | Chrome automation confirmed the completed download and safe suggested filename. The owner repeated the download, and both independently compared files matched. |
+| AC-17 | The MV3 manifest declares exactly activeTab and scripting. The monitored automated run observed only the fixture HTTP request. The owner confirmed expected warnings and rejected captures on ChatGPT and the fragment variant, followed by successful recovery. |
+
+POC-01 is verified and completed. The byte match measures this synthetic fixture's expected output, including its diagnosed omissions and fallbacks. Full V1 release gates remain open.
+
+## Closure checks
+
+Codex reran pnpm lint and pnpm test. Both exited 0, with 7 Vitest tests passing in 20.34 seconds. Codex inspected the existing production manifest and confirmed MV3 and exactly activeTab and scripting. Typecheck, build and Playwright results above are from the implementation checkpoint.
+
 ## Recommendation and remaining decisions
 
-Confirm the owner path in regular Windows Chrome before reviewing POC-01 for closure. Use the observed fidelity, warning, download and permission checks as regression evidence for the next approved dynamic-capture experiment. Decide production schema, storage and broader Markdown behavior after the relevant experiments. The fixture does not certify the V1 acceptance gates.
+Review the closure evidence before separately approving POC-02/03. For the next approved dynamic-capture experiment, use the static fidelity, warning, download and permission checks as a regression baseline and measure capture order and completeness under incremental loading and virtualization. The UDM remains provisional. Renderer compatibility, complex HTML, semantic equations, dynamic capture and virtualized conversations remain outside the verified scope.

@@ -11,12 +11,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Test and release criteria | Defined, unverified | TESTING_STRATEGY, ACCEPTANCE_CRITERIA |
 | Windows development tools | Inspected | See dated toolchain below |
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
-| POC-01 | Automated verification passed | Owner Windows Chrome verification and review pending. See experiments/poc-01/RESULTS.md. |
+| POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
 | POC-02–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Review POC-01 and verify the fixture capture and download in regular Windows Chrome. POC-02 and POC-03 await separate approval.
+Owner review of the POC-01 closure and separate approval of POC-02/03.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -63,4 +63,11 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - M0 experiment covering the fixture portions of AC-04, AC-10, AC-14 and AC-17. The marked loopback fixture flows through DOM extraction, a bounded Zod-validated draft UDM and the local Markdown serializer. See [results and manual steps](../experiments/poc-01/RESULTS.md) and ADRs 024–027.
 - All requested commands exited 0 on Node.js 26.8.1. Typecheck and lint passed, 7 Vitest tests passed, production build succeeded and all 5 Playwright tests passed with zero retries against a fresh build. Node.js 24 LTS remains untested.
 - Bundled Chromium opened the production toolbar popup and confirmed a completed Blob download with the expected safe filename and exact UTF-8 fixture bytes. The fixture load was the only HTTP request in the monitored capture/download run. The built manifest declares activeTab and scripting only. Isolated test profiles and downloads were cleaned up.
-- Regular Windows Chrome owner verification is pending. The fixture reports unsafe URLs and unsupported content, and aborts over-limit capture. Schema gaps and representation limits remain documented. The full V1 release gates remain open.
+- At the implementation checkpoint, the owner Chrome check was pending. The fixture reports unsafe URLs and unsupported content, and aborts over-limit capture. Schema gaps and representation limits remain documented. The full V1 release gates remain open.
+
+## POC-01 closure — 2026-12-02
+
+- Implementation commit 3d46a037ce98351da062133d8e428168fdb5ad1f passed typecheck, lint, 7 Vitest tests, the 323,364-byte production build and 5 Playwright tests in the final 23.7-second run. The toolbar download matched the fixture oracle, and the monitored run observed only the fixture HTTP request.
+- The owner verified the production build and reload in regular Windows Chrome on the server-generated fixture URL, with successful and repeatable downloads, all three expected warnings, and no unexpected extension errors. Capture was rejected on ChatGPT and on the fixture URL with `#other`, with no file produced during rejection. Removing `#other` restored export. The exact server-generated URL also resolved a stale port and a query-parameter HTTP 404.
+- ChatGPT independently compared two owner-uploaded synthetic exports. Both matched the expected 571-byte UTF-8 output exactly. The filenames, shared SHA-256, warning details and Chrome version caveat are in the [experiment results](../experiments/poc-01/RESULTS.md).
+- The fixture portions of AC-04, AC-10, AC-14 and AC-17 passed. Node.js 24 LTS remains untested. The UDM is provisional. Renderer compatibility, complex HTML, semantic equations, dynamic capture and virtualized conversations need further verification. The route and marker restrict experiment scope. Full V1 release gates remain open.
