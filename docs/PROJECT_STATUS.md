@@ -10,12 +10,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Engineering design | Draft | SYSTEM_ARCHITECTURE, DOCUMENT_MODEL, TECHNOLOGY_STACK |
 | Test and release criteria | Defined, unverified | TESTING_STRATEGY, ACCEPTANCE_CRITERIA |
 | Windows development tools | Inspected | See dated toolchain below |
-| INIT-001 | Implemented | Automated checks below. Manual Windows Chrome evidence pending. |
+| INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Owner review and manual Windows Chrome toolbar check for INIT-001. POC-01 awaits a separate assignment.
+INIT-001 is closed. POC-01 awaits owner review and a separate assignment.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -45,6 +45,14 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - pnpm typecheck exited 0. pnpm lint exited 0 (ESLint plus Prettier). pnpm test exited 0 (one Vitest assertion group covering status, heading and absence of controls). pnpm build exited 0 with WXT 0.21.5 and Vite 8.4.0. Unpacked production output is .output/chrome-mv3, approximately 221 kB, including one local JavaScript chunk.
 - Inspected .output/chrome-mv3/manifest.json: manifest_version 3, name GPT to PDF, version 0.0.1, action.default_popup popup.html. No API, host or optional permissions, content scripts, background worker or custom CSP. The popup displays “Capture and export are not available yet.”
 - Playwright uses bundled Chromium revision 1255 (Chrome for Testing 159.0.8154.6) and newly created profiles under D:/DevCache/Playwright. The first full run passed the manifest assertion and exceeded the default 30-second browser-test timeout. The isolated rerun passed. Chromium launch now has a 45-second limit within a 90-second test budget. The abandoned test profile was removed.
-- Manual Windows Chrome toolbar verification awaits owner evidence. No capture or exports were attempted. No files were needed in D:/Exports.
+- At the initial automated checkpoint, manual Windows Chrome verification awaited owner evidence. No capture or exports were attempted. No files were needed in D:/Exports.
 - Final pnpm test:e2e exited 0 after rebuilding production output; two tests passed in 31.2 seconds, with zero retries. One checks the built manifest and one opens the registered extension popup in Chromium. The five unpacked files total 221,018 bytes. The public GitHub origin was checked before staging.
 - A lint rerun also traversed generated vendor output through the local command wrapper. ESLint now excludes generated directories. The configured lint command checks the application, tests and configurations. Registry metadata dates parser 8.74.0 to 2026-11-23.
+
+## INIT-001 owner verification — 2026-12-02
+
+- The owner reported screenshot evidence from regular Windows Chrome. The production extension installed, was pinned to the toolbar, and opened its toolbar popup. The heading “GPT to PDF” and message “Capture and export are not available yet.” rendered correctly.
+- The owner reran both Playwright tests interactively. The production manifest test passed in 43 ms, and the installed popup test passed in 7.6 seconds.
+- Closure checks at scaffold commit b05883c679ba956f935846494b9e29a51e90e09e confirmed local and remote main matched. The generated manifest still declares MV3 and zero permissions. The lint and formatting checks passed, and the Vitest smoke test passed again.
+- The owner verified the popup in Windows Chrome Version 158.0.8127.108 (Official Build) (64-bit). Closing and reopening the popup passed. Reloading the extension and verifying the popup again passed. The owner observed no unexpected errors and provided no additional observations.
+- INIT-001 acceptance is satisfied by the preserved documentation, passing build, strict TypeScript and lint checks, unit and Playwright smoke tests, inspected MV3 manifest, and verified Windows Chrome toolbar popup. Node.js 24 LTS remains untested. The V1 release gates remain open.
