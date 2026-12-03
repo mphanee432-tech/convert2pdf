@@ -98,7 +98,7 @@ Evaluated browser-native MathML rendering and all 16 Unicode cases from the exis
 - **Layout overflow:** All 16 cases had non-zero bounding boxes (`textWidth: 7.11–99.47 px`, `textHeight: 17 px`) with zero horizontal or vertical overflow (`horizontalOverflow: false`, `verticalOverflow: false`).
 - **Unverified glyph-shaping cases:** DOM code-point equality, non-zero bounding boxes, and temporary local screenshots (written under gitignored `test-results/math-focused/` and not committed) do **not** prove correct glyph shaping. Telugu, Hindi, Sanskrit, Tamil conjuncts/matras, Arabic contextual shaping, mixed RTL/LTR visual order, CJK, Greek, combining-accent placement (`é` vs `é`), ZWJ emoji (`👩‍💻`), heart variation selector (`♥️`), and mathematical alphanumerics (`𝔸𝑥`) all remain unverified for visual glyph shaping pending owner review in Windows Chrome.
 
-### Manual visual review instructions (Windows Chrome — pending)
+### Manual visual review instructions (Windows Chrome)
 
 1. Open `G:\AI Tools and Resources\Gpt To PDF\Projects\experiments\poc-04-07\fixture.html` directly in regular Windows Chrome (no server or network access required; CSP blocks external resources and scripts).
 2. Inspect `#native` (`native-mathml`): confirm `a/b` renders as a legible stacked fraction without clipping, and note whether the small default size is readable.
@@ -110,6 +110,16 @@ Evaluated browser-native MathML rendering and all 16 Unicode cases from the exis
    - Compare `decomposed` (`é`) and `precomposed` (`é`) visually for proper accent alignment.
    - Check ZWJ emoji (`👩‍💻` renders as one woman technologist glyph, not two separate emoji), variation selector (`♥️` renders as red emoji heart rather than plain monochrome symbol, or note whichever Windows Chrome shows), and mathematical alphanumerics (`𝔸𝑥` renders blackboard-bold A and italic x, not tofu).
 5. Record the Windows Chrome version and any visual defects observed.
+
+### Owner manual visual verification (Windows Chrome) — 2026-12-03
+
+Recorded separately from the automated Chromium measurements above:
+
+- **Status:** **Passed** (POC-04/07-03A manual visual verification completed by the product owner on 2026-12-03).
+- **MathML:** The native MathML fraction (`#native`) was stacked correctly and readable in regular Windows Chrome.
+- **Multilingual / Unicode:** All 16 multilingual/Unicode samples appeared visually correct.
+- **Reported defects:** No specific visual defects were reported.
+- **Preserved caveats:** The regular Windows Chrome version string was not supplied. The automated 4 px vertical box overflow on `#native <pre>` (`scrollHeight: 22 px` vs. `clientHeight: 18 px`, unclipped when `overflowY: visible`) remains documented for future container styling.
 
 ### Remaining renderer-specific evaluation needs
 
@@ -128,4 +138,4 @@ Evaluated browser-native MathML rendering and all 16 Unicode cases from the exis
 | `pnpm test:e2e` | 0 | Rebuilt Chrome MV3 and passed 17/17 Playwright tests in 2.8 m with zero retries |
 | `git diff --check` | 0 | Passed |
 
-Note: Although all 17 Playwright E2E tests passed in this run, **E2E-001** (intermittent hidden/visible-source popup-discovery failures) and the earlier unexplained POC-04/07-02 first-run timeout remain **open** because neither root cause has been fixed. Temporary screenshots were written under gitignored `test-results/math-focused/` and were not committed. Owner visual review in regular Windows Chrome remains pending, and POC-04/07 is not complete.
+Note: Although all 17 Playwright E2E tests passed in this run, **E2E-001** (intermittent hidden/visible-source popup-discovery failures) and the earlier unexplained POC-04/07-02 first-run timeout remain **open** because neither root cause has been fixed. Temporary screenshots were written under gitignored `test-results/math-focused/` and were not committed. POC-04/07-03A automated and owner manual visual verification both passed (with the regular Chrome version unsupplied and the 4 px `#native` overflow preserved); POC-04/07 overall remains in progress pending separately approved renderer evaluation.
