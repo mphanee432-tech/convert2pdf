@@ -1,6 +1,6 @@
 # POC-02/03 results — dynamic and virtualized capture
 
-**Milestone M0 · Automated and owner Windows Chrome verification reconciled · Ready for owner closure**
+**Milestone M0 · POC-02/03 formally closed by product-owner approval on 2026-12-03 · Known E2E harness blocker remains open.**
 
 ## Hypothesis and architecture
 
@@ -142,6 +142,20 @@ In regular Chrome, real scheduling and background timer throttling determine whe
 - Node.js 24 LTS remains untested.
 - Real ChatGPT DOM, virtualizer, active-branch, streaming, rich-content UDM, persistence/restart recovery, and full V1 release gates remain open.
 
+## Latest closure verification and owner exception — 2026-12-03
+
+Synthetic-fixture acceptance passed under the previously approved Option B. Latest closure verification results are:
+
+- Typecheck: passed (exit 0).
+- Lint and formatting: passed (exit 0).
+- Vitest: 15/15 passed (exit 0).
+- Production build: passed (exit 0).
+- Full Playwright suite: **15 passed, 2 failed** (exit 1).
+
+The two native Chromium hidden-source and visible-source tests remain unreliable during popup discovery, fixture navigation or visibility handling. Failures included a missing popup target, navigation aborted with ERR_ABORTED, and a progress tab remaining visible when hidden was expected. Root cause remains unconfirmed. Earlier 17/17 successful E2E verification above remains historical evidence, not the latest full-suite result; no current full-suite green claim is made. Later focused diagnostics did not establish a correction; the final automated comparison stopped at a CDP attachment timeout before triggering the action. The E2E harness issue remains open for future investigation.
+
+The owner explicitly approved Option B for POC-02/03-CLOSE-FINAL: stop further harness investigation and commit the closure documentation despite the known E2E failures. This is a one-time exception for these two Markdown files, separate from the earlier Option B infinite-scroll acceptance clarification. It does not weaken standing verification rules, resource limits or release criteria. No repeat Playwright run is required for this documentation-only exception. Real ChatGPT compatibility and V1 release criteria remain unverified. POC-04/07 has not started and requires separate owner approval.
+
 ## Next decision
 
-POC-02/03 automated and manual fixture evidence is reconciled and ready for owner closure. For later adapter work, validate how source IDs, ordering anchors and terminal signals can be established before choosing production timeouts or promoting the schema. POC-04/07 (mathematics and multilingual corpus) awaits separate owner approval.
+The product owner approved formal closure on 2026-12-03. Synthetic-fixture acceptance is completed under approved Option B. Earlier pending-verification statements describe historical status. Known limitations and future validation requirements remain open, with no claim of real ChatGPT production compatibility or V1 release readiness. POC-04/07 requires separate product-owner approval before work begins.

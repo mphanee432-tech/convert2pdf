@@ -12,12 +12,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Windows development tools | Inspected | See dated toolchain below |
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
-| POC-02/03 | Automated and owner Windows Chrome verified (reconciled) | Fixture acceptance reconciled under Option B clarification; ready for owner closure. See experiments/poc-02-03/RESULTS.md. |
+| POC-02/03 | Verified and completed | Owner-approved closure on 2026-12-03; E2E harness blocker remains open. See experiments/poc-02-03/RESULTS.md. |
 | POC-04–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Owner closure of POC-02/03 and approval to start POC-04/07.
+POC-02/03 is closed. POC-04/07 is the next roadmap candidate, but its scope and implementation require separate product-owner approval. No subsequent experiment is authorized or started.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -91,3 +91,11 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - Against the corrected build at commit `aa4c5f944dc3ad9cd9adfc57fb38e3649d0591a0` (synthetic fixture server on localhost port `52967`), regular Windows Chrome passed complete (`known-complete`, `edges`, 12/12, scroll restored; also succeeded fresh after source loss), repeated missing (`incomplete`, `edges`, 11/12, `m03` missing, scroll restored), unknown (`unknown`, `unproven-edge`, 12/12 `m01`–`m12`, expected count `null`, scroll restored), stall (`incomplete`, `stream-timeout`, unfinished `m07` excluded, scroll restored), ordering conflict (`failed`, `ordering-conflict`, 1 error, `messages: []`, scroll restored), cancellation (`cancelled`, `messages: []`, scroll restored), source loss (`failed`, `source-lost`, `messages: []`, `unavailable` with restoration warning) and concurrent-capture rejection (`A synthetic capture is already running.`).
 - Infinite scrolling terminated safely with `outcome: incomplete`, `reason: time-limit`, `capturedCount: 18`, `orderingErrors: 0`, `restoration: restored` and warning `Capture is incomplete.`. The product owner approved **Option B**: accepting either `step-limit` or `time-limit` for manual infinite-scroll verification when safe termination, `incomplete` coverage, warnings and scroll restoration hold. Both configured safety limits (42 steps and 15 s) remain unchanged; Playwright retains deterministic `step-limit` coverage and Vitest adds a deterministic `time-limit` unit test.
 - Residual limitations: exact Chrome version string was not included in the manual summary; original-job continuation during concurrent rejection and regular-Chrome tab visibility were not independently verified/instrumented; Node.js 24 LTS, real ChatGPT capture, persistence/restart recovery and full V1 release gates remain open. See [experiment results](../experiments/poc-02-03/RESULTS.md). POC-02/03 is ready for owner closure; POC-04/07 awaits separate approval.
+
+## POC-02/03 owner-approved closure — 2026-12-03
+
+The product owner approved formal closure on 2026-12-03. Manual Windows Chrome verification was reconciled under approved Option B. Deterministic step-limit and time-limit tests are retained. Verified evidence is recorded in [experiment results](../experiments/poc-02-03/RESULTS.md). Earlier pending-verification and ready-for-closure statements above describe historical status. Production limitations and future validation requirements remain open.
+
+The latest closure verification passed typecheck, lint, 15/15 Vitest tests and the production build. The latest full Playwright run returned **15 passed, 2 failed**. The native Chromium hidden-source and visible-source tests remain unreliable during popup discovery, navigation or visibility handling; root cause is unconfirmed. Earlier 17/17 E2E success is historical evidence, not the latest result. There is no current full-suite green claim.
+
+For POC-02/03-CLOSE-FINAL, the owner approved Option B on 2026-12-03: stop harness investigation and commit these two closure documents despite the known E2E failures. This is a one-time documentation-only verification exception, separate from the earlier Option B synthetic infinite-scroll acceptance clarification. Standing verification rules and V1 release criteria remain unchanged. The harness issue stays open for future investigation. Real ChatGPT compatibility and V1 release criteria remain unverified. POC-04/07 requires separate owner approval and has not started.
