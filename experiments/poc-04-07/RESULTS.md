@@ -220,3 +220,32 @@ The product owner reversed the earlier MathJax deferral and explicitly approved 
 | `git diff --cached --check` | 0 | Passed |
 
 Note: Passing 17/17 E2E on this run satisfies the POC-04/07-03C verification gate, but **E2E-001** and the earlier unexplained POC-04/07-02 first-run timeout remain **open and deferred**. Production implementation, MathJax SVG output, PDF pagination/print (POC-05), and DOCX/OMML editability (POC-06) remain unverified.
+
+## POC-04/07 formal closure — 2026-12-03
+
+**Status:** **Closed by owner approval, with documented experimental limitations.** Production math functionality and V1 acceptance criteria (`AC-07`, `MAT-006`, and all other V1 requirements) remain **unverified and unchanged**.
+
+### Consolidated evidence summary
+
+- **Automated results (Chromium 159.0.8154.6 / Playwright 1.65.1 / Vitest 5.1.2, at commit `f0ce5c5`):**
+  - **Corpus & extraction (POC-04/07-01/02):** 17/17 math cases accounted for against the independent `oracle.json` (12 supported, 5 limited/unavailable, 0 unexpected failures); native MathML verified for DOM structural equivalence only (not exact original markup bytes); 16/16 Unicode scalar sequences exact (`e + U+0301` kept distinct from `U+00E9`).
+  - **Browser-native MathML & multilingual layout (POC-04/07-03A):** Stacked native MathML fraction verified with a measured 4 px unclipped vertical overflow in `<pre>` (`scrollHeight: 22 px` vs. `clientHeight: 18 px`); all 16 Unicode cases resolved expected `dir="auto"` direction (`arabic` / `mixed-bidi` -> `rtl`) with zero overflow/clipping.
+  - **KaTeX 0.19.1 (POC-04/07-03B, dev-only):** 12/13 TeX cases rendered cleanly offline (`#broken-tex` gave expected parse error), exact TeX recovered from `<annotation encoding="application/x-tex">` with `visualTwins: 1` suppressed, 6 local `.woff2` fonts loaded with zero external requests, and `trust: false` / `maxExpand: 1000` / `maxSize: 10` enforced against hostile TeX.
+  - **MathJax 4.1.3 CHTML (POC-04/07-03C, dev-only):** 14 cases recovered assistive MathML (`tex-source-unavailable-mathml-only`) with `visualTwins: 1` suppressed, order and independent repeated equations preserved, 6 local `.woff2` fonts + 1 dynamic font chunk loaded with zero external requests, and `ui/safe` + `maxMacros: 1000` blocking macro bombs, `javascript:`/`http` URLs, and `\require`.
+- **Owner manual visual verification (POC-04/07-03A, 2026-12-03):** Passed in regular Windows Chrome — native MathML fraction was stacked and readable, all 16 multilingual/Unicode samples appeared visually correct, and no visual defects were reported (regular Chrome version string was not supplied).
+- **Unverified / out-of-scope functionality:** Production math capture/rendering/export pipelines, UDM schema finalization, MathJax SVG output, production CSP/sanitization integration, PDF math fidelity, DOCX/OMML editability, and Node.js 24 LTS.
+
+### Explicitly open risks and limitations
+
+1. **Original TeX unavailable in tested standard MathJax CHTML:** Standard MathJax 4.1.3 CHTML exposed `0` `<annotation encoding="application/x-tex">` nodes; only assistive MathML was accessible in the DOM.
+2. **MathJax SVG unverified:** Only CommonHTML (`mjx-container[jax="CHTML"]`) was evaluated.
+3. **Oversized MathJax output:** MathJax 4 `ui/safe` did not clamp `\rule{1000em}{1000em}` (`16,176 × 17 px`), unlike KaTeX `maxSize: 10`; future host containers must enforce CSS size/overflow bounds.
+4. **Production CSP and sanitization implications:** KaTeX required `style-src-attr 'unsafe-inline'` and MathJax CHTML required `style-src-elem 'self' 'unsafe-inline'`, `style-src-attr 'unsafe-inline'`, and `menuOptions.settings.enrich: false` (to avoid a `blob:` worker) in isolated test servers. No production CSP relaxation is authorized.
+5. **Font redistribution license verification:** `@mathjax/mathjax-newcm-font@4.1.3` ships no top-level LICENSE file despite declaring `Apache-2.0` in `package.json`, and KaTeX font notices must be verified before any production bundling (G10).
+6. **PDF math fidelity pending POC-05:** Vertical overflow on native MathML / KaTeX / MathJax containers, pagination, font bundling, and searchable text remain to be tested in POC-05.
+7. **DOCX/OMML pending POC-06:** MathML-to-OMML conversion and actual Microsoft Word editability remain unverified.
+8. **E2E-001 and earlier unexplained E2E timeout:** Both remain open and deferred despite passing 17/17 E2E at `f0ce5c5`.
+
+### Next roadmap item
+
+- **POC-05 — PDF feasibility** (`prompts/04-PDF-POC.md`): **prepared, not authorized for implementation** (awaits separate owner approval).
