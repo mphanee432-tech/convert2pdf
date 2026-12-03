@@ -13,12 +13,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
 | POC-02/03 | Verified and completed | Owner-approved closure on 2026-12-03; E2E harness blocker remains open. See experiments/poc-02-03/RESULTS.md. |
-| POC-04/07 | POC-04/07-02 committed under Option B exception; E2E-001 open | Three focused extraction tests passed; both full E2E outcomes preserved. See [experiment results](../experiments/poc-04-07/RESULTS.md). |
+| POC-04/07 | POC-04/07-03A automated-verified; manual Chrome visual review pending | Native MathML and 16 Unicode cases evaluated; POC-04/07 not complete. See [experiment results](../experiments/poc-04-07/RESULTS.md). |
 | POC-05/06/08/09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-POC-02/03 is closed. POC-04/07-02 is committed under the owner's one-time Option B verification exception. E2E-001 remains open and deferred. POC-04/07-03 requires separate owner approval.
+Owner visual review of `experiments/poc-04-07/fixture.html` in Windows Chrome for POC-04/07-03A. E2E-001 remains open (unfixed intermittent harness issue). Further renderer experiments require separate owner approval.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -108,3 +108,7 @@ The owner authorized synthetic corpus and acceptance-oracle preparation only. Ad
 ## POC-04/07-02 — 2026-12-03
 
 All 17 fixture IDs were accounted for in order. Twelve supported cases and five limited or unavailable cases matched their source-recovery checks, with zero unexpected math failures (native MathML verified for DOM structural equivalence, not exact original markup bytes). Typecheck, lint, 19 unit tests, build, diff checks and three focused browser tests passed. The first full E2E run returned 14 passed and 3 failed, including an additional unexplained timeout waiting for the conversation page (not claimed fixed). An isolated rerun returned 15 passed and 2 failed, exclusively the known E2E-001 hidden/visible popup discovery cases. On 2026-12-03 the owner approved Option B: a one-time verification exception for POC-04/07-02 only, permitting commit and push while keeping both E2E outcomes recorded and E2E-001 open and deferred. This does not waive future test gates or authorize POC-04/07-03. See the [case inventory, verification commands and proposed next experiment](../experiments/poc-04-07/RESULTS.md).
+
+## POC-04/07-03A — 2026-12-03
+
+Evaluated browser-native MathML rendering (`#native`) and all 16 Unicode cases in bundled Chromium `159.0.8154.6` (`1280 × 720`, `Windows_NT 10.0.26300`) against `oracle.json` with no added libraries, fonts, permissions or production code changes. All 17 math IDs and all 16 Unicode code-point sequences matched the oracle; decomposed `e + U+0301` remained distinct from precomposed `U+00E9`; `arabic` and `mixed-bidi` resolved to `rtl` under `dir="auto"`; zero resource requests, script execution or DOM mutations occurred. Confirmed layout finding: stacked native MathML in `#native <pre>` exhibited a 4 px vertical box overflow (`scrollHeight: 22 px` vs. `clientHeight: 18 px`, `overflowY: visible`, unclipped) and compact glyph sizing (`5 px` numerator, `8 px` denominator). All 5 focused POC-04/07 Playwright tests, `pnpm typecheck`, `pnpm lint`, `pnpm test` (19/19), `pnpm build` (340.26 kB), `pnpm test:e2e` (17/17 in 2.8 m, zero retries) and `git diff --check` exited 0. Passing this E2E run does not close E2E-001 or explain the earlier POC-04/07-02 timeout; both remain documented as open. Owner visual glyph-shaping review in regular Windows Chrome and renderer-specific (KaTeX/MathJax) evaluation remain pending; POC-04/07 is not complete. See [experiment results](../experiments/poc-04-07/RESULTS.md).

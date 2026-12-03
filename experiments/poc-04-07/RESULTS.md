@@ -67,3 +67,65 @@ The fixture DOM was identical before and after extraction. The test observed zer
 Both runs reproduced E2E-001 in the hidden-source and visible-source cases at `conversation.spec.js:96`. Each timed out after five seconds waiting for the popup target, before capture assertions. The first run overlapped other checks, including a production build, and also failed the missing IDs / unproven coverage / ordering conflict test at line 168 while waiting 18 seconds for the conversation page. That test passed on the isolated rerun. Its initial timeout has no confirmed cause. Only the isolated rerun's failures were exclusively E2E-001.
 
 Diff and scope review found two experimental source/test files and two evidence documents. The original fixture, oracle, acceptance criteria, production code and E2E harness are unchanged. At the initial checkpoint, work remained local pending owner guidance. On 2026-12-03 the owner approved Option B: a one-time verification exception for POC-04/07-02 only, permitting commit and push while preserving both E2E outcomes (the first-run 14 passed / 3 failed result with its unexplained timeout and the isolated 15 passed / 2 failed rerun). The additional first-run timeout remains unexplained and is not claimed fixed; the two known E2E-001 failures remain open and deferred, and no full-suite green result is claimed. This exception does not waive future test gates or authorize POC-04/07-03.
+
+## POC-04/07-03A — Browser math and multilingual visual fidelity, 2026-12-03
+
+Evaluated browser-native MathML rendering and all 16 Unicode cases from the existing `fixture.html` and independent `oracle.json` without adding renderer libraries, fonts, production code changes or external network requests.
+
+### Environment and computed font measurements
+
+- **Browser:** Bundled Chromium `159.0.8154.6` (Playwright `1.65.1`)
+- **Viewport:** `1280 × 720`
+- **OS / runtime:** `Windows_NT 10.0.26300 (win32)`, Node.js `26.8.1`, pnpm `12.6.0`
+- **Computed fonts:**
+  - `#native math`: `fontFamily: "math"`, `fontSize: "16px"`
+  - `#native pre`: `fontFamily: "monospace"`, `fontSize: "13px"`
+  - All 16 `p[data-kind="unicode"]` elements: `fontFamily: "\"Times New Roman\""`, `fontSize: "16px"` (OS/browser font fallback renders non-Latin, emoji and mathematical alphanumeric glyphs; computed CSS `fontFamily` does not expose which system fallback font was selected)
+
+### Mathematics rendering and layout findings
+
+- **Native MathML (`#native`):** Verified `<math>` in the MathML namespace containing `<mfrac><mi>a</mi><mi>b</mi></mfrac>`. The numerator (`6.34 × 5 px`, bottom `1115.78`) rendered vertically above the denominator (`6.13 × 8 px`, top `1118.13`, `2.35 px` separation for the fraction bar) inside a `8.34 × 15.34 px` `<mfrac>` box, confirming stacked native fraction layout.
+- **Confirmed layout/fidelity issues:**
+  1. **Vertical box overflow on `#native`:** The stacked MathML fraction inside unstyled `<pre>` measured `scrollHeight: 22 px` vs. `clientHeight: 18 px` (`height: 17.59 px`), a **4 px vertical overflow**. Because `overflowY` is `visible`, nothing was clipped in the raw fixture, but production PDF/HTML containers with `overflow: hidden` or tight line-height would clip stacked native MathML vertically.
+  2. **Compact inline sizing:** At default `<pre>` styling, the stacked fraction glyphs measured `5 px` (numerator) and `8 px` (denominator) tall, indicating that reconstructed HTML/PDF needs explicit math font sizing and line-height headroom for legibility.
+  3. **No TeX renderer:** The 13 literal TeX strings render as raw text in browser-native HTML. Native MathML support does not prove KaTeX or MathJax compatibility.
+- **Source integrity and fallback diagnostics:** All 17 math IDs matched `oracle.json` in order. `#duplicate` yielded exactly one logical equation (`x^2`) without double counting its hidden visual span. `#missing` remained `source: null` (`source-unavailable`); `#broken-mathml` and `#unsafe` remained `inert-text` (`markup-text-only`); `#macro` and `#broken-tex` remained `literal-tex` (`syntax-unvalidated`). Zero DOM mutations, zero resource requests, zero script dialogs/errors, and zero active `img`, `script`, or `[onerror]` elements were observed.
+
+### Multilingual and Unicode findings
+
+- **Oracle comparison:** All 16 Unicode cases (`english`, `telugu`, `hindi`, `sanskrit`, `tamil`, `arabic`, `mixed-bidi`, `chinese`, `japanese`, `korean`, `greek-text`, `decomposed`, `precomposed`, `zwj`, `variation`, `math-alphabet`) preserved their exact DOM strings and exact Unicode scalar sequences (`codePoints`) from `oracle.json`.
+- **Normalization and bidi checks:** `decomposed` (`[101, 769]`) remained strictly distinct from `precomposed` (`[233]`), while both measured `7.11 × 17 px`. Under `dir="auto"`, `arabic` and `mixed-bidi` resolved to `computedDirection: "rtl"`, and LTR scripts resolved to `"ltr"`.
+- **Layout overflow:** All 16 cases had non-zero bounding boxes (`textWidth: 7.11–99.47 px`, `textHeight: 17 px`) with zero horizontal or vertical overflow (`horizontalOverflow: false`, `verticalOverflow: false`).
+- **Unverified glyph-shaping cases:** DOM code-point equality, non-zero bounding boxes, and temporary local screenshots (written under gitignored `test-results/math-focused/` and not committed) do **not** prove correct glyph shaping. Telugu, Hindi, Sanskrit, Tamil conjuncts/matras, Arabic contextual shaping, mixed RTL/LTR visual order, CJK, Greek, combining-accent placement (`é` vs `é`), ZWJ emoji (`👩‍💻`), heart variation selector (`♥️`), and mathematical alphanumerics (`𝔸𝑥`) all remain unverified for visual glyph shaping pending owner review in Windows Chrome.
+
+### Manual visual review instructions (Windows Chrome — pending)
+
+1. Open `G:\AI Tools and Resources\Gpt To PDF\Projects\experiments\poc-04-07\fixture.html` directly in regular Windows Chrome (no server or network access required; CSP blocks external resources and scripts).
+2. Inspect `#native` (`native-mathml`): confirm `a/b` renders as a legible stacked fraction without clipping, and note whether the small default size is readable.
+3. Inspect `#duplicate`, `#missing`, `#broken-mathml`, and `#unsafe`: confirm no broken image icon or alert dialog appears and raw escaped markup stays literal text.
+4. Inspect the 16 multilingual lines at the bottom:
+   - Check Telugu (`తెలుగు`), Hindi (`हिन्दी`), Sanskrit (`संस्कृतम्`), and Tamil (`தமிழ்`) for proper conjuncts/vowel signs (no detached dotted circles or tofu boxes).
+   - Check Arabic (`العربية`) and mixed bidi (`العربية ABC 123`) for connected right-to-left Arabic glyphs and expected visual order.
+   - Check Chinese (`中文`), Japanese (`日本語`), Korean (`한국어`), and Greek (`Ελληνικά`) for missing glyphs.
+   - Compare `decomposed` (`é`) and `precomposed` (`é`) visually for proper accent alignment.
+   - Check ZWJ emoji (`👩‍💻` renders as one woman technologist glyph, not two separate emoji), variation selector (`♥️` renders as red emoji heart rather than plain monochrome symbol, or note whichever Windows Chrome shows), and mathematical alphanumerics (`𝔸𝑥` renders blackboard-bold A and italic x, not tofu).
+5. Record the Windows Chrome version and any visual defects observed.
+
+### Remaining renderer-specific evaluation needs
+
+- Separate renderer-specific evaluation (KaTeX and/or MathJax) for TeX rendering, visual-to-source pairing in real renderer DOM, macro/error fallbacks, and local font bundling.
+- PDF print pagination/sizing and DOCX/OMML editability remain separate milestones (POC-05, POC-06). POC-04/07 is **not** complete.
+
+### POC-04/07-03A verification — 2026-12-03
+
+| Verification command | Exit | Result |
+|---|---:|---|
+| `pnpm exec playwright test -c experiments/poc-04-07 --workers=1 --output=test-results/math-focused` | 0 | 5 passed in 25.4 s (3 extraction + 2 visual/Unicode fidelity tests; `PLAYWRIGHT_BROWSERS_PATH=D:/DevCache/Playwright`) |
+| `pnpm typecheck` | 0 | Strict TypeScript and WXT preparation passed (8.4 s) |
+| `pnpm lint` | 0 | ESLint and Prettier passed; explicit ESLint and Prettier checks on `visual-fidelity.spec.js` also passed |
+| `pnpm test` | 0 | 19 Vitest tests passed in 4 files (7.8 s) |
+| `pnpm build` | 0 | Unchanged Chrome MV3 production build, 340.26 kB in 9 files (`activeTab` and `scripting` only) |
+| `pnpm test:e2e` | 0 | Rebuilt Chrome MV3 and passed 17/17 Playwright tests in 2.8 m with zero retries |
+| `git diff --check` | 0 | Passed |
+
+Note: Although all 17 Playwright E2E tests passed in this run, **E2E-001** (intermittent hidden/visible-source popup-discovery failures) and the earlier unexplained POC-04/07-02 first-run timeout remain **open** because neither root cause has been fixed. Temporary screenshots were written under gitignored `test-results/math-focused/` and were not committed. Owner visual review in regular Windows Chrome remains pending, and POC-04/07 is not complete.
