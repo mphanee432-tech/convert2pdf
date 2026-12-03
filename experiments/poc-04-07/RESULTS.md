@@ -139,3 +139,42 @@ Recorded separately from the automated Chromium measurements above:
 | `git diff --check` | 0 | Passed |
 
 Note: Although all 17 Playwright E2E tests passed in this run, **E2E-001** (intermittent hidden/visible-source popup-discovery failures) and the earlier unexplained POC-04/07-02 first-run timeout remain **open** because neither root cause has been fixed. Temporary screenshots were written under gitignored `test-results/math-focused/` and were not committed. POC-04/07-03A automated and owner manual visual verification both passed (with the regular Chrome version unsupplied and the 4 px `#native` overflow preserved); POC-04/07 overall remains in progress pending separately approved renderer evaluation.
+
+## POC-04/07-03B — KaTeX 0.19.1 local renderer evaluation, 2026-12-03
+
+Approved by the product owner (Option A, confirmed 2026-12-03: retain `katex@0.19.1` as an experimental-only `devDependency`; this does not authorize production integration, production CSP relaxation, or future dependency additions). Evaluates actual KaTeX DOM output, `<annotation encoding="application/x-tex">` source recovery, visual duplicate suppression, offline font loading, CSP behavior, and hostile-TeX safeguards against the independent `oracle.json`. Experimental measurements below are not production guarantees.
+
+### Dependency, license and asset audit
+
+- **Installed devDependency:** `katex@0.19.1` (`MIT`, `node_modules/katex/LICENSE` verified). Transitive dependency: `commander@15.1.0` (`MIT`, CLI-only, not bundled in browser).
+- **Security audit:** `pnpm audit --json` reported **0 vulnerabilities** across 282 reported dependencies.
+- **Measured Chrome-relevant local runtime assets:** `katex.min.js` (273,081 B), `katex.min.css` (24,793 B), and 20 `.woff2` font files (259,792 B) = **557,666 B (~545 kB)** total. Production MV3 bundle remains unchanged (`340.26 kB`, `activeTab` and `scripting` only) because `katex` is dev-only.
+
+### Rendering, extraction, CSP and security findings
+
+- **Oracle TeX rendering (13 `literal-tex` cases, `trust: false`, `maxExpand: 1000`, `maxSize: 10`, `throwOnError: true`):**
+  - **12/13 rendered cleanly** (`inline`, `display`, `fraction`, `radical`, `scripts`, `calculus`, `matrix`, `aligned`, `cases`, `greek`, `macro`, `duplicate`). `#display` (`\[E=mc^2\]`) required stripping outer `\[...\]` delimiters and passing `displayMode: true`. `#macro` (`\newcommand{\RR}{\mathbb{R}}\RR`) rendered cleanly in KaTeX `0.19.1`.
+  - **Exact source recovery & duplicate suppression:** `extractKatexMath()` recovered exact TeX from `.katex-mathml math annotation[encoding="application/x-tex"]` for all 12 rendered cases, confirmed `visualTwins: 1` (`.katex-html[aria-hidden="true"]`) with zero double counting, and left the DOM unchanged.
+  - **1/13 expected parse failure:** `#broken-tex` (`\frac{1}{`) threw `KaTeX parse error: Unexpected end of input in a macro argument, expected '}' at end of input: \frac{1}{` under `throwOnError: true` and produced an explicit `.katex-error` node under `throwOnError: false` without fabricating an equation.
+- **Offline font loading & CSP discovery:**
+  - Chromium loaded 6 local `.woff2` files (`KaTeX_Main-Regular`, `KaTeX_Math-Italic`, `KaTeX_Size1-Regular`, `KaTeX_Size3-Regular`, `KaTeX_Size4-Regular`, `KaTeX_AMS-Regular`) from `127.0.0.1` with **zero external requests**.
+  - **Confirmed CSP requirement (experimental test server only):** KaTeX's `.katex-html` output uses inline `style="..."` attributes for box positioning; `style-src 'self'` blocked them with CSP violations. Using `style-src-elem 'self'; style-src-attr 'unsafe-inline'` (keeping `script-src 'none'`, `img-src 'none'`, `connect-src 'none'`, `font-src 'self'`) rendered cleanly with zero CSP errors in the isolated test server. No production CSP relaxation is authorized; any future production KaTeX preview/PDF rendering would require explicit CSP and sanitization review.
+  - **Layout note:** Six inline KaTeX hosts (`inline`, `fraction`, `radical`, `scripts`, `calculus`, `macro`) showed unclipped vertical box overflow (`verticalOverflow: true`, `clipped: false`) out of default unstyled `<div>` line boxes, confirming that future reconstructed HTML/PDF math containers must avoid `overflow: hidden` and provide vertical headroom.
+- **Hostile TeX & DoS safeguards:** Macro bomb (`\def\a{\a\a}\a`) terminated via `maxExpand: 1000`; `\href{javascript:alert(1)}`, `\url{...}`, `\includegraphics{...}`, and `\htmlData{foo=bar}{x}` produced zero `a[href]`, zero `img`, zero `[data-foo]`, zero external requests, and zero script dialogs/errors; `\rule{1000em}{1000em}` was clamped by `maxSize: 10`. Over-budget extractor traversal (`16,384` nodes, `262,144` UTF-16 units, `32` attributes) returned empty case lists.
+- **Remaining open scope:** MathJax 4 (`<mjx-container>`) remains unevaluated (deferred per Option A); PDF pagination/print (POC-05) and DOCX/OMML (POC-06) remain separate milestones.
+
+### POC-04/07-03B verification — 2026-12-03
+
+| Verification command | Exit | Result |
+|---|---:|---|
+| `pnpm typecheck` | 0 | Strict TypeScript and WXT preparation passed |
+| `pnpm lint` | 0 | ESLint and Prettier passed; explicit ESLint and Prettier checks on `katex-extract.ts` and `katex-eval.spec.js` also passed |
+| `pnpm test` | 0 | 19 Vitest tests passed in 4 files (3.7 s) |
+| `pnpm exec playwright test -c experiments/poc-04-07 --workers=1 --output=test-results/math-focused` | 0 | 8 passed (3 extraction + 3 KaTeX evaluation + 2 visual/Unicode fidelity; `PLAYWRIGHT_BROWSERS_PATH=D:/DevCache/Playwright`) |
+| `pnpm build` | 0 | Unchanged Chrome MV3 production build, 340.26 kB in 9 files (`activeTab` and `scripting` only) |
+| `pnpm test:e2e` (initial run) | 1 | Rebuilt Chrome MV3; **16 passed, 1 failed** in 2.9 m (known intermittent E2E-001 visibility failure in `conversation.spec.js:472`, `source visible` test: `Expected: "visible", Received: "hidden"`) |
+| `pnpm test:e2e` (isolated rerun, Option B) | 0 | Rebuilt Chrome MV3 (`340.26 kB`); **17 passed, 0 failed** in 3.0 m with zero retries |
+| `pnpm audit --json` | 0 | 0 vulnerabilities across 282 reported dependencies |
+| `git diff --cached --check` | 0 | Passed |
+
+Both E2E runs are preserved above. Passing the isolated rerun satisfies the POC-04/07-03B verification gate, but **E2E-001** and the earlier unexplained POC-04/07-02 first-run timeout remain **open and deferred**. No production code, manifest permissions, production CSP, or E2E harness files were modified. POC-04/07 overall remains in progress.
