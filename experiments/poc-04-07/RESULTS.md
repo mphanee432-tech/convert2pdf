@@ -178,3 +178,45 @@ Approved by the product owner (Option A, confirmed 2026-12-03: retain `katex@0.1
 | `git diff --cached --check` | 0 | Passed |
 
 Both E2E runs are preserved above. Passing the isolated rerun satisfies the POC-04/07-03B verification gate, but **E2E-001** and the earlier unexplained POC-04/07-02 first-run timeout remain **open and deferred**. No production code, manifest permissions, production CSP, or E2E harness files were modified. POC-04/07 overall remains in progress.
+
+## POC-04/07-03C — MathJax 4.1.3 CHTML recognition and source recovery, 2026-12-03
+
+The product owner reversed the earlier MathJax deferral and explicitly approved installing `mathjax@4.1.3` (and its single transitive font package `@mathjax/mathjax-newcm-font@4.1.3`) as an experimental-only `devDependency` to validate `MAT-006`. SVG output was not evaluated in this experiment and remains unverified. Experimental measurements below are not production guarantees.
+
+### Dependency, license and resource evidence
+
+- **Installed devDependencies:** `mathjax@4.1.3` (`Apache-2.0`, `node_modules/mathjax/LICENSE` verified; 19.97 MB unpacked, 106 files) and transitive `@mathjax/mathjax-newcm-font@4.1.3` (`Apache-2.0` declared in `package.json`, New Computer Modern / GUST font heritage; 49.25 MB unpacked, 1,124 files; **no top-level LICENSE file shipped inside the font package**, a G10 notice gap if ever considered for production bundling).
+- **Security audit:** `pnpm audit --json` reported **0 vulnerabilities** across 284 reported dependencies.
+- **Measured CHTML asset footprint:** `tex-chtml.js` (997,445 B), `tex-mml-chtml.js` (997,558 B), `ui/safe.js` (6,375 B), and 105 `.woff2` font files in `@mathjax/mathjax-newcm-font/chtml/woff2/` (1,623,040 B / ~1.55 MB), plus dynamic JS font chunks (e.g. `chtml/dynamic/double-struck.js`). Production MV3 bundle remains unchanged (`340.26 kB`, `activeTab` and `scripting` only).
+
+### Source-recovery, duplicate suppression, offline and security findings
+
+- **DOM-only extraction (`extractMathJaxMath()`):** Never accesses `window.MathJax` or page JS globals, never reconstructs TeX from glyphs, and bounds traversal (`16,384` nodes, `262,144` UTF-16 units, `32` attributes).
+- **Key MathJax vs. KaTeX source-recovery difference:** Across 16 evaluated sections (13 `literal-tex` cases + `native` MathML + `missing` + 1 independent repeated `inline` equation):
+  - **0/16 exposed `<annotation encoding="application/x-tex">` in the DOM.** Standard MathJax 4.1.3 CHTML does **not** expose original TeX source in `<mjx-container>`; only `<mjx-assistive-mml>` MathML is accessible in the DOM.
+  - **14/16 recovered assistive MathML** (`inline`, `display`, `fraction`, `radical`, `scripts`, `calculus`, `matrix`, `aligned`, `cases`, `greek`, `macro`, `native`, `duplicate`, `repeat-inline`) with explicit diagnostic `tex-source-unavailable-mathml-only`, `visualTwins: 1` (`:scope > mjx-math`) suppressed (zero double counting), order and repeated independent equations preserved, and `native` `<mfrac>` structurally matching `oracle.json`.
+  - **2/16 had no container (`none` / `source-unavailable`):** `missing` (unavailable source) and `broken-tex` (`\frac{1}{`), because MathJax's TeX delimiter scanner skips unbalanced `{` inside `\(...\)` and leaves raw text untouched rather than emitting `<mjx-merror>` (unlike KaTeX's direct `renderToString` parse error).
+- **Offline loading & CSP requirements (isolated test server only):**
+  - Mapping `loader.paths` (`mathjax`, `mathjax-newcm`) and `chtml.fontURL` to `127.0.0.1` loaded 6 local `.woff2` files and 1 dynamic font chunk (`double-struck.js`) with **zero external requests**.
+  - **Confirmed CSP findings:** MathJax 4 CHTML requires `script-src 'self'`, `style-src-elem 'self' 'unsafe-inline'` (injected `<style>` tags), `style-src-attr 'unsafe-inline'`, and `font-src 'self'`. Additionally, MathJax 4's default speech enrichment attempts to spawn a **`blob:` Web Worker** (blocked by strict `script-src 'self'`); setting `menuOptions.settings.enrich: false` prevented the `blob:` worker cleanly. No production CSP relaxation is authorized.
+- **Hostile TeX & security findings (`ui/safe`, `maxMacros: 1000`, `maxBuffer: 5120`, `URLs: "none"`):**
+  - Macro bomb (`\def\a{\a\a}\a`) produced bounded `<mjx-merror>` (`mathjax-error` / `mathjax-tex-error`).
+  - `\href{javascript:alert(1)}`, `\url{https://invalid.example/trap}`, and `\require{https://invalid.example/evil.js}` produced zero `javascript:`/`http` links, zero `<img>`, zero external requests, and zero script dialogs/errors.
+  - **Confirmed `ui/safe` layout limitation:** Unlike KaTeX's `maxSize: 10`, MathJax 4 `ui/safe` did **not** clamp `\rule{1000em}{1000em}`, which rendered at **`16,176 × 17 px`**. Any future host displaying MathJax output must enforce CSS container width/overflow bounds.
+  - All 14 rendered CHTML containers also showed unclipped vertical box overflow (`clipped: false`) out of unstyled `<div>` line boxes.
+- **Remaining validation:** MathJax SVG output, PDF print/pagination (POC-05), and DOCX/OMML editability (POC-06) remain unverified.
+
+### POC-04/07-03C verification — 2026-12-03
+
+| Verification command | Exit | Result |
+|---|---:|---|
+| `pnpm exec playwright test -c experiments/poc-04-07 --workers=1 --output=test-results/math-focused` | 0 | **11 passed** in 13.2 s (3 extraction + 3 KaTeX + 3 MathJax + 2 visual/Unicode; `PLAYWRIGHT_BROWSERS_PATH=D:/DevCache/Playwright`) |
+| `pnpm typecheck` | 0 | Strict TypeScript and WXT preparation passed (2.8 s) |
+| `pnpm lint` | 0 | ESLint and Prettier passed; explicit ESLint and Prettier checks on `mathjax-extract.ts` and `mathjax-eval.spec.js` also passed |
+| `pnpm test` | 0 | **19 Vitest tests passed** in 4 files (3.8 s) |
+| `pnpm build` | 0 | Unchanged Chrome MV3 production build, 340.26 kB in 9 files (`activeTab` and `scripting` only) |
+| `pnpm test:e2e` | 0 | Rebuilt Chrome MV3; **17 passed, 0 failed** in 2.7 m with zero retries |
+| `pnpm audit --json` | 0 | 0 vulnerabilities across 284 reported dependencies |
+| `git diff --cached --check` | 0 | Passed |
+
+Note: Passing 17/17 E2E on this run satisfies the POC-04/07-03C verification gate, but **E2E-001** and the earlier unexplained POC-04/07-02 first-run timeout remain **open and deferred**. Production implementation, MathJax SVG output, PDF pagination/print (POC-05), and DOCX/OMML editability (POC-06) remain unverified.
