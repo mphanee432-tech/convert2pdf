@@ -13,12 +13,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
 | POC-02/03 | Verified and completed | Owner-approved closure on 2026-12-03; E2E harness blocker remains open. See experiments/poc-02-03/RESULTS.md. |
-| POC-04/07 | Begun — corpus task verified under one-time owner exception | POC-04/07-01 only; experiments/poc-04-07/RESULTS.md. |
+| POC-04/07 | POC-04/07-02 committed under Option B exception; E2E-001 open | Three focused extraction tests passed; both full E2E outcomes preserved. See [experiment results](../experiments/poc-04-07/RESULTS.md). |
 | POC-05/06/08/09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-POC-02/03 is closed. The owner authorized POC-04/07-01 corpus preparation. Review the corpus and verification evidence before authorizing extraction or further experiments.
+POC-02/03 is closed. POC-04/07-02 is committed under the owner's one-time Option B verification exception. E2E-001 remains open and deferred. POC-04/07-03 requires separate owner approval.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -104,3 +104,7 @@ For POC-02/03-CLOSE-FINAL, the owner approved Option B on 2026-12-03: stop harne
 ## POC-04/07-01 — 2026-12-03
 
 The owner authorized synthetic corpus and acceptance-oracle preparation only. Added 17 math/fallback and 16 Unicode cases plus Vitest integrity checks. Typecheck, lint, 19/19 Vitest tests and build passed (exit 0). Full Playwright returned 15 passed, 2 failed (exit 1), with both existing E2E-001 hidden/visible tests failing at popup discovery before capture assertions. Diff and corpus formatting checks passed. No production or harness changes. The owner approved Option A on 2026-12-03: a one-time baseline-aware verification exception for POC-04/07-01 only, permitting commit and push despite the two confirmed pre-existing E2E-001 failures. The blocker remains open; this is not a full-suite green claim or approval for future tasks. Extraction requires separate owner approval. See experiments/poc-04-07/RESULTS.md. Earlier statements that POC-04/07 had not started are historical. POC-02/03 closure and its unresolved E2E-001 blocker are preserved; its one-time documentation exception does not authorize pushing this new work with failing verification.
+
+## POC-04/07-02 — 2026-12-03
+
+All 17 fixture IDs were accounted for in order. Twelve supported cases and five limited or unavailable cases matched their source-recovery checks, with zero unexpected math failures (native MathML verified for DOM structural equivalence, not exact original markup bytes). Typecheck, lint, 19 unit tests, build, diff checks and three focused browser tests passed. The first full E2E run returned 14 passed and 3 failed, including an additional unexplained timeout waiting for the conversation page (not claimed fixed). An isolated rerun returned 15 passed and 2 failed, exclusively the known E2E-001 hidden/visible popup discovery cases. On 2026-12-03 the owner approved Option B: a one-time verification exception for POC-04/07-02 only, permitting commit and push while keeping both E2E outcomes recorded and E2E-001 open and deferred. This does not waive future test gates or authorize POC-04/07-03. See the [case inventory, verification commands and proposed next experiment](../experiments/poc-04-07/RESULTS.md).
