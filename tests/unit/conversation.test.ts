@@ -1,8 +1,9 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   ConversationCapture,
   CaptureError,
   launchSchema,
+  limits,
   snapshot,
 } from "../../src/poc-02-03/model";
 import type { Snapshot, Message } from "../../src/poc-02-03/model";
@@ -219,4 +220,49 @@ test("reports source loss and cannot claim unavailable restoration", async () =>
     restoration: "unavailable",
     messages: [],
   });
+});
+
+test("stops at the traversal time budget, reports incomplete coverage, and restores scroll", async () => {
+  let clock = 0;
+  const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+  const first = observation([message("m01", 0), message("m02", 1)], null);
+  const second = observation([message("m02", 1), message("m03", 2)], null);
+  let steps = 0;
+  let restores = 0;
+  try {
+    const result = await traverse(
+      {
+        async step() {
+          steps++;
+          if (steps === 1) {
+            clock = 1_000;
+            return first;
+          }
+          clock = limits.time;
+          return second;
+        },
+        async restore(positions) {
+          expect(positions).toEqual(first.positions);
+          restores++;
+          return true;
+        },
+      },
+      new AbortController().signal,
+      () => {},
+    );
+    expect(result).toMatchObject({
+      outcome: "incomplete",
+      coverage: "incomplete",
+      reason: "time-limit",
+      expectedCount: null,
+      capturedCount: 2,
+      orderingErrors: 0,
+      restoration: "restored",
+      warnings: ["Capture is incomplete."],
+    });
+    expect(result.messages.map(({ id }) => id)).toEqual(["m01", "m02"]);
+    expect([steps, restores]).toEqual([2, 1]);
+  } finally {
+    now.mockRestore();
+  }
 });

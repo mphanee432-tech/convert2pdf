@@ -12,12 +12,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | Windows development tools | Inspected | See dated toolchain below |
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
-| POC-02/03 | Implemented and automated-verified | Owner Windows Chrome verification and review pending. See experiments/poc-02-03/RESULTS.md. |
+| POC-02/03 | Automated and owner Windows Chrome verified (reconciled) | Fixture acceptance reconciled under Option B clarification; ready for owner closure. See experiments/poc-02-03/RESULTS.md. |
 | POC-04–09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Owner review and regular Windows Chrome retest of POC-02/03 termination. POC-04/07 awaits separate approval.
+Owner closure of POC-02/03 and approval to start POC-04/07.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -85,3 +85,9 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - In regular Windows Chrome (2026-12-02), the complete fixture returned all 12 IDs with reason edges and restored scroll. Missing returned 11 with m03 missing but repeatedly hit time-limit. Unknown returned m01–m09 with expected count null and hit time-limit. Both reported incomplete and restored scroll.
 - A controlled comparison with timer delivery withheld showed that the previous sampler stayed pending after an acknowledged render. The corrected sampler settles immediately on that acknowledgement via MutationObserver and clears its 180 ms watchdog. Chromium's hidden-tab scheduling amplifies that timer dependency. The owner machine's exact scheduling sequence was not recorded.
 - Automated verification on 2026-12-03 exited 0 across `pnpm typecheck`, `pnpm lint`, `pnpm test` (14 Vitest tests), `pnpm build` (340.26 kB, `activeTab` and `scripting` only) and `pnpm test:e2e` (17 Playwright tests in 2.9 m, including normal-scheduling hidden/visible source tests and the delayed-timer sampler test). The correction keeps the 15-second traversal budget and existing permissions. The [follow-up evidence and retest steps](../experiments/poc-02-03/RESULTS.md) cover the fixture outcomes. Regular Windows Chrome owner retest remains pending.
+
+## POC-02/03 manual acceptance reconciliation — 2026-12-03
+
+- Against the corrected build at commit `aa4c5f944dc3ad9cd9adfc57fb38e3649d0591a0` (synthetic fixture server on localhost port `52967`), regular Windows Chrome passed complete (`known-complete`, `edges`, 12/12, scroll restored; also succeeded fresh after source loss), repeated missing (`incomplete`, `edges`, 11/12, `m03` missing, scroll restored), unknown (`unknown`, `unproven-edge`, 12/12 `m01`–`m12`, expected count `null`, scroll restored), stall (`incomplete`, `stream-timeout`, unfinished `m07` excluded, scroll restored), ordering conflict (`failed`, `ordering-conflict`, 1 error, `messages: []`, scroll restored), cancellation (`cancelled`, `messages: []`, scroll restored), source loss (`failed`, `source-lost`, `messages: []`, `unavailable` with restoration warning) and concurrent-capture rejection (`A synthetic capture is already running.`).
+- Infinite scrolling terminated safely with `outcome: incomplete`, `reason: time-limit`, `capturedCount: 18`, `orderingErrors: 0`, `restoration: restored` and warning `Capture is incomplete.`. The product owner approved **Option B**: accepting either `step-limit` or `time-limit` for manual infinite-scroll verification when safe termination, `incomplete` coverage, warnings and scroll restoration hold. Both configured safety limits (42 steps and 15 s) remain unchanged; Playwright retains deterministic `step-limit` coverage and Vitest adds a deterministic `time-limit` unit test.
+- Residual limitations: exact Chrome version string was not included in the manual summary; original-job continuation during concurrent rejection and regular-Chrome tab visibility were not independently verified/instrumented; Node.js 24 LTS, real ChatGPT capture, persistence/restart recovery and full V1 release gates remain open. See [experiment results](../experiments/poc-02-03/RESULTS.md). POC-02/03 is ready for owner closure; POC-04/07 awaits separate approval.

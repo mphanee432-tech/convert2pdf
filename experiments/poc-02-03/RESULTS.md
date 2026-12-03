@@ -1,6 +1,6 @@
 # POC-02/03 results — dynamic and virtualized capture
 
-**Milestone M0 · Automated verification passed · Owner Windows Chrome verification pending**
+**Milestone M0 · Automated and owner Windows Chrome verification reconciled · Ready for owner closure**
 
 ## Hypothesis and architecture
 
@@ -106,6 +106,42 @@ Copy the exact URLs printed by the running server. The port is assigned at start
 
 Restart the fixture server and reload the unpacked extension after rebuilding. Start missing from the toolbar and leave the extension progress tab selected until it finishes. Expect 11 of 12, m03 missing, incomplete, reason edges and restored scroll. Repeat missing once. Use a fresh unknown route and expect m01–m12, expected count null, unknown, reason unproven-edge and restored scroll. Repeat unknown after switching back to the source immediately after starting, without manually scrolling. Record the exact Chrome version, fixture, which tab was foreground, counts, outcome, reason and restoration. The regular Chrome result is pending.
 
+## Owner Windows Chrome verification — 2026-12-03
+
+The owner tested the corrected production build from commit `aa4c5f944dc3ad9cd9adfc57fb38e3649d0591a0` in regular Windows Chrome against the synthetic fixture server on `127.0.0.1:52967`.
+
+### Approved Option B infinite-scroll acceptance clarification
+
+For the synthetic infinite-scrolling manual acceptance test, the product owner explicitly approved **Option B**: either `step-limit` or `time-limit` is acceptable, provided capture terminates safely, reports `incomplete` coverage, preserves the `Capture is incomplete.` warning, and restores scroll when the original source remains available. This clarifies the experimental manual acceptance condition only; it does not relax resource safeguards or alter production behavior. Both configured safety limits (42 scroll steps and 15-second traversal budget) remain unchanged.
+
+### Recorded manual results
+
+| Workflow / route | Observed Windows Chrome result | Notes and caveats |
+|---|---|---|
+| Complete | `outcome: known-complete`, `reason: edges`, `expectedCount: 12`, `capturedCount: 12`, zero missing/extra, zero ordering errors, `restoration: restored` | Exact fixture order and supported text matched provided reports; a fresh complete capture also succeeded after a source-loss failure. |
+| Missing | Repeated runs passed: `outcome: incomplete`, `reason: edges`, `expectedCount: 12`, `capturedCount: 11`, `missing: ["m03"]`, `restoration: restored` | Resolves the earlier 2026-12-02 `time-limit` failure. |
+| Unknown | `outcome: unknown`, `reason: unproven-edge`, `expectedCount: null`, `capturedCount: 12` (`m01`–`m12`), `restoration: restored` | Resolves the earlier 2026-12-02 `time-limit` failure. Progress-tab and source-tab visibility workflows were exercised per owner reports; no independently instrumented visibility measurements were recorded. |
+| Infinite | `outcome: incomplete`, `reason: time-limit`, `capturedCount: 18`, `orderingErrors: 0`, `restoration: restored`, warning `Capture is incomplete.` | Retained additional synthetic messages and did not falsely claim completeness. Recorded as observed (`time-limit`, not rewritten as `step-limit`) and accepted under Option B. |
+| Stall | `outcome: incomplete`, `reason: stream-timeout`, `restoration: restored` | Unfinished `m07` excluded from final message output. |
+| Conflict | `outcome: failed`, `reason: ordering-conflict`, `orderingErrors: 1`, `messages: []`, `restoration: restored` | Contradictory identity rejected without returning text. |
+| Cancellation | `outcome: cancelled`, `reason: cancelled`, `messages: []`, `restoration: restored` | Clean termination with scroll restored. |
+| Source loss | `outcome: failed`, `reason: source-lost`, `messages: []`, `restoration: unavailable` | Displayed appropriate scroll restoration warning. |
+| Concurrent capture | Second attempt displayed `A synthetic capture is already running.` and was rejected | Independent continuation of the first job was not separately verified in the manual evidence. |
+
+### Safety-limit behavior vs. deterministic stopping-reason tests
+
+In regular Chrome, real scheduling and background timer throttling determine whether an unbounded synthetic scroll hits the 15-second traversal budget (`time-limit`) or the 42-step scroll budget (`step-limit`) first; both enforce bounded termination with `incomplete` coverage and scroll restoration. In automated tests, the two limits are verified separately and deterministically:
+- Playwright E2E retains its strict `reason: "step-limit"` assertion on the `infinite` fixture in its controlled test environment.
+- Vitest (`tests/unit/conversation.test.ts`) deterministically verifies `reason: "time-limit"` using a mocked `performance.now()` clock without changing production traversal logic or introducing wall-clock browser flakiness.
+
+### Reconciliation limitations and unverified checks
+
+- The exact Windows Chrome version string was not included in the owner evidence summary.
+- Concurrent capture verified rejection of the second job, not independent continuation of the first job.
+- Regular Windows Chrome tab visibility was not independently instrumented.
+- Node.js 24 LTS remains untested.
+- Real ChatGPT DOM, virtualizer, active-branch, streaming, rich-content UDM, persistence/restart recovery, and full V1 release gates remain open.
+
 ## Next decision
 
-Review the measured evidence and complete the owner Chrome check before closing this experiment. For later adapter work, validate how source IDs, ordering anchors and terminal signals can be established before choosing production timeouts or promoting the schema. The mathematics experiment awaits separate approval.
+POC-02/03 automated and manual fixture evidence is reconciled and ready for owner closure. For later adapter work, validate how source IDs, ordering anchors and terminal signals can be established before choosing production timeouts or promoting the schema. POC-04/07 (mathematics and multilingual corpus) awaits separate owner approval.
