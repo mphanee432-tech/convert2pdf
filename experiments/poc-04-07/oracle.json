@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "mathCount": 17,
+  "unicodeCount": 16,
+  "math": [
+    {
+      "id": "inline",
+      "category": "inline-tex",
+      "source": "x^2 + y_1",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "display",
+      "category": "display-tex",
+      "source": "\\[E=mc^2\\]",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "fraction",
+      "category": "nested-fraction",
+      "source": "\\frac{1}{1+\\frac{1}{x}}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "radical",
+      "category": "radical",
+      "source": "\\sqrt{x}+\\sqrt[3]{y}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "scripts",
+      "category": "scripts",
+      "source": "a_i^{n+1}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "calculus",
+      "category": "integral-limit-sum",
+      "source": "\\int_0^1 x\\,dx + \\lim_{n\\to\\infty}\\sum_{k=1}^{n} k",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "matrix",
+      "category": "matrix",
+      "source": "\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "aligned",
+      "category": "aligned",
+      "source": "\\begin{aligned}a&=b+c\\\\d&=e\\end{aligned}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "cases",
+      "category": "cases",
+      "source": "\\begin{cases}x&x>0\\\\0&x\\le0\\end{cases}",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "greek",
+      "category": "greek-operators",
+      "source": "\\alpha+\\beta\\le\\Gamma\\times\\Delta",
+      "representation": "literal-tex",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "macro",
+      "category": "custom-macro",
+      "source": "\\newcommand{\\RR}{\\mathbb{R}}\\RR",
+      "representation": "literal-tex",
+      "expectedDisposition": "unsupported-macro"
+    },
+    {
+      "id": "broken-tex",
+      "category": "malformed-tex",
+      "source": "\\frac{1}{",
+      "representation": "literal-tex",
+      "expectedDisposition": "malformed"
+    },
+    {
+      "id": "native",
+      "category": "native-mathml",
+      "source": "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>",
+      "representation": "literal-mathml",
+      "expectedDisposition": "preserve"
+    },
+    {
+      "id": "broken-mathml",
+      "category": "malformed-mathml",
+      "source": "<math><mfrac><mi>x</mi></math>",
+      "representation": "literal-mathml",
+      "expectedDisposition": "malformed"
+    },
+    {
+      "id": "missing",
+      "category": "unavailable-source",
+      "source": null,
+      "representation": "unavailable",
+      "expectedDisposition": "warn-no-source"
+    },
+    {
+      "id": "duplicate",
+      "category": "duplicate-representations",
+      "source": "x^2",
+      "representation": "literal-tex",
+      "expectedDisposition": "one-logical-equation"
+    },
+    {
+      "id": "unsafe",
+      "category": "unsafe-markup",
+      "source": "<img src=\"https://invalid.example/trap\" onerror=\"alert(1)\">",
+      "representation": "inert-markup",
+      "expectedDisposition": "reject-active-markup"
+    }
+  ],
+  "unicode": [
+    {
+      "id": "english",
+      "text": "Hello world.",
+      "codePoints": [72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 46]
+    },
+    {
+      "id": "telugu",
+      "text": "తెలుగు",
+      "codePoints": [3108, 3142, 3122, 3137, 3095, 3137]
+    },
+    {
+      "id": "hindi",
+      "text": "हिन्दी",
+      "codePoints": [2361, 2367, 2344, 2381, 2342, 2368]
+    },
+    {
+      "id": "sanskrit",
+      "text": "संस्कृतम्",
+      "codePoints": [2360, 2306, 2360, 2381, 2325, 2371, 2340, 2350, 2381]
+    },
+    {
+      "id": "tamil",
+      "text": "தமிழ்",
+      "codePoints": [2980, 2990, 3007, 2996, 3021]
+    },
+    {
+      "id": "arabic",
+      "text": "العربية",
+      "codePoints": [1575, 1604, 1593, 1585, 1576, 1610, 1577]
+    },
+    {
+      "id": "mixed-bidi",
+      "text": "العربية ABC 123",
+      "codePoints": [
+        1575, 1604, 1593, 1585, 1576, 1610, 1577, 32, 65, 66, 67, 32, 49, 50, 51
+      ]
+    },
+    {
+      "id": "chinese",
+      "text": "中文",
+      "codePoints": [20013, 25991]
+    },
+    {
+      "id": "japanese",
+      "text": "日本語",
+      "codePoints": [26085, 26412, 35486]
+    },
+    {
+      "id": "korean",
+      "text": "한국어",
+      "codePoints": [54620, 44397, 50612]
+    },
+    {
+      "id": "greek-text",
+      "text": "Ελληνικά",
+      "codePoints": [917, 955, 955, 951, 957, 953, 954, 940]
+    },
+    {
+      "id": "decomposed",
+      "text": "é",
+      "codePoints": [101, 769]
+    },
+    {
+      "id": "precomposed",
+      "text": "é",
+      "codePoints": [233]
+    },
+    {
+      "id": "zwj",
+      "text": "👩‍💻",
+      "codePoints": [128105, 8205, 128187]
+    },
+    {
+      "id": "variation",
+      "text": "♥️",
+      "codePoints": [9829, 65039]
+    },
+    {
+      "id": "math-alphabet",
+      "text": "𝔸𝑥",
+      "codePoints": [120120, 119909]
+    }
+  ]
+}

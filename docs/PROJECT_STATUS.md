@@ -13,11 +13,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | INIT-001 | Verified and completed | Automated checks and owner Windows Chrome verification passed. See evidence below. |
 | POC-01 | Verified and completed | Fixture acceptance passed in automation and owner Windows Chrome checks. See experiments/poc-01/RESULTS.md. |
 | POC-02/03 | Verified and completed | Owner-approved closure on 2026-12-03; E2E harness blocker remains open. See experiments/poc-02-03/RESULTS.md. |
-| POC-04–09 | Not started | Roadmap/prompt files |
+| POC-04/07 | Begun — corpus task verified under one-time owner exception | POC-04/07-01 only; experiments/poc-04-07/RESULTS.md. |
+| POC-05/06/08/09 | Not started | Roadmap/prompt files |
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-POC-02/03 is closed. POC-04/07 is the next roadmap candidate, but its scope and implementation require separate product-owner approval. No subsequent experiment is authorized or started.
+POC-02/03 is closed. The owner authorized POC-04/07-01 corpus preparation. Review the corpus and verification evidence before authorizing extraction or further experiments.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -99,3 +100,7 @@ The product owner approved formal closure on 2026-12-03. Manual Windows Chrome v
 The latest closure verification passed typecheck, lint, 15/15 Vitest tests and the production build. The latest full Playwright run returned **15 passed, 2 failed**. The native Chromium hidden-source and visible-source tests remain unreliable during popup discovery, navigation or visibility handling; root cause is unconfirmed. Earlier 17/17 E2E success is historical evidence, not the latest result. There is no current full-suite green claim.
 
 For POC-02/03-CLOSE-FINAL, the owner approved Option B on 2026-12-03: stop harness investigation and commit these two closure documents despite the known E2E failures. This is a one-time documentation-only verification exception, separate from the earlier Option B synthetic infinite-scroll acceptance clarification. Standing verification rules and V1 release criteria remain unchanged. The harness issue stays open for future investigation. Real ChatGPT compatibility and V1 release criteria remain unverified. POC-04/07 requires separate owner approval and has not started.
+
+## POC-04/07-01 — 2026-12-03
+
+The owner authorized synthetic corpus and acceptance-oracle preparation only. Added 17 math/fallback and 16 Unicode cases plus Vitest integrity checks. Typecheck, lint, 19/19 Vitest tests and build passed (exit 0). Full Playwright returned 15 passed, 2 failed (exit 1), with both existing E2E-001 hidden/visible tests failing at popup discovery before capture assertions. Diff and corpus formatting checks passed. No production or harness changes. The owner approved Option A on 2026-12-03: a one-time baseline-aware verification exception for POC-04/07-01 only, permitting commit and push despite the two confirmed pre-existing E2E-001 failures. The blocker remains open; this is not a full-suite green claim or approval for future tasks. Extraction requires separate owner approval. See experiments/poc-04-07/RESULTS.md. Earlier statements that POC-04/07 had not started are historical. POC-02/03 closure and its unresolved E2E-001 blocker are preserved; its one-time documentation exception does not authorize pushing this new work with failing verification.

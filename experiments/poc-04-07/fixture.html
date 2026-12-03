@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>POC-04/07 synthetic corpus</title>
+  </head>
+  <body>
+    <main>
+      <h1>Math and Unicode corpus</h1>
+      <section id="inline" data-kind="math">
+        <h2>inline-tex</h2>
+        <pre>x^2 + y_1</pre>
+      </section>
+      <section id="display" data-kind="math">
+        <h2>display-tex</h2>
+        <pre>\[E=mc^2\]</pre>
+      </section>
+      <section id="fraction" data-kind="math">
+        <h2>nested-fraction</h2>
+        <pre>\frac{1}{1+\frac{1}{x}}</pre>
+      </section>
+      <section id="radical" data-kind="math">
+        <h2>radical</h2>
+        <pre>\sqrt{x}+\sqrt[3]{y}</pre>
+      </section>
+      <section id="scripts" data-kind="math">
+        <h2>scripts</h2>
+        <pre>a_i^{n+1}</pre>
+      </section>
+      <section id="calculus" data-kind="math">
+        <h2>integral-limit-sum</h2>
+        <pre>\int_0^1 x\,dx + \lim_{n\to\infty}\sum_{k=1}^{n} k</pre>
+      </section>
+      <section id="matrix" data-kind="math">
+        <h2>matrix</h2>
+        <pre>\begin{pmatrix}a&amp;b\\c&amp;d\end{pmatrix}</pre>
+      </section>
+      <section id="aligned" data-kind="math">
+        <h2>aligned</h2>
+        <pre>\begin{aligned}a&amp;=b+c\\d&amp;=e\end{aligned}</pre>
+      </section>
+      <section id="cases" data-kind="math">
+        <h2>cases</h2>
+        <pre>\begin{cases}x&amp;x&gt;0\\0&amp;x\le0\end{cases}</pre>
+      </section>
+      <section id="greek" data-kind="math">
+        <h2>greek-operators</h2>
+        <pre>\alpha+\beta\le\Gamma\times\Delta</pre>
+      </section>
+      <section id="macro" data-kind="math">
+        <h2>custom-macro</h2>
+        <pre>\newcommand{\RR}{\mathbb{R}}\RR</pre>
+      </section>
+      <section id="broken-tex" data-kind="math">
+        <h2>malformed-tex</h2>
+        <pre>\frac{1}{</pre>
+      </section>
+      <section id="native" data-kind="math">
+        <h2>native-mathml</h2>
+        <pre><math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac><mi>a</mi><mi>b</mi></mfrac></math></pre>
+      </section>
+      <section id="broken-mathml" data-kind="math">
+        <h2>malformed-mathml</h2>
+        <pre>&lt;math&gt;&lt;mfrac&gt;&lt;mi&gt;x&lt;/mi&gt;&lt;/math&gt;</pre>
+      </section>
+      <section id="missing" data-kind="math">
+        <h2>unavailable-source</h2>
+        <pre>[visual equation; original source unavailable]</pre>
+      </section>
+      <section id="duplicate" data-kind="math">
+        <h2>duplicate-representations</h2>
+        <pre><span data-visual aria-hidden="true">x²</span><code data-source>x^2</code></pre>
+      </section>
+      <section id="unsafe" data-kind="math">
+        <h2>unsafe-markup</h2>
+        <pre>
+&lt;img src=&quot;https://invalid.example/trap&quot; onerror=&quot;alert(1)&quot;&gt;</pre>
+      </section>
+      <p id="english" data-kind="unicode" dir="auto">Hello world.</p>
+      <p id="telugu" data-kind="unicode" dir="auto">తెలుగు</p>
+      <p id="hindi" data-kind="unicode" dir="auto">हिन्दी</p>
+      <p id="sanskrit" data-kind="unicode" dir="auto">संस्कृतम्</p>
+      <p id="tamil" data-kind="unicode" dir="auto">தமிழ்</p>
+      <p id="arabic" data-kind="unicode" dir="auto">العربية</p>
+      <p id="mixed-bidi" data-kind="unicode" dir="auto">العربية ABC 123</p>
+      <p id="chinese" data-kind="unicode" dir="auto">中文</p>
+      <p id="japanese" data-kind="unicode" dir="auto">日本語</p>
+      <p id="korean" data-kind="unicode" dir="auto">한국어</p>
+      <p id="greek-text" data-kind="unicode" dir="auto">Ελληνικά</p>
+      <p id="decomposed" data-kind="unicode" dir="auto">é</p>
+      <p id="precomposed" data-kind="unicode" dir="auto">é</p>
+      <p id="zwj" data-kind="unicode" dir="auto">👩‍💻</p>
+      <p id="variation" data-kind="unicode" dir="auto">♥️</p>
+      <p id="math-alphabet" data-kind="unicode" dir="auto">𝔸𝑥</p>
+    </main>
+  </body>
+</html>
