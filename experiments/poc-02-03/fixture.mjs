@@ -105,7 +105,6 @@ function textAt(index) {
   );
 }
 function render() {
-  root.dataset.renderedTop = String(view.scrollTop);
   root.dataset.loading = pending ? "yes" : "no";
   root.dataset.oldest = first === 0 && scenario !== "unknown" ? "yes" : "no";
   root.dataset.newest =
@@ -141,6 +140,7 @@ function render() {
     button.hidden = id !== "m06";
     button.setAttribute("aria-expanded", String(expanded));
   }
+  root.dataset.renderedTop = String(view.scrollTop);
 }
 
 let lastScroll = -1;

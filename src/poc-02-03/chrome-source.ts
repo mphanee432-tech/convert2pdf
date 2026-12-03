@@ -68,8 +68,6 @@ export function chromeSource(launch: Launch): Source {
       mode,
       identity,
       origins,
-      interval: limits.interval,
-      quiet: limits.quiet,
       sample: limits.sample,
     };
     const tab = await browser.tabs.get(launch.tabId).catch(() => null);

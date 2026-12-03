@@ -17,7 +17,7 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 | M1–M8 | Not started | Roadmap |
 
 ## Current next task
-Owner review and regular Windows Chrome verification of POC-02/03. POC-04/07 awaits separate approval.
+Owner review and regular Windows Chrome retest of POC-02/03 termination. POC-04/07 awaits separate approval.
 
 ## Open technical risks
 Direct browser-only PDF without debugger; virtualized ordering/completeness; MathML-to-OMML coverage and actual Word editing; Indic/CJK/RTL shaping; 1000-page performance; arbitrary original styling; widgets/cross-origin capture; dependency license/bundle compatibility. Strict unknown coverage policy, timers and exact resource budgets need evidence. No validated release date.
@@ -79,3 +79,9 @@ Scope covers the toolbar shell (UI-001), local operation and minimum permissions
 - The complete fixture captured 12/12 IDs in order, with exact roles and supported text, 100% fixture recall and precision, no duplicate output IDs, and no missing, extra or inactive-branch records. Delayed loading, slot recycling, final streaming text, safe expansion and zero trap activations were observed. The monitored requests were the three expected localhost fixture resources. MV3 still declares activeTab and scripting only.
 - Automated evidence includes 14 passing Vitest and 14 passing Playwright tests, including the prior static export. Separate cases checked missing and unknown coverage, ordering conflict, step and stream limits, toolbar reopen and job exclusion, cancellation, source navigation and loss, and scroll restoration when the original document remained available.
 - Owner Windows Chrome verification is pending. The [experiment results](../experiments/poc-02-03/RESULTS.md) record exact test evidence, local fixture commands and prototype limits. Node.js 24 LTS remains untested. The UDM and capture budgets remain provisional, and full V1 release gates remain open.
+
+## POC-02/03 manual termination follow-up — 2026-12-03
+
+- In regular Windows Chrome (2026-12-02), the complete fixture returned all 12 IDs with reason edges and restored scroll. Missing returned 11 with m03 missing but repeatedly hit time-limit. Unknown returned m01–m09 with expected count null and hit time-limit. Both reported incomplete and restored scroll.
+- A controlled comparison with timer delivery withheld showed that the previous sampler stayed pending after an acknowledged render. The corrected sampler settles immediately on that acknowledgement via MutationObserver and clears its 180 ms watchdog. Chromium's hidden-tab scheduling amplifies that timer dependency. The owner machine's exact scheduling sequence was not recorded.
+- Automated verification on 2026-12-03 exited 0 across `pnpm typecheck`, `pnpm lint`, `pnpm test` (14 Vitest tests), `pnpm build` (340.26 kB, `activeTab` and `scripting` only) and `pnpm test:e2e` (17 Playwright tests in 2.9 m, including normal-scheduling hidden/visible source tests and the delayed-timer sampler test). The correction keeps the 15-second traversal budget and existing permissions. The [follow-up evidence and retest steps](../experiments/poc-02-03/RESULTS.md) cover the fixture outcomes. Regular Windows Chrome owner retest remains pending.

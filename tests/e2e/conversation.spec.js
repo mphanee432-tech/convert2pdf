@@ -1,17 +1,24 @@
 import { chromium, expect, test as base } from "@playwright/test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { usingNativeTiming } from "./native-timing.js";
 import path from "node:path";
 import { serveConversation } from "../../experiments/poc-02-03/serve-fixture.mjs";
 import { attachPopup } from "./chrome-action.js";
 import { expectedMessages } from "./conversation-oracle.js";
+import { sourceStep } from "../../src/poc-02-03/source.ts";
 
 const build = path.resolve(".output/chrome-mv3");
 const test = base.extend({
-  context: async ({}, use) => {
+  normalTimerScheduling: [false, { option: true }],
+  context: async ({ normalTimerScheduling }, use) => {
     const profiles = "D:/DevCache/Playwright/gpt-to-pdf-profiles";
     await mkdir(profiles, { recursive: true });
     const profile = await mkdtemp(path.join(profiles, "poc-02-03-"));
     try {
+      if (normalTimerScheduling) {
+        await usingNativeTiming(profile, build, use);
+        return;
+      }
       const context = await chromium.launchPersistentContext(profile, {
         channel: "chromium",
         headless: false,
@@ -90,7 +97,7 @@ async function nativePopup({ session, id, source }) {
   return { url, command: await attachPopup(session, popup.targetId) };
 }
 
-async function start(harness) {
+async function start(harness, { clickViaDom = false } = {}) {
   const { context } = harness;
   const { command, url } = await nativePopup(harness);
   async function evaluate(expression) {
@@ -109,20 +116,25 @@ async function start(harness) {
       { timeout: 12_000 },
     )
     .toContain("Capture synthetic conversation");
-  const center = await evaluate(
-    "(() => { const r = (" +
-      button +
-      ").getBoundingClientRect(); return { x:r.left+r.width/2, y:r.top+r.height/2 }; })()",
-  );
-
   const before = new Set(context.pages());
-  for (const type of ["mousePressed", "mouseReleased"]) {
-    await command("Input.dispatchMouseEvent", {
-      type,
-      ...center,
-      button: "left",
-      clickCount: 1,
-    });
+  if (clickViaDom) {
+    // The real toolbar action already granted activeTab. Schedule the click after CDP replies.
+    await evaluate("setTimeout(() => (" + button + ").click(), 0)");
+  } else {
+    const center = await evaluate(
+      "(() => { const r = (" +
+        button +
+        ").getBoundingClientRect(); return { x:r.left+r.width/2, y:r.top+r.height/2 }; })()",
+    );
+
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await command("Input.dispatchMouseEvent", {
+        type,
+        ...center,
+        button: "left",
+        clickCount: 1,
+      });
+    }
   }
   let report;
   await expect
@@ -441,3 +453,126 @@ for (const [event, disrupt] of [
     },
   );
 }
+
+test.describe("with Chromium background timer throttling enabled", () => {
+  test.use({ normalTimerScheduling: true });
+  for (const visibility of ["hidden", "visible"]) {
+    test(
+      "terminates missing and unknown captures with the source " + visibility,
+      async ({ harness }) => {
+        const actual = [];
+        for (const route of ["missing", "unknown"]) {
+          const original = await load(harness, route);
+          const { report } = await start(harness, { clickViaDom: true });
+          await (
+            visibility === "visible" ? harness.source : report
+          ).bringToFront();
+          await expect
+            .poll(() => harness.source.evaluate(() => document.visibilityState))
+            .toBe(visibility);
+          await expect
+            .poll(() => report.evaluate(() => document.visibilityState))
+            .toBe(visibility === "visible" ? "hidden" : "visible");
+          const result = await finished(report);
+          expect(await positions(harness.source)).toEqual(original);
+          actual.push({
+            route,
+            outcome: result.outcome,
+            reason: result.reason,
+            expectedCount: result.expectedCount,
+            capturedCount: result.capturedCount,
+            missing: result.missing,
+            restoration: result.restoration,
+            messages: result.messages,
+          });
+          await report.close();
+        }
+        console.log(
+          visibility + " source timing results",
+          actual.map(({ messages, ...result }) => ({
+            ...result,
+            ids: messages.map(({ id }) => id),
+          })),
+        );
+        expect(actual).toEqual([
+          {
+            route: "missing",
+            outcome: "incomplete",
+            reason: "edges",
+            expectedCount: 12,
+            capturedCount: 11,
+            missing: ["m03"],
+            restoration: "restored",
+            messages: expectedMessages.filter(({ id }) => id !== "m03"),
+          },
+          {
+            route: "unknown",
+            outcome: "unknown",
+            reason: "unproven-edge",
+            expectedCount: null,
+            capturedCount: 12,
+            missing: null,
+            restoration: "restored",
+            messages: expectedMessages,
+          },
+        ]);
+      },
+    );
+  }
+});
+
+test("a committed fixture render wakes the sampler while its timer is delayed", async ({
+  harness,
+}) => {
+  await load(harness, "unknown");
+  const { source } = harness;
+  await source.evaluate(() => {
+    const root = document.querySelector("[data-conversation-fixture]");
+    root.dataset.renderedTop = "-1";
+    for (const button of root.querySelectorAll("[data-poc-expand]"))
+      button.disabled = true;
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 55 || delay === 180) {
+        root.dataset.testSamplerWaiting = "yes";
+        return schedule(callback, 60_000, ...args);
+      }
+      return schedule(callback, delay, ...args);
+    };
+  });
+  let result;
+  const sampling = source
+    .evaluate(sourceStep, {
+      job: "123e4567-e89b-42d3-a456-426614174000",
+      sequence: 0,
+      url: source.url(),
+      mode: "observe",
+      identity: null,
+      origins: null,
+      interval: 55,
+      quiet: 30,
+      sample: 180,
+    })
+    .then(
+      (snapshot) => {
+        result = snapshot;
+      },
+      (error) => {
+        result = { error: error.message };
+      },
+    );
+  await expect(source.locator(fixtureRoot)).toHaveAttribute(
+    "data-test-sampler-waiting",
+    "yes",
+  );
+  expect(result).toBeUndefined();
+  await source.evaluate(() => {
+    const view = document.querySelector("[data-poc-view]");
+    document.querySelector("[data-conversation-fixture]").dataset.renderedTop =
+      String(view.scrollTop);
+  });
+  await expect
+    .poll(() => result, { timeout: 5_000 })
+    .toMatchObject({ settled: true, loading: false, sequence: 0 });
+  await sampling;
+});

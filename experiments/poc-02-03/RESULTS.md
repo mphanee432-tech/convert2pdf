@@ -25,7 +25,7 @@ The complete fixture includes Telugu, Hindi, Arabic, Chinese, a decomposed accen
 
 ## Budget and limits
 
-These are experiment settings, not production thresholds. Scroll increments are 75% of the inner viewport. Sampling uses a 55 ms polling interval, a 30 ms quiet interval and a 180 ms per-sample target. Waits for loading or streaming are budgeted at 6.5 seconds. The job uses a 42-step scroll limit and 15-second traversal budget. It caps observed messages at 150 and accumulated UTF-16 text at 120,000 code units. Each DOM sample caps its rows and text-node traversal. The observer disconnects at the end of each operation.
+These are experiment settings, not production thresholds. Scroll increments are 75% of the inner viewport. Before the timing fix, each sample polled on a 55 ms timer and required a 30 ms quiet interval, with a 180 ms target. The corrected sampler checks the acknowledged fixture state immediately and after relevant DOM mutations, with one 180 ms fallback timer per sample. Waits for loading or streaming are budgeted at 6.5 seconds. The job uses a 42-step scroll limit and 15-second traversal budget. It caps observed messages at 150 and accumulated UTF-16 text at 120,000 code units. Each DOM sample caps its rows and text-node traversal. The observer disconnects at the end of each operation.
 
 Tab throttling and Chromium scheduling influence wall-clock timing. Closing or reloading the progress tab ends its in-memory job. Explicit cancellation lets the page perform and report restoration. Abrupt page teardown can interrupt restoration. Scroll offsets are restored for the window and both fixture containers when the source survives. The fixture's approved expansion remains open during that fixture session. The experiment has no persistence or restart recovery. Route and markup markers scope the fixture and provide no authentication.
 
@@ -50,6 +50,40 @@ The Playwright suite ran in 3.6 minutes. After correcting a test log label, the 
 
 The first installed runs exposed two integration assumptions. Chromium supplied an opaque 32-hex-character document ID, and extension argument serialization could change object-key order. The corrected handoff validates the observed ID format and compares identity fields structurally. A subsequent diagnostic run captured nine of twelve IDs and correctly reported incomplete coverage because the hidden tab deferred its scroll event. Fixture rendering now also observes its scroll offset on a timer, and the collector requires acknowledgement of the rendered offset before advancing. Owner Chrome verification remains pending.
 
+## Windows Chrome timing follow-up — 2026-12-02
+
+The owner reported these results before the timing fix.
+
+| Fixture | Observed result in regular Chrome | Expected result |
+|---|---|---|
+| Complete | Known complete, 12 of 12, reason edges, no missing or extra IDs, scroll restored | Same |
+| Missing | Incomplete, 11 of 12, m03 missing, repeated time-limit outcomes, scroll restored | Incomplete with reason edges |
+| Unknown | Incomplete, 9 of 12 oracle IDs (m01–m09), expected count null, reason time-limit, scroll restored | All 12 observed with unknown coverage and reason unproven-edge |
+
+The unknown run reported 11 overlap transitions, 67 duplicate observations, 19 recycled slots and zero ordering errors. Neither timed-out run claimed completion.
+
+### Investigation — 2026-12-03
+
+The old sampler used MutationObserver to reset a quiet-period clock, so a committed render still needed a later timer callback to unblock capture. Leaving the progress tab active hides the source, and Chromium can batch hidden-tab timers. That can spend much of the 15-second traversal budget on scheduling even as the fixture renders and scrolling progresses. The earlier browser test launch used Playwright's default switch that disables background timer throttling. The new timing tests launch bundled Chromium with normal scheduling and attach with `noDefaults` to avoid Playwright's focus emulation. They assert the actual visibility of both source and progress tabs. [Chromium timer scheduling](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)
+
+A controlled baseline comparison withheld timer delivery and sent the same render acknowledgement to both versions. The old sampler remained pending on its 55 ms poll. The corrected sampler settled via its observer and cleared its 180 ms watchdog. Native Chrome tracing on the owner machine remains pending.
+
+The fixture now publishes its rendered offset after it has updated the recycled rows. The sampler checks the committed offset and loading state before advancing, including on observer callbacks. It uses a single watchdog fallback. A stalled stream remains bounded, and a physical edge without authoritative evidence still yields unknown coverage. The 15-second traversal budget, 6.5-second loading/streaming wait and 42-scroll limit are unchanged.
+
+The initial foreground/background diagnostic harness was inconclusive because Playwright's focus emulation kept the source logically visible. A separate CDP session could not undo the existing session's override. Those attempts are not evidence of a passing background capture. The revised harness launches bundled Chromium with normal timer scheduling, reads the WebSocket endpoint from `DevToolsActivePort` and attaches with `noDefaults` using an isolated D: profile and no personal Chrome profile. Background tab suspension, heavy system load or delayed fixture timers can still exhaust the unchanged budgets. Abrupt progress-tab teardown retains the previously documented restoration limitation.
+
+### Follow-up automated verification — 2026-12-03
+
+| Command | Exit | Observed outcome |
+|---|---:|---|
+| pnpm typecheck | 0 | Strict TypeScript and WXT preparation passed |
+| pnpm lint | 0 | ESLint and Prettier passed |
+| pnpm test | 0 | 14 Vitest tests passed in 3 files |
+| pnpm build | 0 | Chrome MV3 production build, 340.26 kB in 9 files (`activeTab` and `scripting` only) |
+| pnpm test:e2e | 0 | Rebuilt Chrome MV3 and passed 17 Playwright tests in 2.9 m with zero retries (all 14 prior tests plus hidden/visible normal-scheduling tests and delayed-timer sampler test) |
+
+Under normal Chromium timer scheduling, both hidden-source (31.9 s for both routes) and visible-source (13.8 s for both routes) runs produced `missing` as `incomplete` with `reason: edges`, 11 of 12 (`m03` missing) and restored scroll, and `unknown` as `unknown` with `reason: unproven-edge`, 12 of 12 (`m01`–`m12`), expected count `null` and restored scroll. Regular Windows Chrome manual retest remains pending.
+
 ## Manual Windows Chrome verification
 
 From PowerShell:
@@ -67,6 +101,10 @@ Copy the exact URLs printed by the running server. The port is assigned at start
 5. Start a fresh stall capture, then reload the source URL or close the source tab while streaming. Expect failed with source-lost and restoration unavailable. Use a fresh fixture to verify a new capture can start.
 6. Inspect the report in the extension tab. Use **Clear report** or close the tab to discard it. Check the extension card's **Errors** entry if present. Record the observed Chrome version and positive, negative and restoration results. Keep the evidence synthetic.
 7. Press Ctrl+C in the PowerShell window running this fixture server.
+
+### Timing retest
+
+Restart the fixture server and reload the unpacked extension after rebuilding. Start missing from the toolbar and leave the extension progress tab selected until it finishes. Expect 11 of 12, m03 missing, incomplete, reason edges and restored scroll. Repeat missing once. Use a fresh unknown route and expect m01–m12, expected count null, unknown, reason unproven-edge and restored scroll. Repeat unknown after switching back to the source immediately after starting, without manually scrolling. Record the exact Chrome version, fixture, which tab was foreground, counts, outcome, reason and restoration. The regular Chrome result is pending.
 
 ## Next decision
 

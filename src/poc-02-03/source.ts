@@ -7,8 +7,6 @@ export type Command = {
   mode: "observe" | "up" | "down" | "restore";
   identity: Identity | null;
   origins: Positions | null;
-  interval: number;
-  quiet: number;
   sample: number;
 };
 
@@ -93,18 +91,10 @@ export async function sourceStep(command: Command) {
         sequence: command.sequence,
         error: "data-limit",
       };
-    let lastMutation = performance.now();
-    const observer = new MutationObserver(() => {
-      lastMutation = performance.now();
-    });
-    observer.observe(root, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true,
-    });
-    const started = performance.now();
-    function expandVisible(container: HTMLElement) {
+    function expandVisible(
+      container: HTMLElement,
+      attempted: Set<HTMLButtonElement>,
+    ) {
       for (const row of container.children) {
         if (
           !(row instanceof HTMLElement) ||
@@ -120,15 +110,57 @@ export async function sourceStep(command: Command) {
           ) &&
           !button.form &&
           !button.hidden &&
-          !button.disabled
+          !button.disabled &&
+          !attempted.has(button)
         ) {
+          attempted.add(button);
           button.click();
           expanded++;
         }
       }
     }
-    try {
-      expandVisible(track);
+    const ready = () =>
+      root.dataset.renderedTop === String(view.scrollTop) &&
+      root.dataset.loading !== "yes";
+
+    // A committed fixture render can wake the sampler before a hidden-tab timer.
+    settled = await new Promise<boolean>((resolve) => {
+      const attempted = new Set<HTMLButtonElement>();
+      const finish = (result: boolean) => {
+        observer.disconnect();
+        clearTimeout(watchdog);
+        resolve(result);
+      };
+      const check = (changed: boolean) => {
+        if (track.children.length > 20) {
+          finish(false);
+          return;
+        }
+        expandVisible(track, attempted);
+        if (!ready()) return;
+        const streaming = Array.from(track.children).some(
+          (row) =>
+            row instanceof HTMLElement &&
+            !row.hidden &&
+            row.dataset.branch === branch &&
+            row.dataset.streaming === "yes",
+        );
+        if (changed || !streaming) finish(true);
+      };
+      const observer = new MutationObserver(() => check(true));
+      const watchdog = setTimeout(() => finish(ready()), command.sample);
+      observer.observe(root, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: [
+          "data-rendered-top",
+          "data-loading",
+          "data-streaming",
+          "aria-expanded",
+        ],
+      });
       if (command.mode === "up" || command.mode === "down") {
         const pixels = Math.max(1, Math.floor(view.clientHeight * 0.75));
         view.scrollBy({
@@ -136,29 +168,8 @@ export async function sourceStep(command: Command) {
           behavior: "instant",
         });
       }
-      while (true) {
-        await new Promise<void>((resolve) =>
-          globalThis.setTimeout(resolve, command.interval),
-        );
-        if (track.children.length > 20)
-          return {
-            job: command.job,
-            sequence: command.sequence,
-            error: "data-limit",
-          };
-        const previousExpansions = expanded;
-        expandVisible(track);
-        const now = performance.now();
-        settled =
-          expanded === previousExpansions &&
-          now - lastMutation >= command.quiet &&
-          root.dataset.renderedTop === String(view.scrollTop) &&
-          root.dataset.loading !== "yes";
-        if (settled || now - started >= command.sample) break;
-      }
-    } finally {
-      observer.disconnect();
-    }
+      check(false);
+    });
   } else if (command.origins) {
     const [windowPoint, outerPoint, viewPoint] = command.origins;
     view.scrollTo({

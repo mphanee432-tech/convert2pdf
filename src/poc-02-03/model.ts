@@ -93,8 +93,6 @@ export type Stop =
   | "busy";
 export type Restoration = "restored" | "unavailable" | "not-needed";
 export const limits = {
-  interval: 55,
-  quiet: 30,
   sample: 180,
   wait: 6_500,
   steps: 42,
