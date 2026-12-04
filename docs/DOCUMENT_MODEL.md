@@ -1,52 +1,24 @@
-# Universal document model (UDM) — draft contract
+# Universal document model (UDM) — provisional production contract (`1.0.0-draft.1`)
 
-Status: design proposal, not a frozen production schema. Validate with math, tables, multilingual and PDF/DOCX POCs before finalizing.
+Status: **M1-01 production foundation** implemented in [`src/document/`](../src/document/index.ts), retaining `1.0.0-draft.1` (**not yet frozen**). Five core representation decisions are approved under ADR 039; schema freeze remains gated on downstream M1/M2 validation across storage, capture adapters, and Markdown/PDF/DOCX exporters.
 
-## Core contracts (illustrative TypeScript)
-```ts
-type Direction = 'ltr' | 'rtl' | 'auto';
-type Mark = 'bold' | 'italic' | 'underline' | 'strike' | 'sup' | 'sub';
-type Provenance = { sourceId?: string; sourceOrder: number; generated?: boolean };
-type MathContent = { latex?: string; mathml?: string; fallbackAssetId?: string; sourceKind: 'latex' | 'mathml' | 'visual'; };
-type Inline =
-  | { type: 'text'; value: string; marks?: Mark[]; lang?: string; dir?: Direction }
-  | { type: 'link'; href: string; children: Inline[] }
-  | { type: 'citation'; label: string; href?: string }
-  | { type: 'inline-code'; value: string }
-  | { type: 'inline-math'; math: MathContent }
-  | { type: 'inline-image'; assetId: string; alt?: string }
-  | { type: 'break' };
-type Base = { id: string; provenance: Provenance; styleId?: string; lang?: string; dir?: Direction };
-type Cell = { rowSpan: number; colSpan: number; header?: boolean; children: Block[] };
-type Block = Base & (
-  | { type: 'heading'; level: 1|2|3|4|5|6; children: Inline[] }
-  | { type: 'paragraph'; children: Inline[] }
-  | { type: 'list'; ordered: boolean; start?: number; items: Block[][] }
-  | { type: 'blockquote'; children: Block[] }
-  | { type: 'code'; value: string; language?: string }
-  | { type: 'equation'; math: MathContent }
-  | { type: 'table'; rows: Cell[][]; caption?: Inline[] }
-  | { type: 'image'; assetId: string; alt?: string; caption?: Inline[] }
-  | { type: 'figure'; children: Block[]; caption?: Inline[] }
-  | { type: 'conversation-message'; role: 'user'|'assistant'|'other'; timestamp?: string; children: Block[] }
-  | { type: 'widget'; children: Block[]; snapshotAssetId?: string; dataAssetId?: string }
-  | { type: 'horizontal-rule' }
-  | { type: 'unsupported'; reason: string; fallbackAssetId?: string }
-);
-interface AssetReference { id: string; mime: string; bytes: number; checksum?: string; safeSourceUrl?: string; }
-interface Diagnostic { code: string; severity: 'info'|'warning'|'error'; blockId?: string; message: string; }
-interface DocumentHeader {
-  schemaVersion: string; id: string;
-  metadata: { title: string; lang?: string; dir?: Direction; capturedAt: string };
-  source: { adapterId: string; safeUrl?: string; scope: 'entire'|'main'|'selection'|'messages' };
-  coverage: 'known-complete'|'incomplete'|'unknown'; stopReason: string;
-}
-interface DocumentReader {
-  header: DocumentHeader;
-  blocks(): AsyncIterable<Block>;
-  getAsset(id: string): Promise<Blob | undefined>;
-}
-```
+## Implemented contracts (`src/document/`)
+- [`src/document/types.ts`](../src/document/types.ts): Browser-independent TypeScript types (`UDM_SCHEMA_VERSION = "1.0.0-draft.1"`), covering:
+  - `Direction` (`'ltr' | 'rtl' | 'auto'`), `Mark` (`'bold' | 'italic' | 'underline' | 'strike' | 'sup' | 'sub'`), `Provenance` (`sourceId?`, `sourceOrder`, `generated?`).
+  - `MathContent`: distinguishes `originalLatex?`, `originalMathml?`, `derivedMathml?`, `fallbackAssetId?`, `sourceKind` (`'latex' | 'mathml' | 'visual' | 'unavailable'`), `displayMode`, and `diagnostic?`. Prohibits fabricated original source when `sourceKind === 'unavailable'`.
+  - `Inline`: `text` (with flat `marks?`, `lang?`, `dir?`), `link` (safe HTTP/HTTPS URL only, optional `marks?`, formatted `children`), `citation`, `inline-code` (optional `marks?`), `inline-math` (optional `marks?`), `inline-image`, `break`.
+  - `StyleDefinition`: typed allowlisted visual properties (`id`, optional `textAlign`, `fontWeight`, `fontStyle`, `#rrggbb` `color`, `#rrggbb` `backgroundColor`) — no arbitrary or executable CSS strings.
+  - `Block`: `heading`, `paragraph`, `list` (nested `Block[][]`), `blockquote`, `code` (exact whitespace), `equation`, `table` (explicit `rowSpan`/`colSpan`, `header?`, nested `Block[]`, optional `caption`), `image`, `figure`, `conversation-message` (`role`, optional `sourceTimestamp` distinct from `header.metadata.capturedAt`, nested `Block[]`), `widget` (`children`, optional `snapshotAssetId` and `dataAssetId`), `horizontal-rule`, `unsupported` (`reason`, optional `fallbackAssetId`, `diagnostic`, `inertText`).
+  - `AssetReference` (reconciling IMG-01–18 static visuals: `id`, `kind`, `mime`, `bytes`, optional `sha256`, `width`, `height`, `alt`, `safeSourceUrl`, `provenanceNote`), `Diagnostic`, `DocumentHeader`, `DocumentChunk`, `DocumentSnapshot` (with optional allowlisted `styles`), and browser-independent `DocumentReader` (`header`, `assets`, `diagnostics`, `styles`, `blocks(): AsyncIterable<Block>`, `getAsset(id)`).
+- [`src/document/schema.ts`](../src/document/schema.ts): Strict Zod runtime validation (`parseDocumentSnapshot`, `parseDocumentChunk`) with `PROVISIONAL_VALIDATION_LIMITS` (explicitly provisional per-call bounds, not production capacity promises), safe URL validation (`http:`/`https:` only), exact table span/grid overlap checks, unique block/asset/style IDs, document-wide strictly increasing `sourceOrder`, asset and style referential integrity, and math source-vs-derived invariants.
+- [`src/document/reader.ts`](../src/document/reader.ts): `createDocumentReader()` retains an in-memory validated reader for small fixtures (validates snapshot, checks supplied `Blob` byte sizes and MIME types, deep-freezes snapshot). Bounded persistent chunk reading is deferred to **M1-03** (`UDM-R03`).
+
+## Owner-approved UDM contract decisions (ADR 039, retaining `1.0.0-draft.1` until freeze)
+1. **Inline formatting:** Flat `marks?: Mark[]` on `text`, `link`, `inline-code`, and `inline-math` with fidelity safeguards and allowlisted non-CSS `StyleDefinition`s (`UDM-R02`).
+2. **Ordering scope:** Document-wide strictly increasing `sourceOrder`, separate from stable block `id` / `provenance.sourceId`.
+3. **Asset metadata & checksums:** Source metadata fields (`width`, `height`, `alt`, `safeSourceUrl`, `provenanceNote`) remain optional so adapters never fabricate missing source metadata; SHA-256 checksum computation and verification for successfully captured binary assets is an explicit **M1-03** storage requirement (`UDM-R04`).
+4. **Validation boundary:** Local structural validation runs per chunk (`parseDocumentChunk`); persistent cross-chunk uniqueness, ordering, and asset/style referential enforcement is deferred to **M1-03**.
+5. **Schema versioning:** Semantic versioning (`1.0.0-draft.1` retained until production freeze), explicit rejection of unknown versions, and no speculative migration framework.
 
 ## Invariants
 Use discriminated runtime schemas (e.g. Zod); validate recursive nodes, IDs, references, size/depth, table spans and ordered chunks. Include typed allowlisted style definitions (not executable CSS), structured widget data only when safely accessible, and diagnostics separate from original content. Math stores both original LaTeX and MathML when available; renderer-generated alternatives marked derived. Do not normalize Unicode code points, remove bidi controls, trim code, invent alt text or synthesize missing timestamps. Sanitize URLs and record material security-driven substitutions. Keep binary assets separate, not repeated Base64 in each block. Distinguish capturedAt from source timestamp. Unique stable IDs within document; generated headers/TOC distinct provenance. Preserve nested structures and mixed inline runs. Schema version/migrations explicit; unknown versions fail clearly.
