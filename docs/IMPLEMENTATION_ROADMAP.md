@@ -31,3 +31,12 @@ Use one prompt per reviewed task. Prototype code stays isolated until reviewed; 
 ### Approved M0 sequencing deviation (2026-12-04)
 
 The owner approved continuing independent native-print PDF feasibility before resolving E2E-001 and the separately tracked E2E-002 cancellation failure. Alternatives were to continue browser diagnosis or pause PDF work. The owner chose controlled deferral because further browser diagnostics had diminishing returns and delayed independent work. This changes sequencing only and adds no dependencies, permissions or acceptance changes. The trade-off is that unattended native-toolbar and visibility coverage remains unreliable. Both issues stay in the blocking-work register before applicable milestone closure or release. PDF-A12 remains Blocked and POC-05-01A awaits final acceptance. See ADR 033.
+
+### Approved incremental delivery checkpoints (2026-12-04)
+
+To deliver usable value early without reducing V1 scope, the owner approved three incremental delivery checkpoints:
+- **M2:** First usable ChatGPT-to-Markdown extension.
+- **M4:** Usable ChatGPT/website-to-PDF product.
+- **M8:** Complete validated V1 release.
+
+These are delivery checkpoints, not scope reductions. Milestones **M3** and **M5–M7**, all existing V1 acceptance criteria, and the **1,000-page benchmark target** remain retained in full. M1 prioritizes the minimum reliable foundation required to reach M2.
