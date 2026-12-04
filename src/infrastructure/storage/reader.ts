@@ -72,9 +72,16 @@ export async function openPersistentDocumentReader(
     sessionId: string;
     ownerId: string;
     documentId: string;
+    signal?: AbortSignal;
     stats?: PersistentReaderStats;
   },
 ): Promise<DocumentReader> {
+  if (input.signal?.aborted) {
+    throw new StorageError(
+      "operation-aborted",
+      "Document reader open aborted due to session cancellation.",
+    );
+  }
   const db = store.getDatabase();
   const tx = db.transaction(
     ["sessions", "documents", "assets", "diagnostics"],
@@ -197,6 +204,12 @@ export async function openPersistentDocumentReader(
     async *blocks(): AsyncIterable<Readonly<Block>> {
       let lastOrder = -1;
       for (let seq = 0; seq < expectedChunkCount; seq++) {
+        if (input.signal?.aborted) {
+          throw new StorageError(
+            "operation-aborted",
+            "Incremental document reading aborted due to session cancellation.",
+          );
+        }
         // Short-lived per-chunk readonly transaction prevents premature IDB auto-commit
         // across consumer awaits and bounds in-memory chunk footprint to 1 chunk at a time.
         const currentDb = store.getDatabase();
@@ -253,6 +266,12 @@ export async function openPersistentDocumentReader(
         }
 
         for (const block of validatedChunk.blocks) {
+          if (input.signal?.aborted) {
+            throw new StorageError(
+              "operation-aborted",
+              "Incremental document reading aborted before yielding block.",
+            );
+          }
           if (block.provenance.sourceOrder <= lastOrder) {
             throw new StorageError(
               "corrupted-record",
@@ -265,6 +284,12 @@ export async function openPersistentDocumentReader(
       }
     },
     async getAsset(assetId: string): Promise<Blob | undefined> {
+      if (input.signal?.aborted) {
+        throw new StorageError(
+          "operation-aborted",
+          "Asset retrieval aborted due to session cancellation.",
+        );
+      }
       const currentDb = store.getDatabase();
       const assetTx = currentDb.transaction(["sessions", "assets"], "readonly");
       const liveSession = (await idbRequest(
@@ -312,6 +337,12 @@ export async function openPersistentDocumentReader(
 
       // Verify SHA-256 integrity BEFORE returning binary content for use.
       const actualSha256 = await sha256HexFromBlob(record.blob);
+      if (input.signal?.aborted) {
+        throw new StorageError(
+          "operation-aborted",
+          "Asset retrieval aborted after integrity verification.",
+        );
+      }
       if (actualSha256 !== record.sha256) {
         throw new StorageError(
           "asset-integrity-mismatch",

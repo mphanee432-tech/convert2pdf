@@ -2,8 +2,13 @@ import {
   classifySequence,
   createChunkAck,
   transitionCaptureState,
+  transitionSessionState as validateSessionTransition,
 } from "../../application";
-import type { CaptureState, ExtensionMessage } from "../../application";
+import type {
+  CaptureState,
+  ExtensionMessage,
+  SessionState,
+} from "../../application";
 import {
   assetReferenceSchema,
   diagnosticSchema,
@@ -268,13 +273,26 @@ export class NativeDocumentStore {
     chunk: unknown;
     chunkDigest?: string;
     now: number;
+    signal?: AbortSignal;
     injectFault?: StorageFaultMode;
   }): Promise<Extract<ExtensionMessage, { type: "capture:chunk-ack" }>> {
+    if (input.signal?.aborted) {
+      throw new StorageError(
+        "operation-aborted",
+        "Chunk persistence aborted due to session cancellation.",
+      );
+    }
     // Perform all UDM validation and SHA-256 hashing BEFORE opening the IDB transaction.
     const summary = inspectChunkInvariants(input.chunk);
     const computedDigest = await sha256HexFromText(
       JSON.stringify(summary.chunk),
     );
+    if (input.signal?.aborted) {
+      throw new StorageError(
+        "operation-aborted",
+        "Chunk persistence aborted after hashing due to session cancellation.",
+      );
+    }
     if (
       input.chunkDigest !== undefined &&
       input.chunkDigest !== computedDigest
@@ -431,6 +449,20 @@ export class NativeDocumentStore {
           ...job,
           updatedAt: input.now,
         } satisfies StoredJobRecord);
+
+        tx.objectStore("sessions").put({
+          ...session,
+          updatedAt: input.now,
+        } satisfies StoredSessionRecord);
+      }
+
+      if (input.signal?.aborted) {
+        tx.abort();
+        await idbTxDone(tx).catch(() => {});
+        throw new StorageError(
+          "operation-aborted",
+          "Chunk persistence aborted before commit due to session cancellation.",
+        );
       }
 
       if (input.injectFault) {
@@ -468,6 +500,7 @@ export class NativeDocumentStore {
     ref: AssetReference;
     blob: Blob;
     now: number;
+    signal?: AbortSignal;
     injectFault?: StorageFaultMode;
   }): Promise<{
     assetId: string;
@@ -475,6 +508,12 @@ export class NativeDocumentStore {
     mime: string;
     sha256: string;
   }> {
+    if (input.signal?.aborted) {
+      throw new StorageError(
+        "operation-aborted",
+        "Asset persistence aborted due to session cancellation.",
+      );
+    }
     // Validate AssetReference and compute SHA-256 BEFORE opening the IDB transaction.
     const parsedRef = assetReferenceSchema.safeParse(input.ref);
     if (!parsedRef.success) {
@@ -497,6 +536,12 @@ export class NativeDocumentStore {
       );
     }
     const sha256 = await sha256HexFromBlob(input.blob);
+    if (input.signal?.aborted) {
+      throw new StorageError(
+        "operation-aborted",
+        "Asset persistence aborted during hashing due to session cancellation.",
+      );
+    }
     if (ref.sha256 !== undefined && ref.sha256 !== sha256) {
       throw new StorageError(
         "asset-integrity-mismatch",
@@ -590,6 +635,20 @@ export class NativeDocumentStore {
         } satisfies StoredCheckpointRecord);
       }
 
+      tx.objectStore("sessions").put({
+        ...session,
+        updatedAt: input.now,
+      } satisfies StoredSessionRecord);
+
+      if (input.signal?.aborted) {
+        tx.abort();
+        await idbTxDone(tx).catch(() => {});
+        throw new StorageError(
+          "operation-aborted",
+          "Asset persistence aborted before commit due to session cancellation.",
+        );
+      }
+
       if (input.injectFault) {
         const fault = input.injectFault;
         tx.abort();
@@ -625,7 +684,14 @@ export class NativeDocumentStore {
     diagnostics?: Diagnostic[];
     targetState?: "ready" | "incomplete";
     now: number;
+    signal?: AbortSignal;
   }): Promise<StoredDocumentRecord> {
+    if (input.signal?.aborted) {
+      throw new StorageError(
+        "operation-aborted",
+        "Document finalization aborted due to session cancellation.",
+      );
+    }
     const parsedHeader = documentHeaderSchema.safeParse(input.header);
     if (!parsedHeader.success || parsedHeader.data.id !== input.documentId) {
       throw new StorageError(
@@ -788,6 +854,20 @@ export class NativeDocumentStore {
         } satisfies StoredDiagnosticRecord);
       });
 
+      tx.objectStore("sessions").put({
+        ...session,
+        updatedAt: input.now,
+      } satisfies StoredSessionRecord);
+
+      if (input.signal?.aborted) {
+        tx.abort();
+        await idbTxDone(tx).catch(() => {});
+        throw new StorageError(
+          "operation-aborted",
+          "Document finalization aborted before commit due to session cancellation.",
+        );
+      }
+
       await idbTxDone(tx);
       return docRecord;
     } catch (err) {
@@ -808,11 +888,33 @@ export class NativeDocumentStore {
       const session = (await idbRequest(
         tx.objectStore("sessions").get(input.sessionId),
       )) as StoredSessionRecord | undefined;
-      if (!session || session.ownerId !== input.ownerId) {
+      if (!session) {
+        tx.abort();
+        throw new StorageError("session-not-found", "Session does not exist.");
+      }
+      if (session.ownerId !== input.ownerId) {
         tx.abort();
         throw new StorageError(
           "unauthorized-session-access",
           "Caller does not own target session.",
+        );
+      }
+      if (session.state === "expired" || session.state === "closed") {
+        tx.abort();
+        throw new StorageError(
+          "session-not-active",
+          "Session is terminal and cannot accept job transitions.",
+        );
+      }
+      if (
+        session.state === "closing" &&
+        input.nextState !== "cancelled" &&
+        input.nextState !== "failed"
+      ) {
+        tx.abort();
+        throw new StorageError(
+          "session-not-active",
+          "Closing session only permits cancelled or failed job transitions.",
         );
       }
       const job = (await idbRequest(
@@ -833,8 +935,155 @@ export class NativeDocumentStore {
         updatedAt: input.now,
       };
       tx.objectStore("jobs").put(updated);
+      tx.objectStore("sessions").put({
+        ...session,
+        updatedAt: input.now,
+      } satisfies StoredSessionRecord);
       await idbTxDone(tx);
       return updated;
+    } catch (err) {
+      throw mapTransactionError(err);
+    }
+  }
+
+  async transitionSessionState(input: {
+    sessionId: string;
+    ownerId: string;
+    nextState: SessionState;
+    now: number;
+  }): Promise<StoredSessionRecord> {
+    const db = this.getDatabase();
+    const tx = db.transaction(["sessions"], "readwrite");
+    try {
+      const session = (await idbRequest(
+        tx.objectStore("sessions").get(input.sessionId),
+      )) as StoredSessionRecord | undefined;
+      if (!session) {
+        tx.abort();
+        throw new StorageError("session-not-found", "Session does not exist.");
+      }
+      if (session.ownerId !== input.ownerId) {
+        tx.abort();
+        throw new StorageError(
+          "unauthorized-session-access",
+          "Caller does not own target session.",
+        );
+      }
+      const next = validateSessionTransition(session.state, input.nextState);
+      if (!next.ok) {
+        tx.abort();
+        throw new StorageError("session-not-active", next.message);
+      }
+      const updated: StoredSessionRecord = {
+        ...session,
+        state: next.state,
+        updatedAt: input.now,
+      };
+      tx.objectStore("sessions").put(updated);
+      await idbTxDone(tx);
+      return updated;
+    } catch (err) {
+      throw mapTransactionError(err);
+    }
+  }
+
+  async touchSessionActivity(input: {
+    sessionId: string;
+    ownerId: string;
+    now: number;
+  }): Promise<StoredSessionRecord> {
+    const db = this.getDatabase();
+    const tx = db.transaction(["sessions"], "readwrite");
+    try {
+      const session = (await idbRequest(
+        tx.objectStore("sessions").get(input.sessionId),
+      )) as StoredSessionRecord | undefined;
+      if (!session) {
+        tx.abort();
+        throw new StorageError("session-not-found", "Session does not exist.");
+      }
+      if (session.ownerId !== input.ownerId) {
+        tx.abort();
+        throw new StorageError(
+          "unauthorized-session-access",
+          "Caller does not own target session.",
+        );
+      }
+      if (session.state !== "active") {
+        tx.abort();
+        throw new StorageError("session-not-active", "Session is not active.");
+      }
+      const updated: StoredSessionRecord = {
+        ...session,
+        updatedAt: Math.max(session.updatedAt, input.now),
+      };
+      tx.objectStore("sessions").put(updated);
+      await idbTxDone(tx);
+      return updated;
+    } catch (err) {
+      throw mapTransactionError(err);
+    }
+  }
+
+  async sweepExpiredSessionsAtomic(input: {
+    now: number;
+    maxInactivityMs: number;
+    busySessionIds?: ReadonlySet<string>;
+  }): Promise<{ sweptSessionIds: string[]; remainingSessionIds: string[] }> {
+    const db = this.getDatabase();
+    const tx = db.transaction([...ALL_STORES], "readwrite");
+    const sessionsStore = tx.objectStore("sessions");
+    const busy = input.busySessionIds ?? new Set<string>();
+    const eligible: StoredSessionRecord[] = [];
+    const remainingSessionIds: string[] = [];
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const req = sessionsStore.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          const session = cursor.value as StoredSessionRecord;
+          const inactiveMs = input.now - session.updatedAt;
+          const isInterruptedCleanup = session.state === "closing";
+          const isExpired =
+            !busy.has(session.sessionId) &&
+            (isInterruptedCleanup || inactiveMs >= input.maxInactivityMs);
+          if (isExpired) {
+            eligible.push(session);
+          } else {
+            remainingSessionIds.push(session.sessionId);
+          }
+          cursor.continue();
+        };
+        req.onerror = () =>
+          reject(req.error ?? new Error("Session expiry cursor failed"));
+      });
+
+      const sweptSessionIds: string[] = [];
+      for (const session of eligible) {
+        sessionsStore.put({
+          ...session,
+          state: session.state === "closing" ? "closed" : "expired",
+          updatedAt: input.now,
+        } satisfies StoredSessionRecord);
+
+        for (const storeName of ALL_STORES) {
+          if (storeName === "sessions") continue;
+          await deleteBySessionCursor(
+            tx.objectStore(storeName),
+            session.sessionId,
+          );
+        }
+        sessionsStore.delete(session.sessionId);
+        sweptSessionIds.push(session.sessionId);
+      }
+
+      await idbTxDone(tx);
+      return { sweptSessionIds, remainingSessionIds };
     } catch (err) {
       throw mapTransactionError(err);
     }
@@ -875,6 +1124,7 @@ export class NativeDocumentStore {
   async deleteSession(input: {
     sessionId: string;
     ownerId: string;
+    injectFault?: StorageFaultMode;
   }): Promise<{ deleted: boolean; recordsRemoved: number }> {
     const db = this.getDatabase();
     const tx = db.transaction([...ALL_STORES], "readwrite");
@@ -904,6 +1154,19 @@ export class NativeDocumentStore {
       }
       tx.objectStore("sessions").delete(input.sessionId);
       removed += 1;
+
+      if (input.injectFault) {
+        const fault = input.injectFault;
+        tx.abort();
+        await idbTxDone(tx).catch(() => {});
+        throw new StorageError(
+          fault === "QuotaExceededError"
+            ? "quota-exceeded"
+            : "transaction-aborted",
+          `Simulated ${fault}; session deletion rolled back.`,
+        );
+      }
+
       await idbTxDone(tx);
       return { deleted: true, recordsRemoved: removed };
     } catch (err) {

@@ -37,6 +37,7 @@ export type StorageErrorCode =
   | "incomplete-coverage-mismatch"
   | "corrupted-record"
   | "unsupported-schema-version"
+  | "operation-aborted"
   | "quota-exceeded"
   | "transaction-aborted";
 

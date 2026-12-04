@@ -551,6 +551,288 @@ test("verifies native extension-origin IndexedDB storage, atomicity, integrity, 
       expect(results.deletedA).toBe(true);
       expect(results.removedCount).toBeGreaterThanOrEqual(8);
       expect(results.sessionBChunkCount).toBe(1);
+
+      // Second real Chromium IndexedDB test: STORE-R01/R02/R03 races, expiry, and interrupted cleanup recovery.
+      const lifecycleResults = await page.evaluate(async (rawPngBytes) => {
+        const {
+          UDM_SCHEMA_VERSION,
+          DEFAULT_INACTIVITY_EXPIRY_MS,
+          SessionLifecycleManager,
+          NativeDocumentStore,
+          StorageError,
+          openPersistentDocumentReader,
+        } = window.__storageHarness;
+
+        const expectCode = async (fn, code) => {
+          try {
+            await fn();
+            throw new Error(`Expected StorageError(${code})`);
+          } catch (err) {
+            if (!(err instanceof StorageError) || err.code !== code) {
+              throw new Error(
+                `Expected ${code}, got ${err?.code ?? err?.message}`,
+              );
+            }
+          }
+        };
+
+        const dbName = `m1-04-lifecycle-${Date.now()}`;
+        const store = new NativeDocumentStore({ dbName });
+        await store.open();
+
+        let clock = 10_000;
+        const manager = new SessionLifecycleManager({
+          storage: store,
+          now: () => clock,
+        });
+
+        const DOC_RACE = "123e4567-e89b-42d3-a456-426614174401";
+        const DOC_READ = "123e4567-e89b-42d3-a456-426614174402";
+        const DOC_EXP = "123e4567-e89b-42d3-a456-426614174403";
+
+        // 1. STORE-R01: Cancellation racing with in-flight asset hashing, chunk write, and finalization.
+        await store.createSessionAndJob({
+          sessionId: "sess-race",
+          ownerId: "owner-1",
+          jobId: "job-race",
+          documentId: DOC_RACE,
+          now: clock,
+        });
+        const raceSignal = manager.registerSession({
+          sessionId: "sess-race",
+          ownerId: "owner-1",
+          jobId: "job-race",
+          tabId: 101,
+        });
+
+        const blob = new Blob([new Uint8Array(rawPngBytes)], {
+          type: "image/png",
+        });
+        const assetPromise = store.storeAsset({
+          sessionId: "sess-race",
+          ownerId: "owner-1",
+          jobId: "job-race",
+          documentId: DOC_RACE,
+          ref: {
+            id: "asset-race",
+            kind: "raster",
+            mime: "image/png",
+            bytes: blob.size,
+          },
+          blob,
+          now: clock + 1,
+          signal: raceSignal,
+        });
+        // Cancel immediately while asset hashing is in-flight.
+        const cancelOutcome = await manager.cancelSession({
+          sessionId: "sess-race",
+          ownerId: "owner-1",
+          jobId: "job-race",
+        });
+        await expectCode(() => assetPromise, "operation-aborted");
+
+        // Delayed chunk and finalization after cancellation cannot recreate data.
+        await expectCode(
+          () =>
+            store.appendChunkAtomic({
+              sessionId: "sess-race",
+              ownerId: "owner-1",
+              jobId: "job-race",
+              documentId: DOC_RACE,
+              sequence: 0,
+              chunk: {
+                chunkIndex: 0,
+                blocks: [
+                  {
+                    id: "late-0",
+                    provenance: { sourceOrder: 0 },
+                    type: "horizontal-rule",
+                  },
+                ],
+              },
+              now: clock + 2,
+              signal: raceSignal,
+            }),
+          "operation-aborted",
+        );
+        await expectCode(
+          () =>
+            store.finalizeDocument({
+              sessionId: "sess-race",
+              ownerId: "owner-1",
+              jobId: "job-race",
+              documentId: DOC_RACE,
+              finalSequence: 0,
+              header: {
+                schemaVersion: UDM_SCHEMA_VERSION,
+                id: DOC_RACE,
+                metadata: {
+                  title: "Late",
+                  capturedAt: "2026-12-04T12:00:00.000Z",
+                },
+                source: { adapterId: "chatgpt", scope: "messages" },
+                coverage: "known-complete",
+                stopReason: "edges",
+              },
+              now: clock + 3,
+              signal: raceSignal,
+            }),
+          "operation-aborted",
+        );
+
+        // 2. STORE-R02: Abort ongoing persistent DocumentReader during blocks() and getAsset().
+        await store.createSessionAndJob({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+          documentId: DOC_READ,
+          now: clock,
+        });
+        const readSignal = manager.registerSession({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+          tabId: 102,
+        });
+        await store.appendChunkAtomic({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+          documentId: DOC_READ,
+          sequence: 0,
+          chunk: {
+            chunkIndex: 0,
+            blocks: [
+              {
+                id: "r-0",
+                provenance: { sourceOrder: 0 },
+                type: "paragraph",
+                children: [{ type: "text", value: "Chunk 0" }],
+              },
+              {
+                id: "r-1",
+                provenance: { sourceOrder: 1 },
+                type: "image",
+                assetId: "asset-read",
+              },
+            ],
+          },
+          now: clock + 1,
+        });
+        await store.storeAsset({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+          documentId: DOC_READ,
+          ref: {
+            id: "asset-read",
+            kind: "raster",
+            mime: "image/png",
+            bytes: blob.size,
+          },
+          blob,
+          now: clock + 2,
+        });
+        await store.finalizeDocument({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+          documentId: DOC_READ,
+          finalSequence: 0,
+          header: {
+            schemaVersion: UDM_SCHEMA_VERSION,
+            id: DOC_READ,
+            metadata: {
+              title: "Reader Race",
+              capturedAt: "2026-12-04T12:00:00.000Z",
+            },
+            source: { adapterId: "chatgpt", scope: "messages" },
+            coverage: "known-complete",
+            stopReason: "edges",
+          },
+          now: clock + 3,
+        });
+
+        const reader = await openPersistentDocumentReader(store, {
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          documentId: DOC_READ,
+          signal: readSignal,
+        });
+        const it = reader.blocks()[Symbol.asyncIterator]();
+        const first = await it.next();
+        if (first.done) throw new Error("Expected first block");
+
+        // Cancel/cleanup mid-read -> next block yield AND getAsset both abort with operation-aborted.
+        await manager.cancelSession({
+          sessionId: "sess-read",
+          ownerId: "owner-1",
+          jobId: "job-read",
+        });
+        await expectCode(() => it.next(), "operation-aborted");
+        await expectCode(
+          () => reader.getAsset("asset-read"),
+          "operation-aborted",
+        );
+
+        // 3. STORE-R03 + Interrupted cleanup + Expiry sweep based on activity.
+        await store.createSessionAndJob({
+          sessionId: "sess-exp",
+          ownerId: "owner-1",
+          jobId: "job-exp",
+          documentId: DOC_EXP,
+          now: clock,
+        });
+        manager.registerSession({
+          sessionId: "sess-exp",
+          ownerId: "owner-1",
+          jobId: "job-exp",
+          tabId: 103,
+        });
+
+        // Transition session to closing, then confirm stale success job transition is rejected.
+        await store.transitionSessionState({
+          sessionId: "sess-exp",
+          ownerId: "owner-1",
+          nextState: "closing",
+          now: clock + 5,
+        });
+        await expectCode(
+          () =>
+            store.transitionJobState({
+              sessionId: "sess-exp",
+              ownerId: "owner-1",
+              jobId: "job-exp",
+              nextState: "ready",
+              now: clock + 6,
+            }),
+          "session-not-active",
+        );
+
+        // Simulated interrupted cleanup leaves session in closing state; expiry sweep recovers it!
+        const interrupted = await manager.cleanupSession({
+          sessionId: "sess-exp",
+          ownerId: "owner-1",
+          injectDeleteFault: "AbortError",
+        });
+        clock += 100; // Even before 24h, interrupted closing session is recovered by sweep.
+        const sweepRecovered = await manager.sweepExpiredSessions({
+          maxInactivityMs: DEFAULT_INACTIVITY_EXPIRY_MS,
+        });
+
+        store.close();
+        return {
+          cancelOk: cancelOutcome.ok,
+          interruptedStatus: interrupted.status,
+          recoveredIds: sweepRecovered.sweptSessionIds,
+          lockReleased: !manager.hasTabLock(103),
+        };
+      }, pngBytes);
+
+      expect(lifecycleResults.cancelOk).toBe(true);
+      expect(lifecycleResults.interruptedStatus).toBe("retry-required");
+      expect(lifecycleResults.recoveredIds).toEqual(["sess-exp"]);
+      expect(lifecycleResults.lockReleased).toBe(true);
     } finally {
       await context.close();
     }
