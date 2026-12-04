@@ -10,9 +10,9 @@ Baseline choices: TypeScript strict, WXT + React, Vite through WXT, MV3, pnpm, N
 | unified/remark + remark-gfm/math | Markdown | correct escaping, nested content, LaTeX/HTML fallbacks |
 | KaTeX / MathJax | local equation rendering | complex math, safety, fonts, SVG fallbacks |
 | docx.js | OOXML and OMML | actual Word editable math, native tables, valid package |
-| PDFKit + fontkit | direct PDF experiment | bidi/Indic/CJK shaping, searchable text, layout, memory |
+| PDFKit + fontkit | archived direct PDF experiment, deferred for V1 | reconsider only with verified fonts, shaping, layout and resource evidence |
 | pdf-lib | PDF merge/manipulation candidate | measured fidelity, no primary layout assumption |
-| Browser print + reconstructed HTML | initial PDF quality path | paginated test corpus and manual save |
+| Browser print + reconstructed HTML | approved primary V1 PDF architecture, ADR 035 | searchable text, fidelity, paginated corpus and user-confirmed save |
 | fflate | ZIP | asset paths, bounded memory, archive validation |
 | Dexie | IndexedDB abstraction | transactions, quota, browser compatibility |
 | Noto / suitable math fonts | Unicode and math | font license, coverage, glyph shaping, bundle size |
@@ -29,4 +29,4 @@ No candidate library is approved merely by being listed. Before adding, verify i
 - https://git-scm.com/download/win
 - https://developers.openai.com/cookbook/examples/codex/iterating-development-workflows-with-codex
 
-Use current compatible stable versions at initialization and lock them. Production debugger permission excluded in proposed baseline; do not add without owner approval. Direct PDF route must pass fidelity gates or use print. Word-specific compatibility may require manual verification in actual Word; LibreOffice is a useful free interoperability check, not proof of Word behavior.
+Use current compatible stable versions at initialization and lock them. Production debugger permission excluded in proposed baseline; do not add without owner approval. Native print is the approved V1 PDF route. Renewed direct PDF work requires separate approval and comparative fidelity evidence. Word-specific compatibility may require manual verification in actual Word; LibreOffice is a useful free interoperability check, not proof of Word behavior.

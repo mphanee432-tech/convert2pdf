@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildFidelityDocument, buildMultipageDocument } from "./fixtures.ts";
@@ -62,9 +62,8 @@ export const variants = [
 export const pageName = ({ fixture, paperSize, orientation, marginMm }) =>
   `${fixture}-${paperSize}-${orientation}-${marginMm}.html`;
 
-export const pngBytes = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-  "base64",
+export const pngBytes = await readFile(
+  new URL("./synthetic-chart.png", import.meta.url),
 );
 
 export async function buildExtension() {
@@ -94,12 +93,21 @@ export async function buildExtension() {
   };
   for (const variant of variants) {
     const { fixture, paperSize, orientation, marginMm } = variant;
-    const { html, css } = renderPdfHtml(documents[fixture], {
+    const { html, css, renderDiagnostics } = renderPdfHtml(documents[fixture], {
       paperSize,
       orientation,
       marginMm,
     });
-    await writeFile(path.join(extensionPath, pageName(variant)), html);
+    const name = pageName(variant);
+    await writeFile(path.join(extensionPath, name), html);
+    await writeFile(
+      path.join(extensionPath, name.replace(".html", ".diagnostics.json")),
+      JSON.stringify(
+        { udmDiagnostics: documents[fixture].diagnostics, renderDiagnostics },
+        null,
+        2,
+      ),
+    );
     await writeFile(
       path.join(
         extensionPath,

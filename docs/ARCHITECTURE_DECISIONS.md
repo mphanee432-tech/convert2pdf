@@ -63,3 +63,30 @@ Future ADR entries: ID/date/status, context, alternatives, decision, rationale, 
 | 029 | Merge overlapping windows by stable message identity and ordinal in a bounded bidirectional traversal. | The report records duplicate observations, recycled slots, gaps and contradictions. Known-complete coverage requires both authoritative edges and the expected IDs in order. |
 | 030 | Hand off the user-initiated capture to a dedicated extension progress tab. Keep one active job, cancellation and bounded state in memory. | Web Locks serialize jobs. Chromium document IDs scope isolated operations. The prototype restores available scroll offsets on reported terminal paths. Production persistence and restart recovery are deferred to M1. |
 | 031 | Keep the existing activeTab and scripting grants and existing dependencies. Exercise static export and dynamic capture against production builds. | Captures and inspectable reports are local. The fixtures are development tooling. |
+
+## Owner decisions (2026-12-04)
+
+| ADR | Owner-approved decision | Scope and trade-off |
+|---|---|---|
+| 032 | Clarify V1 static visual-content coverage using IMG-01–18. | Prefer accessible original assets and safe vector representations with explicit fallbacks and diagnostics. Existing architecture, permissions, dependencies, strict-mode policy and limits apply. Proposed draft UDM questions include intrinsic dimensions, chosen responsive rendition, accessibility/quality metadata and fallback provenance. Schema changes require separate review. |
+| 033 | Approve controlled deferral of E2E-001 and proposed E2E-002 while independent M0 PDF feasibility continues. | The previous sequence required resolution before final POC-05-01A acceptance and advancement. Diminishing diagnostic returns and successful interactive capture justify sequencing independent PDF work first. Both issues remain unresolved and blocking before applicable milestone closure and release. PDF-A12 and the required regression gate remain blocked. No waiver, commit exception, architecture change or release authorization. |
+| 034 | Approve exact dev pins pdfkit 0.21.0 and fontkit 3.0.0 for POC-05-02 Phase B. | Isolated browser-only feasibility probe against the native-print reference. No additional package or font acquisition, new permissions, production adoption, or change to release gates. |
+
+## ADR 035 — Native Chrome print is the primary V1 PDF architecture
+
+**Accepted by the owner on December 4, 2026.** Refines ADR 009 for V1 and retains the fidelity priority of ADR 008. ADRs 032–034 remain historical decisions.
+
+Validated UDM → safe reconstructed HTML → isolated local print preview → native Chrome print dialog → user-confirmed PDF save.
+
+- **Native print, selected.** The six headless variants established searchable ordinary text, 10/16 exact Unicode samples per fidelity variant, and ordered structured-content evidence. It reuses browser layout and keeps one supported PDF rendering path. The user must complete the save step.
+- **Further browser-only direct research, deferred.** The isolated PDFKit/fontkit probe saved directly and extracted its smoke title exactly. Its A4 probe reached 6/16 exact samples, lacked coverage for nine in the selected font and stopped before structured layout. This result applies to the tested bundle, font and scope.
+- **Hybrid renderer, deferred.** Mixing a direct layout engine with browser print or raster fragments would add orchestration, consistency and fidelity checks. There is no measured benefit for V1 that justifies maintaining both paths.
+
+Capture once and export from the same immutable validated UDM. Preserve searchable ordinary text, source order and fidelity, original math and diagnosed fallbacks, meaningful visuals, and applicable page settings. Keep reconstruction and print local and isolated under existing permissions and security rules. Opening the print dialog does not establish that a file was saved. Export-all must disclose the separate PDF print/save step and represent each format's outcome accurately.
+
+Reconsider a direct or hybrid approach only after owner approval and evidence on redistribution and embedding rights, multilingual shaping and exact extraction, representative structured content, pagination and resource use. Phase B remains replayable in a verified local archive. Neither its scoped shortfall nor this decision closes native-print fidelity, large-document, privacy or release gates.
+
+| ADR | Owner-approved decision | Scope and trade-off |
+| --- | --- | --- |
+| 036 | Approve exact dev pin docx 9.16.2 for POC-06B. | One local MV3 prototype using existing fixture truth and bounded source-to-OMML mapping, followed by OOXML and actual Word review. Production adoption and the V1 release gates remain separate. |
+| 037 | Close POC-06 with documented limitations and retain `docx@9.16.2` as the experimental dependency and preferred DOCX production candidate. | Not a fully qualified production library. Retains DOCX-01 (aligned-equation rendering defect), DOCX-02 (missing verified visual math fallbacks), DOCX-03 (TOC refresh verification outstanding), DOCX-04 (math content/source pagination separation), and unverified actual Microsoft Word opening/rendering/editability. `AC-08`, `AC-12`, and `AC-15` remain Partial. |

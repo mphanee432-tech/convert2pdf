@@ -11,10 +11,11 @@ flowchart TD
   Store --> UDM[Immutable versioned document reader]
   UDM --> Proc[Dedicated processor / workers]
   Proc --> MD[Markdown]
-  Proc --> PDF[PDF / print]
+  Proc --> PDF[PDF: isolated local HTML print preview]
   Proc --> DOCX[DOCX]
   MD --> Out[Validation / downloads / reports]
-  PDF --> Out
+  PDF --> Print[Chrome print dialog and user-confirmed save]
+  Print --> Out
   DOCX --> Out
   Out --> Cleanup[Session cleanup]
 ```
@@ -52,3 +53,7 @@ docs/
 prompts/
 ```
 WXT entrypoint conventions must match installed framework version; use programmatically injected script rather than declaring automatic all-site injection. Use one package initially, TypeScript strict. Avoid creating unused scaffolding.
+
+## V1 PDF path (ADR 035)
+
+Render the immutable validated UDM as safe reconstructed HTML in the existing isolated local preview, then hand it to Chrome's print dialog with the applicable page settings. Keep ordinary text searchable, retain original math and diagnosed fallbacks, and preserve the selected source order and fidelity. Capture once for all formats. Export-all must disclose that PDF uses a separate print/save step. The dialog opening is a print-required outcome, and file-save confirmation belongs to the user. Direct PDF is deferred. This decision adds no services, permissions or dependencies.

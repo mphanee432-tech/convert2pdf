@@ -1,6 +1,6 @@
 # Testing strategy
 
-Status: planned; no tests executed. All fixtures synthetic or explicitly approved sanitized material. No private browser profile or conversations committed.
+Status: planned coverage with executed milestones tracked in PROJECT_STATUS.md and experiment results. All fixtures use synthetic or explicitly approved sanitized material. Private browser profiles and conversations stay outside Git.
 
 ## Test layers
 Vitest unit tests for pure schema/serializer/ordering/diagnostics; integration DOM→UDM→export; Playwright end-to-end in bundled Chromium persistent isolated profile; manual Windows Chrome action, print dialog and downloads; security, visual regression and performance fixtures. Actual Word manual checks required before asserting native Word editability. LibreOffice may test interoperability but cannot prove Word behavior. Playwright documentation: https://playwright.dev/docs/chrome-extensions.
@@ -16,7 +16,7 @@ Vitest unit tests for pure schema/serializer/ordering/diagnostics; integration D
 | FX-07 | Inline/block LaTeX, MathML, KaTeX, MathJax, fractions, matrices, accents, integrals, aligned/cases, malformed macros; exact source and structural math oracle |
 | FX-08 | English, Telugu, Hindi, Sanskrit, Tamil, Arabic, mixed RTL/LTR, Chinese, Japanese, Korean, Greek, emoji ZWJ, combining accents, variation selectors, mathematical alphabets; codepoint and visual oracle |
 | FX-09 | Merged/nested/wide tables and wide code; all cells/lines preserved; visual no clipping |
-| FX-10 | SVG, canvas, charts and widgets; accessible state/data plus snapshot, denied assets/fallback |
+| FX-10 | Planned IMG-01–18 fixtures cover raster formats and transparency, SVG safety, responsive/CSS/data/Blob images, generated and lazy-loaded images, charts/canvas/widgets, authorized and denied assets, animation/WebGL static fallback, accessible frame/shadow DOM, large images, math fallbacks and unavailable-content diagnostics. Assert order, captions, alt text, genuine repetitions, aspect ratio and bounded local handling. |
 | FX-11 | Hostile HTML/SVG, unsafe URLs, malformed messages/ZIP names; no script execution, traversal or unintended network |
 | FX-12 | Worker restart, popup closure, tab close/navigation, cancel, storage quota, expiry and re-export |
 | FX-13 | 100/500/1000 actual PDF-page benchmark fixtures and equivalent source for all exporters |

@@ -25,3 +25,7 @@ Source order, meaningful text, code whitespace, mathematical structure and origi
 
 ## Boundaries
 Generic sites may use inaccessible frames, closed shadow roots, virtualized feeds or DRM; warn rather than imply completeness. Entire page means accessible meaningful content within configured bounds, not every hidden DOM node. ChatGPT exports active branch and excludes UI clutter. No exact visual matching promise, especially for Markdown. Proposed default PDF/A4/light/clean; local assets for Markdown. User may change settings. No validated release date or capacity yet.
+
+## Meaningful static visual content
+
+V1 preserves accessible, meaningful static visual content within the selected capture scope where technically feasible. Prefer original assets and safe vector representations. Preserve source order, captions, accessible alternative text, aspect ratio, appropriate quality and genuine repeated occurrences. Use appropriate static fallbacks and emit explicit diagnostics for inaccessible or unsupported content. Existing strict-mode, local processing, authorized access, URL/SVG safety, memory and storage limits apply. OCR, video conversion, live widget execution, AI reconstruction and access bypass remain out of scope. See IMG-01–18 in the [feature specification](FEATURE_SPECIFICATION.md).

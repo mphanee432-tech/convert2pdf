@@ -37,7 +37,7 @@ export function buildFidelityDocument(): PdfDocument {
           children: [{ type: "text", value: "strike" }],
         },
         { type: "text", value: ", " },
-        { type: "inline-code", value: "const x = 1;" },
+        { type: "inline-code", value: "const  x =\t1;" },
         { type: "text", value: ", inline math " },
         { type: "inline-math", latex: "x^2 + y_1" },
         { type: "text", value: ", and a safe link: " },
@@ -260,7 +260,7 @@ export function buildFidelityDocument(): PdfDocument {
       type: "image",
       assetPath: "/assets/synthetic-chart.png",
       alt: "Local synthetic raster image",
-      width: 240,
+      width: 320,
       height: 240,
     },
     {
@@ -313,6 +313,14 @@ export function buildFidelityDocument(): PdfDocument {
     }
   }
 
+  blocks.push({
+    id: "math-oversized-rule",
+    provenance: next(),
+    type: "equation",
+    sourceKind: "latex",
+    source: String.raw`\rule{1000em}{1000em}`,
+    displayMode: true,
+  });
   blocks.push({
     id: "unicode-heading",
     provenance: next(),
@@ -497,7 +505,7 @@ export function buildMultipageDocument(textOnly = false): PdfDocument {
         type: "image",
         assetPath: "/assets/synthetic-chart.png",
         alt: `Synthetic multipage figure ${section}`,
-        width: 240,
+        width: 320,
         height: 240,
       });
     }

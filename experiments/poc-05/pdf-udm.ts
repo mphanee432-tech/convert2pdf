@@ -243,7 +243,12 @@ export function parsePdfDocument(value: unknown): PdfDocument {
   bound(value, 0);
   const parsed = pdfDocumentSchema.safeParse(value);
   if (!parsed.success) {
-    throw new Error("Invalid POC-05 PDF UDM document.");
+    const integrityIssue = parsed.error.issues.find(
+      (issue) => issue.code === "custom" && issue.path.length === 0,
+    );
+    throw new Error(
+      integrityIssue?.message ?? "Invalid POC-05 PDF UDM document.",
+    );
   }
   return parsed.data;
 }

@@ -30,32 +30,63 @@ function unwrapDisplayDelimiters(source: string, displayMode: boolean) {
   return { tex: source, displayMode };
 }
 
-// Accept a single attribute-free presentation tree, with only the root namespace.
-function isSafeSimpleMathML(markup: string): boolean {
+const mathOperands = new Map([
+  ["mfrac", 2],
+  ["mroot", 2],
+  ["msup", 2],
+  ["msub", 2],
+  ["msubsup", 3],
+]);
+
+// Validate the restricted presentation tree without interpreting its text.
+function validateSimpleMathML(markup: string) {
   const root = '<math xmlns="http://www.w3.org/1998/Math/MathML">';
   if (
     markup.length > 4_000 ||
     !markup.startsWith(root) ||
     !markup.endsWith("</math>")
   ) {
-    return false;
+    return "unsafe-mathml-rejected";
   }
   const body = markup.slice(root.length, -"</math>".length);
-  const tags: string[] = [];
+  const stack = [{ name: "math", children: 0 }];
   for (const token of body.match(/<[^<>]*>|[^<>]+|[<>]/gu) ?? []) {
     const tag =
       /^<(\/?)(mrow|mfrac|mi|mn|mo|msqrt|mroot|msup|msub|msubsup|mtable|mtr|mtd)>$/u.exec(
         token,
       );
+    const frame = stack[stack.length - 1];
+    if (!frame) return "malformed-mathml-rejected";
+    const isTextNode = /^(mi|mn|mo)$/u.test(frame.name);
     if (tag?.[1] === "/") {
-      if (tags.pop() !== tag[2]) return false;
+      const arity = mathOperands.get(frame.name);
+      if (
+        frame.name !== tag[2] ||
+        (arity !== undefined && arity !== frame.children)
+      ) {
+        return "malformed-mathml-rejected";
+      }
+      stack.pop();
     } else if (tag?.[2]) {
-      tags.push(tag[2]);
-    } else if (/[<>&]/u.test(token) || (!tags.length && token.trim())) {
-      return false;
+      const name = tag[2];
+      if (
+        isTextNode ||
+        (frame.name === "mtable") !== (name === "mtr") ||
+        (frame.name === "mtr") !== (name === "mtd")
+      ) {
+        return "malformed-mathml-rejected";
+      }
+      frame.children++;
+      stack.push({ name, children: 0 });
+    } else if (/[<>&]/u.test(token)) {
+      return "unsafe-mathml-rejected";
+    } else if (!isTextNode && token.trim()) {
+      return "malformed-mathml-rejected";
     }
   }
-  return tags.length === 0 && body.trim().startsWith("<");
+  return stack.length === 1 && stack[0]?.children
+    ? null
+    : "malformed-mathml-rejected";
 }
 
 function renderLatex(
@@ -67,23 +98,33 @@ function renderLatex(
   const unwrapped = unwrapDisplayDelimiters(source, displayMode);
   let diagnostic = "katex-parse-error";
   try {
-    const rendered = katex.renderToString(unwrapped.tex, {
+    const options = {
       ...katexOptions,
       displayMode: unwrapped.displayMode,
       trust: () => {
         diagnostic = "unsafe-tex-rejected";
         return false;
       },
-    });
+    };
+    const rendered = katex.renderToString(unwrapped.tex, options);
     if (diagnostic !== "unsafe-tex-rejected") {
-      const tag = unwrapped.displayMode ? "div" : "span";
-      return `<${tag} class="pdf-math ${unwrapped.displayMode ? "pdf-math-display" : "pdf-math-inline"}" data-math-kind="katex" data-math-source="${escapeHtml(source)}">${rendered}</${tag}>`;
+      // Probe at a nearby bound. KaTeX exposes no clamp notification; never emit the probe.
+      const probe = katex.renderToString(unwrapped.tex, {
+        ...options,
+        maxSize: 10.1,
+      });
+      if (rendered !== probe) {
+        diagnostic = "math-size-clamped";
+      } else {
+        const tag = unwrapped.displayMode ? "div" : "span";
+        return `<${tag} class="pdf-math ${unwrapped.displayMode ? "pdf-math-display" : "pdf-math-inline"}" data-math-kind="katex" data-math-source="${escapeHtml(source)}">${rendered}</${tag}>`;
+      }
     }
   } catch {
     // Retain the literal source in the fallback.
   }
   renderDiagnostics.push(`${blockId}: ${diagnostic}`);
-  return `<span class="pdf-math-fallback" data-math-diagnostic="${diagnostic}" data-math-source="${escapeHtml(source)}">[Unsupported or unsafe math: ${escapeHtml(source)}]</span>`;
+  return `<span class="pdf-math-fallback" data-math-diagnostic="${diagnostic}" data-math-source="${escapeHtml(source)}">[Generated math fallback (${diagnostic}): ${escapeHtml(source)}]</span>`;
 }
 
 function renderInlines(
@@ -144,29 +185,48 @@ function renderBlock(block: PdfBlock, renderDiagnostics: string[]): string {
       const caption = block.caption
         ? `<caption>${escapeHtml(block.caption)}</caption>`
         : "";
-      const rowsHtml = block.rows
-        .map((row) => {
-          const cells = row
-            .map((cell) => {
-              const tag = cell.header ? "th" : "td";
-              const cs =
-                cell.colSpan && cell.colSpan > 1
-                  ? ` colspan="${cell.colSpan}"`
-                  : "";
-              const rs =
-                cell.rowSpan && cell.rowSpan > 1
-                  ? ` rowspan="${cell.rowSpan}"`
-                  : "";
-              const body = cell.children
-                .map((child) => renderBlock(child, renderDiagnostics))
-                .join("\n");
-              return `<${tag}${cs}${rs}>${body}</${tag}>`;
-            })
-            .join("");
-          return `<tr>${cells}</tr>`;
-        })
-        .join("\n");
-      return `<div ${attrs} class="pdf-table-wrap"><table class="pdf-table">${caption}<tbody>\n${rowsHtml}\n</tbody></table></div>`;
+      const rowsHtml = block.rows.map((row) => {
+        const cells = row
+          .map((cell) => {
+            const tag = cell.header ? "th" : "td";
+            const cs =
+              cell.colSpan && cell.colSpan > 1
+                ? ` colspan="${cell.colSpan}"`
+                : "";
+            const rs =
+              cell.rowSpan && cell.rowSpan > 1
+                ? ` rowspan="${cell.rowSpan}"`
+                : "";
+            const body = cell.children
+              .map((child) => renderBlock(child, renderDiagnostics))
+              .join("\n");
+            return `<${tag}${cs}${rs}>${body}</${tag}>`;
+          })
+          .join("");
+        return `<tr>${cells}</tr>`;
+      });
+      const firstBody = block.rows.findIndex((row) =>
+        row.some((cell) => !cell.header),
+      );
+      let headerCount = firstBody < 0 ? block.rows.length : firstBody;
+      if (
+        firstBody >= 0 &&
+        block.rows
+          .slice(0, headerCount)
+          .some((row, index) =>
+            row.some((cell) => index + (cell.rowSpan ?? 1) > headerCount),
+          )
+      ) {
+        renderDiagnostics.push(
+          `${block.id}: table-header-rowspan-crosses-body`,
+        );
+        headerCount = 0;
+      }
+      const head = headerCount
+        ? `<thead>${rowsHtml.slice(0, headerCount).join("\n")}</thead>`
+        : "";
+      const body = rowsHtml.slice(headerCount).join("\n");
+      return `<div ${attrs} class="pdf-table-wrap"><table class="pdf-table">${caption}${head}<tbody>\n${body}\n</tbody></table></div>`;
     }
     case "image":
       return `<figure ${attrs} class="pdf-figure"><img src="${escapeHtml(block.assetPath)}" alt="${escapeHtml(block.alt)}" width="${block.width}" height="${block.height}" /><figcaption>${escapeHtml(block.alt)}</figcaption></figure>`;
@@ -174,11 +234,12 @@ function renderBlock(block: PdfBlock, renderDiagnostics: string[]): string {
       if (block.sourceKind === "latex") {
         return `<div ${attrs} class="pdf-equation-block">${renderLatex(block.source, block.displayMode, renderDiagnostics, block.id)}</div>`;
       }
-      if (isSafeSimpleMathML(block.source)) {
+      const diagnostic = validateSimpleMathML(block.source);
+      if (!diagnostic) {
         return `<div ${attrs} class="pdf-equation-block"><div class="pdf-math pdf-math-native" data-math-kind="native-mathml" data-math-source="${escapeHtml(block.source)}">${block.source}</div></div>`;
       }
-      renderDiagnostics.push(`${block.id}: rejected-unsafe-mathml`);
-      return `<div ${attrs} class="pdf-math-fallback" data-math-diagnostic="unsafe-mathml-rejected">[Rejected unsafe MathML: ${escapeHtml(block.source)}]</div>`;
+      renderDiagnostics.push(`${block.id}: ${diagnostic}`);
+      return `<div ${attrs} class="pdf-math-fallback" data-math-diagnostic="${diagnostic}">[Generated MathML fallback (${diagnostic}): ${escapeHtml(block.source)}]</div>`;
     }
     case "unsupported": {
       const inert = block.inertText
@@ -252,6 +313,8 @@ html, body {
   overflow-wrap: break-word;
 }
 .pdf-inline-code {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
   font-family: Consolas, "Courier New", monospace;
   font-size: 0.92em;
   background: #f1f5f9;
@@ -424,7 +487,7 @@ export function renderPdfHtml(
     html,
     css: buildPrintCss(options),
     options,
-    renderDiagnostics,
+    renderDiagnostics: [...new Set(renderDiagnostics)],
     blockCount: doc.blocks.length,
   };
 }

@@ -24,6 +24,7 @@
     "@types/react-dom": "^19.2.3",
     "@typescript-eslint/parser": "8.74.0",
     "@wxt-dev/module-react": "^1.1.5",
+    "docx": "9.16.2",
     "eslint": "10.16.0",
     "katex": "0.19.1",
     "mathjax": "4.1.3",
