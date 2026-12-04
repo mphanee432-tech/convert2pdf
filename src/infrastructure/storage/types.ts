@@ -64,6 +64,12 @@ export type StoredJobRecord = {
   jobId: string;
   documentId: string;
   captureState: CaptureState;
+  source?: {
+    tabId: number;
+    documentId: string;
+    origin: string;
+    scope: "entire" | "main" | "selection" | "messages";
+  };
   createdAt: number;
   updatedAt: number;
 };

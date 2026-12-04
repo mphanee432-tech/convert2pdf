@@ -338,3 +338,536 @@ test("rejects unmatched or unmarked source documents and aborts bounded capture 
     await page.reload();
   }
 });
+
+test("the native toolbar binds an isolated sender and persists the exact fixture through MV3", async ({
+  page,
+  context,
+}) => {
+  const requests = [];
+  context.on("request", (request) => requests.push(request.url()));
+  await page.route(fixture.url, async (route) => {
+    const response = await route.fetch();
+    const headers = response.headers();
+    headers["content-security-policy"] += "; frame-src 'self'";
+    await route.fulfill({ response, headers });
+  });
+  await page.goto(fixture.url);
+  await page.bringToFront();
+  const browser = await context.browser().newBrowserCDPSession();
+  const worker =
+    context
+      .serviceWorkers()
+      .find((item) => item.url().endsWith("/background.js")) ??
+    (await context.waitForEvent("serviceworker"));
+  const id = new URL(worker.url()).hostname;
+  const popupUrl = "chrome-extension://" + id + "/popup.html";
+  const driver = await context.newPage();
+  await driver.goto("chrome-extension://" + id + "/conversation.html");
+  await page.bringToFront();
+
+  async function openPopup() {
+    const findPopup = async () => {
+      const result = await browser.send("Target.getTargets", {
+        filter: [{ type: "page" }],
+      });
+      return result.targetInfos.find((target) => target.url === popupUrl);
+    };
+    const previous = await findPopup();
+    if (previous) {
+      await browser
+        .send("Target.closeTarget", { targetId: previous.targetId })
+        .catch((error) => {
+          if (!String(error).includes("No target with given id found")) {
+            throw error;
+          }
+        });
+      await expect
+        .poll(async () => (await findPopup())?.targetId)
+        .toBeUndefined();
+    }
+    const { targetInfos } = await browser.send("Target.getTargets", {
+      filter: [{ type: "tab" }],
+    });
+    const tab = targetInfos.find((target) => target.url === page.url());
+    expect(tab).toBeDefined();
+    await browser.send("Extensions.triggerAction", {
+      id,
+      targetId: tab.targetId,
+    });
+    let popup;
+    await expect
+      .poll(async () => {
+        popup = await findPopup();
+        return popup?.url;
+      })
+      .toBe(popupUrl);
+    const popupCommand = await attachPopup(browser, popup.targetId);
+    return async (expression) => {
+      const result = await popupCommand("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+      expect(result.exceptionDetails).toBeUndefined();
+      return result.result.value;
+    };
+  }
+
+  let evaluate = await openPopup();
+  async function evaluatePopup(expression) {
+    try {
+      return await evaluate(expression);
+    } catch (error) {
+      // Chrome rejected delivery to the detached popup target before evaluating.
+      if (!String(error).includes("No session with given id")) throw error;
+      evaluate = await openPopup();
+      return evaluate(expression);
+    }
+  }
+  let targetTabId = await evaluate(
+    "chrome.tabs.query({active:true,lastFocusedWindow:true}).then(([tab]) => tab.id)",
+  );
+  const popupSend = (message) =>
+    evaluatePopup(
+      "chrome.runtime.sendMessage(" + JSON.stringify(message) + ")",
+    );
+  const newCapture = () => ({
+    type: "capture:start",
+    sessionId: crypto.randomUUID(),
+    jobId: crypto.randomUUID(),
+    documentId: crypto.randomUUID(),
+    targetTabId,
+    sourceUrl: page.url(),
+    scope: "main",
+  });
+  const capture = newCapture();
+  const { documentId, jobId, sessionId } = capture;
+  const association = { documentId, jobId, sessionId };
+  const started = await popupSend(capture);
+  expect(started).toMatchObject({
+    ok: true,
+    sourceDocumentId: expect.any(String),
+  });
+
+  async function inject(fn, args, tabId = targetTabId, allFrames = false) {
+    const target = { tabId, allFrames };
+    const expression =
+      "chrome.scripting.executeScript({target:" +
+      JSON.stringify(target) +
+      ",func:" +
+      fn.toString() +
+      ",args:" +
+      JSON.stringify(args) +
+      "})";
+    const results = await driver.evaluate(expression);
+    return allFrames ? results : results[0].result;
+  }
+  const fromSource = (message) =>
+    inject((payload) => chrome.runtime.sendMessage(payload), [message]);
+
+  const sourceFailure = {
+    type: "capture:fail",
+    sessionId,
+    jobId,
+    code: "fixture",
+    message: "Fixture error",
+  };
+  await page.evaluate(async () => {
+    const frame = document.createElement("iframe");
+    frame.src = location.pathname;
+    await new Promise((resolve) => {
+      frame.onload = resolve;
+      document.body.append(frame);
+    });
+  });
+  const frameResults = await inject(
+    (payload) =>
+      window !== window.top ? chrome.runtime.sendMessage(payload) : null,
+    [sourceFailure],
+    targetTabId,
+    true,
+  );
+  expect(frameResults.find(({ frameId }) => frameId !== 0)?.result).toEqual({
+    ok: false,
+    code: "frame-mismatch",
+  });
+  await page.locator("iframe").evaluate((element) => element.remove());
+
+  const boundPage = page;
+  const wrongTab = await context.newPage();
+  await wrongTab.goto(fixture.url + "#wrong-tab");
+  page = wrongTab;
+  await page.bringToFront();
+  evaluate = await openPopup();
+  const wrongTabId = await driver.evaluate(
+    "chrome.tabs.query({active:true,lastFocusedWindow:true}).then(([tab]) => tab.id)",
+  );
+  expect(wrongTabId).not.toBe(targetTabId);
+  expect(
+    await inject(
+      (payload) => chrome.runtime.sendMessage(payload),
+      [sourceFailure],
+      wrongTabId,
+    ),
+  ).toEqual({ ok: false, code: "tab-mismatch" });
+  await wrongTab.close();
+  page = boundPage;
+  await page.bringToFront();
+  evaluate = await openPopup();
+
+  expect(
+    await fromSource({ type: "session:end", sessionId, reason: "user-close" }),
+  ).toMatchObject({ ok: false, code: "unauthorized-sender-role" });
+  expect(
+    await fromSource({
+      type: "capture:fail",
+      sessionId: "wrong-session",
+      jobId,
+      code: "fixture",
+      message: "Fixture error",
+    }),
+  ).toMatchObject({ ok: false, code: "session-mismatch" });
+  expect(
+    await fromSource({
+      type: "capture:fail",
+      sessionId,
+      jobId: "wrong-job",
+      code: "fixture",
+      message: "Fixture error",
+    }),
+  ).toMatchObject({ ok: false, code: "job-mismatch" });
+  expect(
+    await fromSource({
+      type: "capture:fail",
+      sessionId,
+      jobId,
+      code: "fixture",
+      message: "x".repeat(300_000),
+    }),
+  ).toMatchObject({ ok: false, code: "message-budget-exceeded" });
+
+  await page.evaluate(() => history.pushState(null, "", "#same-document"));
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+  const data = await inject(
+    async ({ association, png }) => {
+      const main = document.querySelector("main");
+      const blocks = Array.from(
+        main.querySelectorAll(
+          "h2, p:nth-child(4), p:nth-child(5), p:nth-child(6), pre code",
+        ),
+      ).map((node, sourceOrder) => {
+        const base = {
+          id: "block-" + sourceOrder,
+          provenance: { sourceOrder },
+        };
+        const value = node.textContent;
+        const children = [{ type: "text", value }];
+        if (node.tagName === "H2")
+          return { ...base, type: "heading", level: 2, children };
+        if (node.tagName === "CODE") return { ...base, type: "code", value };
+        return { ...base, type: "paragraph", children };
+      });
+      const img = document.createElement("img");
+      img.src = "data:image/png;base64," + png;
+      img.alt = "Fixture pixel";
+      main.append(img);
+      const [metadata, base64] = img.src.split(",");
+      const ref = {
+        id: "pixel",
+        kind: "raster",
+        mime: metadata.split(":")[1].split(";")[0],
+        bytes: atob(base64).length,
+        alt: img.alt,
+      };
+      blocks.push({
+        id: "block-" + blocks.length,
+        provenance: { sourceOrder: blocks.length },
+        type: "image",
+        assetId: ref.id,
+        alt: img.alt,
+      });
+      const asset = await chrome.runtime.sendMessage({
+        ...association,
+        type: "capture:asset",
+        ref,
+        base64,
+      });
+      const chunk = await chrome.runtime.sendMessage({
+        ...association,
+        type: "capture:chunk",
+        sequence: 0,
+        chunk: { chunkIndex: 0, blocks },
+      });
+      const complete = await chrome.runtime.sendMessage({
+        ...association,
+        type: "capture:complete",
+        finalSequence: 0,
+        header: {
+          schemaVersion: "1.0.0-draft.1",
+          id: association.documentId,
+          metadata: {
+            title: document.title,
+            capturedAt: new Date().toISOString(),
+          },
+          source: { adapterId: "fixture", scope: "main" },
+          coverage: "unknown",
+          stopReason: "fixture-subset",
+        },
+        diagnostics: [],
+        restoration: { status: "not-needed" },
+      });
+      return { asset, chunk, complete };
+    },
+    [{ association, png }],
+  );
+  expect(data.asset).toMatchObject({ ok: true, asset: { assetId: "pixel" } });
+  expect(data.chunk).toMatchObject({
+    ok: true,
+    ack: { stage: "persisted", sequence: 0 },
+  });
+  expect(data.complete).toMatchObject({
+    ok: true,
+    header: { coverage: "unknown" },
+  });
+
+  const read = { type: "document:read", sessionId, documentId };
+  const oracle = [
+    {
+      type: "heading",
+      level: 2,
+      children: [{ type: "text", value: "Languages and mathematics" }],
+    },
+    { type: "paragraph", children: [{ type: "text", value: languages }] },
+    {
+      type: "paragraph",
+      children: [{ type: "text", value: "Genuine repeat." }],
+    },
+    {
+      type: "paragraph",
+      children: [{ type: "text", value: "Genuine repeat." }],
+    },
+    { type: "code", value: code },
+    { type: "image", assetId: "pixel", alt: "Fixture pixel" },
+  ];
+  for (const [index, block] of oracle.entries()) {
+    expect(await popupSend({ ...read, blockIndex: index })).toMatchObject({
+      ok: true,
+      block: {
+        ...block,
+        id: "block-" + index,
+        provenance: { sourceOrder: index },
+      },
+    });
+  }
+  expect(await popupSend({ ...read, blockIndex: oracle.length })).toMatchObject(
+    { ok: true, end: true },
+  );
+  expect(await popupSend({ ...read, assetId: "pixel" })).toMatchObject({
+    ok: true,
+    mime: "image/png",
+    bytes: [...Buffer.from(png, "base64")],
+  });
+  expect(
+    await popupSend({
+      type: "export:request",
+      format: "markdown",
+      exportJobId: "fixture-export",
+      sessionId,
+      documentId,
+    }),
+  ).toEqual({ ok: false, code: "unsupported-operation" });
+
+  const interrupted = newCapture();
+  expect(await popupSend(interrupted)).toMatchObject({ ok: true });
+  expect(
+    await fromSource({
+      type: "capture:chunk",
+      sessionId: interrupted.sessionId,
+      jobId: interrupted.jobId,
+      documentId: interrupted.documentId,
+      sequence: 0,
+      chunk: {
+        chunkIndex: 0,
+        blocks: [
+          {
+            ...oracle[0],
+            id: "interrupted-block",
+            provenance: { sourceOrder: 0 },
+          },
+        ],
+      },
+    }),
+  ).toMatchObject({ ok: true, ack: { stage: "persisted" } });
+  const instanceMarker = crypto.randomUUID();
+  await worker.evaluate((marker) => {
+    globalThis.__m1FixtureWorkerInstance = marker;
+  }, instanceMarker);
+  const internals = await context.newPage();
+  await internals.goto("chrome://serviceworker-internals");
+  const registration = internals
+    .locator(".serviceworker-registration")
+    .filter({ hasText: "chrome-extension://" + id });
+  const stop = registration.getByRole("button", { name: "Stop", exact: true });
+  await expect(stop).toBeVisible();
+  const before = (await browser.send("Target.getTargets")).targetInfos.find(
+    (target) => target.url === worker.url(),
+  );
+  expect(before).toBeDefined();
+  await stop.click();
+  await expect(
+    registration.locator(".serviceworker-running-status"),
+  ).toContainText("STOPPED");
+  await expect
+    .poll(async () =>
+      (await browser.send("Target.getTargets")).targetInfos.some(
+        (target) => target.targetId === before.targetId,
+      ),
+    )
+    .toBe(false);
+  await internals.close();
+  await page.bringToFront();
+  evaluate = await openPopup();
+  expect(await popupSend(read)).toMatchObject({ ok: true, block: oracle[0] });
+  const after = (await browser.send("Target.getTargets")).targetInfos.find(
+    (target) => target.url === worker.url(),
+  );
+  expect(after?.targetId).toBeDefined();
+  // Chromium can reuse the debugger target ID for the restarted registration.
+  const restarted = context
+    .serviceWorkers()
+    .find((item) => item.url() === worker.url());
+  expect(restarted).toBeDefined();
+  expect(
+    await restarted.evaluate(
+      () => globalThis.__m1FixtureWorkerInstance ?? null,
+    ),
+  ).toBeNull();
+  expect(
+    await evaluate(
+      "(" +
+        (async (sessionId) => {
+          const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open("gpt-to-pdf-storage");
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          try {
+            const stores = ["jobs", "chunks", "checkpoints"];
+            const transaction = db.transaction(stores);
+            return await Promise.all(
+              stores.map(
+                (name) =>
+                  new Promise((resolve, reject) => {
+                    const request = transaction
+                      .objectStore(name)
+                      .index("bySession")
+                      .count(sessionId);
+                    request.onsuccess = () => resolve(request.result);
+                    request.onerror = () => reject(request.error);
+                  }),
+              ),
+            );
+          } finally {
+            db.close();
+          }
+        }).toString() +
+        ")(" +
+        JSON.stringify(interrupted.sessionId) +
+        ")",
+    ),
+  ).toEqual([0, 0, 0]);
+  expect(
+    await popupSend({
+      type: "capture:cancel",
+      sessionId: interrupted.sessionId,
+      jobId: interrupted.jobId,
+      reason: "user-cancelled",
+    }),
+  ).toMatchObject({ ok: false, code: "session-mismatch" });
+
+  const cancelled = newCapture();
+  expect(await popupSend(cancelled)).toMatchObject({ ok: true });
+  const cancel = {
+    type: "capture:cancel",
+    sessionId: cancelled.sessionId,
+    jobId: cancelled.jobId,
+    reason: "user-cancelled",
+  };
+  expect(await popupSend(cancel)).toEqual({ ok: true });
+  expect(
+    await fromSource({
+      ...association,
+      sessionId: cancelled.sessionId,
+      jobId: cancelled.jobId,
+      documentId: cancelled.documentId,
+      type: "capture:chunk",
+      sequence: 0,
+      chunk: {
+        chunkIndex: 0,
+        blocks: [
+          { ...oracle[0], id: "block-stale", provenance: { sourceOrder: 0 } },
+        ],
+      },
+    }),
+  ).toMatchObject({ ok: false, code: "session-mismatch" });
+  expect(
+    await popupSend({ type: "session:end", sessionId, reason: "user-close" }),
+  ).toEqual({ ok: true });
+  expect(await popupSend(read)).toMatchObject({
+    ok: false,
+    code: "session-mismatch",
+  });
+
+  const replaced = newCapture();
+  expect(await popupSend(replaced)).toMatchObject({ ok: true });
+  await page.reload();
+  await page.bringToFront();
+  evaluate = await openPopup();
+  const staleDocument = await fromSource({
+    ...sourceFailure,
+    sessionId: replaced.sessionId,
+    jobId: replaced.jobId,
+  });
+  expect(staleDocument.ok).toBe(false);
+  expect(["source-document-mismatch", "session-mismatch"]).toContain(
+    staleDocument.code,
+  );
+  await expect
+    .poll(() =>
+      popupSend({
+        type: "document:read",
+        sessionId: replaced.sessionId,
+        documentId: replaced.documentId,
+      }),
+    )
+    .toEqual({ ok: false, code: "session-mismatch" });
+
+  const closed = newCapture();
+  expect(await popupSend(closed)).toMatchObject({ ok: true });
+  const nextSource = await context.newPage();
+  await nextSource.goto(fixture.url);
+  await page.close();
+  page = nextSource;
+  await page.bringToFront();
+  evaluate = await openPopup();
+  targetTabId = await evaluate(
+    "chrome.tabs.query({active:true,lastFocusedWindow:true}).then(([tab]) => tab.id)",
+  );
+  await expect
+    .poll(() =>
+      popupSend({
+        type: "document:read",
+        sessionId: closed.sessionId,
+        documentId: closed.documentId,
+      }),
+    )
+    .toEqual({ ok: false, code: "session-mismatch" });
+  expect(requests.filter((url) => /^https?:/u.test(url))).toEqual([
+    fixture.url,
+    fixture.url,
+    fixture.url,
+    fixture.url,
+    fixture.url,
+  ]);
+});

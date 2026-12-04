@@ -14,6 +14,7 @@ import type {
   TrustedSenderContext,
 } from "../../src/application";
 import { UDM_SCHEMA_VERSION } from "../../src/document";
+import { senderContext } from "../../src/infrastructure/chrome/foundation";
 
 const DOC_ID = "123e4567-e89b-42d3-a456-426614174200";
 const EXT_ID = "ext-prod-foundation";
@@ -54,6 +55,19 @@ const processorSender: TrustedSenderContext = {
   role: "processor",
 };
 
+test("recognizes the native popup without tab-scoped Chrome sender metadata", () => {
+  const origin = "chrome-extension://" + EXT_ID;
+  const popup = { id: EXT_ID, url: origin + "/popup.html", origin };
+  expect(senderContext(popup, EXT_ID)).toEqual(uiSender);
+  expect(
+    senderContext({ ...popup, url: origin + "/conversation.html" }, EXT_ID),
+  ).toBeUndefined();
+  expect(
+    senderContext({ ...popup, origin: "https://example.org" }, EXT_ID),
+  ).toBeUndefined();
+  expect(senderContext({ ...popup, frameId: 0 }, EXT_ID)).toBeUndefined();
+});
+
 function makeChunkMessage(sequence: number, chunkDigest = DIGEST_1) {
   return {
     type: "capture:chunk" as const,
@@ -75,6 +89,64 @@ function makeChunkMessage(sequence: number, chunkDigest = DIGEST_1) {
     },
   };
 }
+
+test("limits snapshot reads to the UI and binary ingress to the bound source", () => {
+  const read = {
+    type: "document:read",
+    sessionId: baseExpected.sessionId,
+    documentId: DOC_ID,
+    blockIndex: 255,
+  };
+  expect(validateExtensionMessage(read, uiSender, baseExpected).ok).toBe(true);
+  expect(
+    validateExtensionMessage(read, contentSender, baseExpected),
+  ).toMatchObject({
+    ok: false,
+    code: "unauthorized-sender-role",
+  });
+  expect(
+    validateExtensionMessage(
+      { ...read, blockIndex: 256 },
+      uiSender,
+      baseExpected,
+    ),
+  ).toMatchObject({
+    ok: false,
+    code: "malformed-message",
+  });
+
+  const asset = {
+    type: "capture:asset",
+    sessionId: baseExpected.sessionId,
+    jobId: baseExpected.jobId,
+    documentId: DOC_ID,
+    ref: { id: "pixel", kind: "raster", mime: "image/png", bytes: 3 },
+    base64: "AAAA",
+  };
+  expect(validateExtensionMessage(asset, contentSender, baseExpected).ok).toBe(
+    true,
+  );
+  expect(
+    validateExtensionMessage(
+      asset,
+      { ...contentSender, documentId: "another-document" },
+      baseExpected,
+    ),
+  ).toMatchObject({
+    ok: false,
+    code: "source-document-mismatch",
+  });
+  expect(
+    validateExtensionMessage(
+      { ...asset, base64: "AAAA".repeat(32_769) },
+      contentSender,
+      baseExpected,
+    ),
+  ).toMatchObject({
+    ok: false,
+    code: "malformed-message",
+  });
+});
 
 test("enforces legal capture, export, and session transitions, terminal locks, and cancellation finality", () => {
   expect(transitionCaptureState("created", "capturing")).toEqual({

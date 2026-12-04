@@ -11,12 +11,12 @@ test("production manifest declares only activeTab and scripting for a local MV3 
   expect(manifest.name).toBe("GPT to PDF");
   expect(manifest.action.default_popup).toBe("popup.html");
   expect(manifest.permissions).toEqual(["activeTab", "scripting"]);
+  expect(manifest.background.service_worker).toBe("background.js");
   for (const key of [
     "host_permissions",
     "optional_permissions",
     "optional_host_permissions",
     "content_scripts",
-    "background",
     "web_accessible_resources",
     "externally_connectable",
     "content_security_policy",

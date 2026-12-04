@@ -177,6 +177,10 @@ export class SessionLifecycleManager {
     return this.tabLocks.get(tabId);
   }
 
+  releaseCaptureLock(tabId: number, sessionId: string): void {
+    if (this.tabLocks.get(tabId) === sessionId) this.tabLocks.delete(tabId);
+  }
+
   trackObjectUrl(sessionId: string, url: string): void {
     this.sessions.get(sessionId)?.objectUrls.add(url);
   }

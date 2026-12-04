@@ -214,6 +214,7 @@ export class NativeDocumentStore {
     ownerId: string;
     jobId: string;
     documentId: string;
+    source?: StoredJobRecord["source"];
     now: number;
   }): Promise<{
     session: StoredSessionRecord;
@@ -233,6 +234,7 @@ export class NativeDocumentStore {
       jobId: input.jobId,
       documentId: input.documentId,
       captureState: "capturing",
+      ...(input.source && { source: input.source }),
       createdAt: input.now,
       updatedAt: input.now,
     };
@@ -261,6 +263,42 @@ export class NativeDocumentStore {
       return { session, job, checkpoint };
     } catch (err) {
       throw mapTransactionError(err);
+    }
+  }
+
+  async getSessionJob(sessionId: string, ownerId: string) {
+    const tx = this.getDatabase().transaction(["sessions", "jobs"], "readonly");
+    const session: StoredSessionRecord | undefined = await idbRequest(
+      tx.objectStore("sessions").get(sessionId),
+    );
+    const job: StoredJobRecord | undefined =
+      session?.ownerId === ownerId
+        ? await idbRequest(
+            tx.objectStore("jobs").index("bySession").get(sessionId),
+          )
+        : undefined;
+    await idbTxDone(tx);
+    return session && job ? { session, job } : undefined;
+  }
+
+  async *ownedSessions(ownerId: string): AsyncIterable<StoredSessionRecord> {
+    let after: string | undefined;
+    for (;;) {
+      const tx = this.getDatabase().transaction("sessions", "readonly");
+      const cursor = await idbRequest(
+        tx
+          .objectStore("sessions")
+          .openCursor(
+            after === undefined
+              ? undefined
+              : IDBKeyRange.lowerBound(after, true),
+          ),
+      );
+      const session: StoredSessionRecord | undefined = cursor?.value;
+      await idbTxDone(tx);
+      if (!session) return;
+      after = session.sessionId;
+      if (session.ownerId === ownerId) yield session;
     }
   }
 

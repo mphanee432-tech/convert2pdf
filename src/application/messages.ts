@@ -121,6 +121,24 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
     chunkDigest: sha256Hex.optional(),
   }),
   z.strictObject({
+    type: z.literal("capture:asset"),
+    sessionId: idToken,
+    jobId: idToken,
+    documentId: z.uuid(),
+    ref: assetReferenceSchema,
+    base64: z
+      .base64()
+      .min(4)
+      .max(128 * 1024),
+  }),
+  z.strictObject({
+    type: z.literal("document:read"),
+    sessionId: idToken,
+    documentId: z.uuid(),
+    assetId: z.string().min(1).max(128).optional(),
+    blockIndex: z.number().int().min(0).max(255).optional(),
+  }),
+  z.strictObject({
     type: z.literal("capture:chunk-ack"),
     sessionId: idToken,
     jobId: idToken,
@@ -202,12 +220,21 @@ const ALLOWED_ROLES: Record<ExtensionMessageType, ReadonlySet<SenderRole>> = {
   "export:request": new Set(["extension-ui"]),
   "session:end": new Set(["extension-ui"]),
   "capture:chunk": new Set(["content-script"]),
+  "capture:asset": new Set(["content-script"]),
+  "document:read": new Set(["extension-ui"]),
   "capture:progress": new Set(["content-script"]),
   "capture:complete": new Set(["content-script"]),
   "capture:fail": new Set(["content-script"]),
   "capture:chunk-ack": new Set(["processor"]),
   "export:outcome": new Set(["processor"]),
 };
+
+export function isAllowedMessageSender(
+  type: ExtensionMessageType,
+  role: SenderRole,
+): boolean {
+  return ALLOWED_ROLES[type].has(role);
+}
 
 export type SequenceClassification =
   | "in-order"
@@ -257,7 +284,10 @@ export function createChunkAck(params: {
   };
 }
 
-function checkMessageBounds(raw: unknown, bounds?: MessageBounds): boolean {
+export function checkMessageBounds(
+  raw: unknown,
+  bounds?: MessageBounds,
+): boolean {
   const maxDepth = bounds?.maxDepth ?? MESSAGE_BOUNDS.maxDepth;
   const maxNodes = bounds?.maxNodes ?? MESSAGE_BOUNDS.maxNodes;
   const maxBytes =
@@ -358,7 +388,7 @@ export function validateExtensionMessage(
     };
   }
 
-  if (!ALLOWED_ROLES[msg.type].has(sender.role)) {
+  if (!isAllowedMessageSender(msg.type, sender.role)) {
     return {
       ok: false,
       code: "unauthorized-sender-role",
