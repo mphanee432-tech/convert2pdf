@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import katex from "katex";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
@@ -296,4 +298,267 @@ test("missing title, duplicate identity and resource limits reject the snapshot"
     expect(result.snapshot).toBeNull();
     expect(result.diagnostics.at(-1).code).toBe(diagnostic);
   }
+});
+
+const mathOracle = JSON.parse(
+  readFileSync(
+    new URL("../../experiments/poc-04-07/oracle.json", import.meta.url),
+    "utf8",
+  ),
+);
+const nativeMath = mathOracle.math.find(({ id }) => id === "native").source;
+const escape = (value) =>
+  value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+
+function renderTex(tex, displayMode = false) {
+  return katex.renderToString(tex, {
+    output: "htmlAndMathml",
+    displayMode,
+    trust: false,
+    maxExpand: 1000,
+    maxSize: 10,
+    throwOnError: false,
+  });
+}
+
+test("recovers exact KaTeX corpus source and keeps equation placement and repeated roots", async ({
+  page,
+}) => {
+  const cases = mathOracle.math.filter(
+    ({ representation }) => representation === "literal-tex",
+  );
+  const display = new Set([
+    "display",
+    "matrix",
+    "aligned",
+    "cases",
+    "calculus",
+  ]);
+  const formulas = cases.map(({ id, source }) => ({
+    id,
+    tex: id === "display" ? source.slice(2, -2) : source,
+    displayMode: display.has(id),
+  }));
+  const markup = formulas
+    .map(
+      ({ tex, displayMode }) =>
+        `<p>Before ${displayMode ? renderTex(tex, true) : `<strong>${renderTex(tex)}</strong>`} after.</p>`,
+    )
+    .join("");
+  const repeated = renderTex("x^2");
+  const exact = "  \\text{Cafe\u0301 తెలుగు} \\alpha\n";
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "math",
+      markup +
+        `<p>${repeated} then ${repeated}</p><p><span data-math data-latex="${escape(exact)}"></span>${renderTex(exact)}</p>`,
+    ),
+  );
+  const { snapshot, diagnostics } = await extract(page);
+  const [message] = snapshot.blocks;
+  const expected = [];
+  for (const { tex, id, displayMode } of formulas) {
+    if (displayMode) {
+      expected.push(
+        ["paragraph", ["Before "]],
+        ["equation", tex, true, "latex"],
+        ["paragraph", [" after."]],
+      );
+    } else {
+      expected.push([
+        "paragraph",
+        ["Before ", [tex, false, ["bold"], "latex"], " after."],
+      ]);
+    }
+    // The existing renderer is the only syntax check, in the fixture.
+    if (id === "broken-tex")
+      expect(diagnostics.some(({ code }) => code === "math-malformed")).toBe(
+        true,
+      );
+  }
+  expected.push(
+    [
+      "paragraph",
+      [["x^2", false, [], "latex"], " then ", ["x^2", false, [], "latex"]],
+    ],
+    [
+      "paragraph",
+      [
+        [exact, false, [], "latex"],
+        [exact, false, [], "latex"],
+      ],
+    ],
+  );
+  expect(
+    message.children.map((block) =>
+      block.type === "equation"
+        ? [
+            "equation",
+            block.math.originalLatex,
+            block.math.displayMode,
+            block.math.sourceKind,
+          ]
+        : [
+            block.type,
+            block.children.map((item) =>
+              item.type === "text"
+                ? item.value
+                : [
+                    item.math.originalLatex,
+                    item.math.displayMode,
+                    item.marks ?? [],
+                    item.math.sourceKind,
+                  ],
+            ),
+          ],
+    ),
+  ).toEqual(expected);
+  expect(message.children[0].children[1].math.derivedMathml).toContain(
+    "<msup>",
+  );
+  expect(diagnostics.map(({ code }) => code)).toEqual(["math-malformed"]);
+  expect(
+    message.children.map(({ provenance }) => provenance.sourceOrder),
+  ).toEqual(message.children.map((_, i) => i + 1));
+  createDocumentReader(snapshot);
+});
+
+test("serializes native MathML and distinguishes MathJax assistive MathML from original source", async ({
+  page,
+}) => {
+  const ns = 'xmlns="http://www.w3.org/1998/Math/MathML"';
+  const assistive = `<math ${ns}><msqrt><mi>α</mi></msqrt></math>`;
+  const annotated = `<math ${ns}><semantics><mi>x</mi><annotation encoding="application/x-tex"> x </annotation></semantics></math>`;
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "markup",
+      `<p>A${nativeMath}B</p>
+     <mjx-container jax="CHTML" display="true"><mjx-math>visual copy</mjx-math><mjx-assistive-mml aria-hidden="true">${assistive}</mjx-assistive-mml></mjx-container>
+     <p><mjx-container jax="CHTML"><mjx-math>visual copy</mjx-math><mjx-assistive-mml>${annotated}</mjx-assistive-mml></mjx-container></p>`,
+    ),
+  );
+  const { snapshot, diagnostics } = await extract(page);
+  const [native, display, inline] = snapshot.blocks[0].children;
+  expect(native.children).toEqual([
+    { type: "text", value: "A", lang: "en", dir: "ltr" },
+    {
+      type: "inline-math",
+      math: {
+        sourceKind: "mathml",
+        displayMode: false,
+        originalMathml: nativeMath,
+        diagnostic: "dom-serialized-mathml",
+      },
+    },
+    { type: "text", value: "B", lang: "en", dir: "ltr" },
+  ]);
+  expect(display).toMatchObject({
+    type: "equation",
+    math: {
+      sourceKind: "unavailable",
+      displayMode: true,
+      derivedMathml: assistive,
+      diagnostic: "math-original-unavailable",
+    },
+  });
+  expect(display.math).not.toHaveProperty("originalMathml");
+  expect(display.math).not.toHaveProperty("originalLatex");
+  expect(inline.children).toEqual([
+    {
+      type: "inline-math",
+      math: {
+        sourceKind: "latex",
+        displayMode: false,
+        originalLatex: " x ",
+        derivedMathml: annotated,
+      },
+    },
+  ]);
+  expect(diagnostics.map(({ code }) => code)).toEqual([
+    "math-original-unavailable",
+  ]);
+  createDocumentReader(snapshot);
+});
+
+test("keeps unavailable equations positioned and diagnoses unsafe, malformed, ambiguous and bounded data", async ({
+  page,
+}) => {
+  const requests = [];
+  page.on("request", (request) => requests.push(request.url()));
+  await page.route("https://invalid.example/**", (route) => route.abort());
+  const malformed = mathOracle.math.find(
+    ({ id }) => id === "broken-mathml",
+  ).source;
+  const unsafe = mathOracle.math.find(({ id }) => id === "unsafe").source;
+  const duplicate = mathOracle.math.find(({ id }) => id === "duplicate").source;
+  const oversize = Array.from(
+    { length: 33 },
+    (_, index) => `data-x${index}=""`,
+  ).join(" ");
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "limited",
+      `<p>
+    <span data-math>visual only</span>
+    ${malformed}
+    <math href="https://invalid.example/trap" onclick="globalThis.executed=true"><mi>x</mi></math>
+    <span class="katex-display">${renderTex(duplicate)}${renderTex(duplicate)}</span>
+    <math ${oversize}><mi>x</mi></math>
+    <span data-math data-latex="${escape(unsafe)}"></span>
+    <mjx-container jax="SVG"><svg></svg></mjx-container>
+    <math><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation><annotation encoding="application/x-tex">y</annotation></semantics></math>
+  </p>`,
+    ),
+  );
+
+  const before = requests.slice();
+  const { snapshot, diagnostics } = await extract(page);
+  expect(snapshot.header.coverage).toBe("incomplete");
+  const equations = snapshot.blocks[0].children.flatMap((block) =>
+    block.type === "equation"
+      ? [block.math]
+      : block.children
+          .filter((item) => item.type === "inline-math")
+          .map((item) => item.math),
+  );
+  expect(
+    equations.map(({ sourceKind, diagnostic }) => [sourceKind, diagnostic]),
+  ).toEqual([
+    ["unavailable", "math-source-unavailable"],
+    ["mathml", "math-malformed"],
+    ["unavailable", "math-unsafe-mathml"],
+    ["unavailable", "math-ambiguous"],
+    ["unavailable", "math-limit"],
+    ["latex", undefined],
+    ["unavailable", "math-source-unavailable"],
+    ["mathml", "math-ambiguous"],
+  ]);
+  expect(equations[2]).not.toHaveProperty("originalMathml");
+  expect(equations[5].originalLatex).toBe(unsafe);
+  expect(equations[7]).not.toHaveProperty("originalLatex");
+  expect(diagnostics.map(({ code }) => code)).toEqual([
+    "math-source-unavailable",
+    "math-malformed",
+    "math-unsafe-mathml",
+    "math-ambiguous",
+    "math-limit",
+    "math-source-unavailable",
+    "math-ambiguous",
+  ]);
+  expect(requests).toEqual([...before, entryUrl]);
+  expect(await page.evaluate(() => globalThis.executed)).toBeUndefined();
+  createDocumentReader(snapshot);
 });

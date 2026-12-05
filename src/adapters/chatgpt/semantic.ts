@@ -13,6 +13,7 @@ import type {
   TableCell,
 } from "../../document";
 import { observeChatGPT } from "./static";
+import { mathRoot, readMath } from "./math";
 
 const marks: ReadonlyMap<string, Mark> = new Map([
   ["b", "bold"],
@@ -51,6 +52,7 @@ export function captureChatGPTDocument(
   const documentId = crypto.randomUUID();
   const capturedAt = new Date().toISOString();
   let order = 0;
+  const mathBudget = { nodes: 16_384, units: 262_144 };
   const observed = observeChatGPT(
     source,
     signal,
@@ -156,6 +158,19 @@ export function captureChatGPTDocument(
           ];
         }
         if (!(node instanceof Element)) return [];
+        if (node.matches(mathRoot)) {
+          const math = readMath(node, mathBudget, issue, signal);
+          count(math.originalLatex ?? null);
+          count(math.originalMathml ?? null);
+          count(math.derivedMathml ?? null);
+          return [
+            {
+              type: "inline-math",
+              math,
+              ...(inherited.length ? { marks: inherited } : {}),
+            },
+          ];
+        }
         if (opaque(node)) {
           issue(
             "unsupported-content",
@@ -188,6 +203,11 @@ export function captureChatGPTDocument(
         const children: Inline[] = [];
         direct(node, (child) => children.push(...inline(child, node, active)));
         if (node.matches("a")) {
+          if (children.some(isDisplayMath))
+            issue(
+              "math-display-context",
+              "Display math inside a link was retained in its inline context.",
+            );
           const href = count(node.getAttribute("href"));
           const url = href?.trim() && URL.parse(href, source.baseURI);
           if (
@@ -216,7 +236,67 @@ export function captureChatGPTDocument(
         direct(element, (child) =>
           children.push(...inline(child, element, [])),
         );
+        if (!element.matches("p") && children.some(isDisplayMath))
+          issue(
+            "math-display-context",
+            "Display math was retained in an inline-only structure.",
+          );
         return children;
+      }
+
+      function isDisplayMath(
+        item: Inline,
+      ): item is Extract<Inline, { type: "inline-math" }> {
+        return item.type === "inline-math" && item.math.displayMode;
+      }
+
+      function appendParagraph(
+        blocks: Block[],
+        element: Element,
+        content: Inline[],
+        generated: boolean,
+      ) {
+        if (!content.some(isDisplayMath)) {
+          blocks.push({
+            ...base(element, generated),
+            type: "paragraph",
+            children: content,
+          });
+          return;
+        }
+        let segment: Inline[] = [];
+        function flushSegment() {
+          if (
+            segment.some(
+              (item) =>
+                item.type !== "text" || /[^\t\r\n\f ]/u.test(item.value),
+            )
+          )
+            blocks.push({
+              ...base(element, true),
+              type: "paragraph",
+              children: segment,
+            });
+          segment = [];
+        }
+        for (const item of content) {
+          if (isDisplayMath(item) && !item.marks?.length) {
+            flushSegment();
+            blocks.push({
+              ...base(element),
+              type: "equation",
+              math: item.math,
+            });
+          } else {
+            if (isDisplayMath(item))
+              issue(
+                "math-display-context",
+                "Display math with text marks was retained in its inline context.",
+              );
+            segment.push(item);
+          }
+        }
+        flushSegment();
       }
 
       function body(parent: Element) {
@@ -229,15 +309,13 @@ export function captureChatGPTDocument(
                 item.type !== "text" || /[^\t\r\n\f ]/u.test(item.value),
             )
           )
-            children.push({
-              ...base(parent, true),
-              type: "paragraph",
-              children: pending,
-            });
+            appendParagraph(children, parent, pending, true);
           pending = [];
         }
         direct(parent, (node) => {
-          if (
+          if (node instanceof Element && node.matches(mathRoot)) {
+            pending.push(...inline(node, parent, []));
+          } else if (
             node instanceof Element &&
             (opaque(node) ||
               headings.has(node.localName) ||
@@ -260,6 +338,8 @@ export function captureChatGPTDocument(
                   "Collapsed details could not be safely expanded.",
                 ),
               );
+            else if (node.matches("p"))
+              appendParagraph(children, node, inlines(node), false);
             else children.push(block(node));
           } else pending.push(...inline(node, parent, []));
         });
@@ -394,8 +474,6 @@ export function captureChatGPTDocument(
             level,
             children: inlines(element),
           };
-        if (element.matches("p"))
-          return { ...origin, type: "paragraph", children: inlines(element) };
         if (element.matches("hr"))
           return { ...origin, type: "horizontal-rule" };
         if (element.matches("blockquote"))

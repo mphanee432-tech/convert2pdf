@@ -10,6 +10,7 @@ import type {
   DocumentSnapshot,
 } from "../../document";
 import { captureChatGPTDocument } from "./semantic";
+import { mathRoot } from "./math";
 
 const defaults = {
   sampleMs: 180,
@@ -281,7 +282,9 @@ export async function captureDynamicChatGPT(
           walk(message, (node) => {
             if (
               !(node instanceof Element) ||
-              node.matches("form, button, [role=button], [role=toolbar]")
+              node.matches(
+                mathRoot + ", form, button, [role=button], [role=toolbar]",
+              )
             )
               return false;
             if (

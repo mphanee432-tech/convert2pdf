@@ -109,7 +109,7 @@ async function setup(page, scenario = "complete") {
         const text = index === 0 || index === 6 ? "Repeat" : "Message " + index;
         const markup =
           index === 3
-            ? '<p><strong>Café</strong><br><code>  x\t </code></p><details><summary>More</summary><p>Expanded payload</p></details><button>Never click</button><div data-testid="thought-summary"><details><summary>Thinking</summary>Ignored</details></div>'
+            ? '<p><strong>Café</strong><br><code>  x\t </code><math><mi>x</mi></math></p><details><summary>More</summary><p>Expanded payload</p></details><button>Never click</button><div data-testid="thought-summary"><details><summary>Thinking</summary>Ignored</details></div>'
             : `<p>${index === 1 && !final ? "Draft" : text}</p>`;
         turn.innerHTML = `<div data-message-author-role="${role}" ${id}>${markup}</div>`;
         if (index === 1 && !final) turn.setAttribute("aria-busy", "true");
@@ -266,6 +266,16 @@ test("recovers rich, repeated messages in source order across lazy virtual windo
         { ...text("Cafe\u0301"), marks: ["bold"] },
         { type: "break" },
         { type: "inline-code", value: "  x\t " },
+        {
+          type: "inline-math",
+          math: {
+            sourceKind: "mathml",
+            displayMode: false,
+            originalMathml:
+              '<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>',
+            diagnostic: "dom-serialized-mathml",
+          },
+        },
       ],
       [text("More")],
       [text("Expanded payload")],
