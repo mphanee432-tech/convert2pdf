@@ -27,5 +27,17 @@ Compare semantic output to independent fixture truth, not solely to serializer s
 ## Performance protocol
 Generate text-heavy, mixed math/table and image-heavy corpora with deterministic seeds. Record hardware/RAM, OS/Chrome, versions, message/block counts, equation counts, asset sizes, actual PDF page counts, elapsed capture/export, peak memory measurement method, temp disk, output size, cancellation latency and warnings. Separate per-format results; no inference from a smaller fixture. Measure at 100, 500, 1000 pages, note resource limits and segmentation outcomes. Numeric memory/time budgets remain to be chosen from baseline evidence and owner review; do not present fabricated results.
 
+## Change-based verification
+
+For subsequent tasks, classify the change before implementation based on its actual runtime impact. Use the stricter category when uncertain.
+
+| Category | Required verification |
+| --- | --- |
+| Isolated components | Typecheck, lint, unit tests, integration tests, production build, and relevant E2E tests where applicable. |
+| Integrated functionality | All checks, including full E2E. |
+| Milestone closure | All checks, full E2E, applicable acceptance criteria, and required manual verification. |
+
+Record failed required checks and never retrospectively exclude them to claim success. Existing security, privacy, fidelity, and release gates continue to apply (ADR 043).
+
 ## Commands and evidence
 Configure `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:e2e`, `pnpm build` in foundation. Later add manifest/privacy/license checks. CI if repository hosting approved, synthetic data only. Log exact commands, exit status, counts, fixture versions, manual checks and unexecuted checks in status/experiment report. No skipping failing tests to claim completion.

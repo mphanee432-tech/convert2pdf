@@ -61,9 +61,16 @@ export function observeChatGPT(
   const streamSelector = '[data-testid="stop-button"]';
   const excluded = [
     '[hidden], [inert], [aria-hidden="true"], nav, aside, script, style, template, noscript',
-    '[role=navigation], [role=menu], [role=toolbar], [data-testid="thought-summary"]',
+    '[role=navigation], [role=menu], [data-testid="thought-summary"]',
   ].join(",");
-  const controls = "form, button, [role=button], input, select, textarea";
+  const controls =
+    "form, button, [role=button], [role=toolbar], input, select, textarea";
+  const turnActions = [
+    '[data-testid="copy-turn-action-button"]',
+    '[data-testid="good-response-turn-action-button"]',
+    '[data-testid="bad-response-turn-action-button"]',
+    streamSelector,
+  ].join(",");
   const limit = new Error("static-limit");
   let nodes = 0;
   let characters = 0;
@@ -161,16 +168,13 @@ export function observeChatGPT(
       seenTurns.add(turnKey);
 
       const roles: Element[] = [];
-      const timestamps: string[] = [];
+      const timeElements: Element[] = [];
       let nestedTurn = false;
       walk(turn, (node) => {
         if (!(node instanceof Element) || node.matches(controls)) return false;
         if (node.matches(turnSelector)) nestedTurn = true;
         if (node.matches(roleSelector)) roles.push(node);
-        if (node.matches("time[datetime]")) {
-          const timestamp = count(node.getAttribute("datetime"));
-          if (timestamp) timestamps.push(timestamp);
-        }
+        if (node.matches("time[datetime]")) timeElements.push(node);
         return true;
       });
       const message = roles[0];
@@ -216,7 +220,14 @@ export function observeChatGPT(
         if (node.nodeType === Node.TEXT_NODE)
           text += count(node.nodeValue) ?? "";
         if (!(node instanceof Element)) return false;
-        if (node.matches(controls + ",time," + streamSelector)) return false;
+        if (node.matches(controls)) {
+          if (
+            !node.matches("button, [role=button]") ||
+            !node.matches(turnActions)
+          )
+            rich = true;
+          return false;
+        }
         if (node.matches(".katex, mjx-container, [data-math]")) {
           rich = true;
           return false;
@@ -233,7 +244,7 @@ export function observeChatGPT(
               value += count(child.nodeValue) ?? "";
             if (!(child instanceof Element)) return false;
             if (child.matches("br")) value += "\n";
-            if (child.matches("code,span,br")) return true;
+            if (child.matches("code,span,br,time")) return true;
             rich = true;
             return false;
           });
@@ -246,7 +257,7 @@ export function observeChatGPT(
           flush();
           return false;
         }
-        if (node.matches("div,span,br")) {
+        if (node.matches("div,span,br,time")) {
           if (!node.matches("div")) return true;
           flush();
           walk(node, read);
@@ -269,6 +280,10 @@ export function observeChatGPT(
           "A message has no supported accessible content.",
         );
       }
+      const timestamps = timeElements
+        .filter((element) => !message.contains(element))
+        .map((element) => count(element.getAttribute("datetime")))
+        .filter(Boolean);
       if (timestamps.length > 1)
         issue(
           "ambiguous-timestamp",

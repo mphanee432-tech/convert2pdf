@@ -32,7 +32,7 @@ Build a standalone Chrome Manifest V3 extension that captures long dynamic web p
 2. Identify the assigned task, requirement IDs if available, acceptance criteria and risks. Implement only the assigned scope; make reasonable reversible choices within it.
 3. For new dependencies, verify license (including transitive dependencies and fonts), compatibility, maintenance, security and bundle impact; justify the addition and update notices/lockfile.
 4. Add or update deterministic tests for behavior and regressions. Use synthetic or approved sanitized fixtures; never commit private captures, credentials, cookies or session tokens.
-5. Run relevant checks (`pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:e2e`, `pnpm build`) when configured. If a command is absent or cannot run, say so; do not invent passing results. Run Windows-compatible commands where appropriate.
+5. Before implementation, classify verification by actual runtime impact under the change-based policy in `docs/TESTING_STRATEGY.md` (ADR 043). Use the stricter category when uncertain. Run and report its required checks, including any failures or unavailable checks. Never retrospectively exclude failed required checks to claim success.
 6. Review diff for regressions, privacy, permissions, security and scope; update relevant documentation/status. Report files changed, commands and actual results, limitations and next step.
 
 ## 5. Human approval boundaries

@@ -42,7 +42,7 @@ test("T01 T04 T05 T06 T08 T10 T11 T12 T13 T14 T19: ordered active source", async
       "reply",
       "assistant",
       `<p>${unicode}<br>Thinking</p><p><br></p><pre><code>${pre}</code></pre>
-      <button>feedback</button><div data-testid="thought-summary">reasoning</div>`,
+      <button data-testid="good-response-turn-action-button">feedback</button><button data-testid="copy-turn-action-button">Copy action</button><div data-testid="thought-summary">reasoning</div>`,
       '<time datetime="2026-12-05T01:02:03Z">Displayed time</time>',
     )}
     <div aria-hidden="true">${turn(2, "inactive", "assistant", "alternative")}</div>
@@ -193,4 +193,183 @@ test("T18: bounded rejection without a partial message list", async ({
     expect(result.messages).toEqual([]);
     expect(result.diagnostics.at(-1).code).toBe("static-limit");
   }
+});
+
+test("M2-R01: message-authored time remains exact text", async ({ page }) => {
+  await open(
+    page,
+    `<main>
+    ${turn(1, "plain", "user", "<p>Meet at <time>10:30 AM</time>.</p>")}
+    ${turn(2, "dated", "assistant", '<p>Café at <time datetime="10:30">10:30 AM</time>.</p>')}
+  </main>`,
+  );
+  const result = await page.evaluate(observeChatGPT);
+  expect(result.messages).toEqual([
+    {
+      sourceId: "plain",
+      role: "user",
+      parts: [{ kind: "text", value: "Meet at 10:30 AM." }],
+    },
+    {
+      sourceId: "dated",
+      role: "assistant",
+      parts: [{ kind: "text", value: "Cafe\u0301 at 10:30 AM." }],
+    },
+  ]);
+  expect(result.coverage).toBe("unknown");
+});
+
+test("M2-R01: only turn metadata supplies source timestamps", async ({
+  page,
+}) => {
+  const date = '<time datetime="2026-12-05T01:02:03.000+05:30">Date</time>';
+  await open(
+    page,
+    `<main>
+    ${turn(1, "both", "user", '<time datetime="10:30">10:30 AM</time>', date)}
+    ${turn(2, "metadata", "assistant", "Reply", date)}
+    ${turn(3, "ambiguous", "user", "Question", date + '<time datetime="2026-12-06">Other date</time>')}
+  </main>`,
+  );
+  const result = await page.evaluate(observeChatGPT);
+  expect(result.messages).toEqual([
+    {
+      sourceId: "both",
+      role: "user",
+      sourceTimestamp: "2026-12-05T01:02:03.000+05:30",
+      parts: [{ kind: "text", value: "10:30 AM" }],
+    },
+    {
+      sourceId: "metadata",
+      role: "assistant",
+      sourceTimestamp: "2026-12-05T01:02:03.000+05:30",
+      parts: [{ kind: "text", value: "Reply" }],
+    },
+    {
+      sourceId: "ambiguous",
+      role: "user",
+      parts: [{ kind: "text", value: "Question" }],
+    },
+  ]);
+  expect(result.coverage).toBe("incomplete");
+  expect(result.diagnostics.map(({ code }) => code)).toEqual([
+    "ambiguous-timestamp",
+  ]);
+});
+
+test("M2-R02: DOM order survives sparse turn markers and rejects CSS conflicts", async ({
+  page,
+}) => {
+  const first = turn(20, "first", "user", "Repeat");
+  const second = turn(3, "second", "assistant", "Reply");
+  const third = turn(90, "third", "user", "Repeat");
+  await open(
+    page,
+    `<main style="display:flex; flex-direction:column">${first}${second}${third}</main>`,
+  );
+  const ordered = await page.evaluate(observeChatGPT);
+  expect(ordered.messages).toEqual([
+    {
+      sourceId: "first",
+      role: "user",
+      parts: [{ kind: "text", value: "Repeat" }],
+    },
+    {
+      sourceId: "second",
+      role: "assistant",
+      parts: [{ kind: "text", value: "Reply" }],
+    },
+    {
+      sourceId: "third",
+      role: "user",
+      parts: [{ kind: "text", value: "Repeat" }],
+    },
+  ]);
+  expect(ordered.coverage).toBe("unknown");
+  await page
+    .locator("article")
+    .first()
+    .evaluate((article) => {
+      article.style.order = "1";
+    });
+  expect(
+    await page
+      .locator("article")
+      .first()
+      .evaluate((article) => article.offsetTop),
+  ).toBeGreaterThan(
+    await page
+      .locator("article")
+      .nth(1)
+      .evaluate((article) => article.offsetTop),
+  );
+  const conflict = await page.evaluate(observeChatGPT);
+  expect(conflict.coverage).toBe("incomplete");
+  expect(conflict.messages).toEqual([]);
+  expect(conflict.diagnostics.map(({ code }) => code)).toEqual([
+    "ambiguous-order",
+  ]);
+});
+
+test("M2-R03: widget controls produce diagnostics without interaction", async ({
+  page,
+}) => {
+  const requests = [];
+  page.on("request", (request) => requests.push(request.url()));
+  await open(
+    page,
+    `<main>${turn(
+      1,
+      "widget",
+      "assistant",
+      `
+    <p>Copy and Thinking</p><p>Projection: 42</p>
+    <button data-testid="copy-turn-action-button">Copy action</button>
+    <button data-testid="good-response-turn-action-button">Feedback action</button>
+    <form action="/unexpected"><button>Open projection</button><input value="42"></form>
+    <button>Unidentified control</button>
+    <div role="toolbar"><button>Widget action</button></div>
+    <div data-testid="thought-summary">Excluded reasoning</div>
+    <div hidden><button>Inactive action</button></div>`,
+    )}</main>`,
+  );
+  const before = requests.slice();
+  await page.evaluate(() => {
+    window.controlEvents = 0;
+    window.mutationCount = 0;
+    document.addEventListener("click", () => window.controlEvents++);
+    document.addEventListener("submit", () => window.controlEvents++);
+    window.extractionMutations = new MutationObserver(
+      (records) => (window.mutationCount += records.length),
+    );
+    window.extractionMutations.observe(document, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+    });
+  });
+  const result = await page.evaluate(observeChatGPT);
+  expect(result.messages).toEqual([
+    {
+      sourceId: "widget",
+      role: "assistant",
+      parts: [
+        { kind: "text", value: "Copy and Thinking" },
+        { kind: "text", value: "Projection: 42" },
+      ],
+    },
+  ]);
+  expect(
+    await page.evaluate(() => ({
+      events: window.controlEvents,
+      mutations:
+        window.mutationCount + window.extractionMutations.takeRecords().length,
+    })),
+  ).toEqual({ events: 0, mutations: 0 });
+  expect(requests).toEqual(before);
+  expect(result.coverage).toBe("incomplete");
+  expect(result.diagnostics.map(({ code }) => code)).toEqual([
+    "unsupported-content",
+  ]);
 });
