@@ -532,3 +532,227 @@ test("renders simple GFM tables, complex table fallbacks, assets, unsupported bl
     "markdown-unsupported-block",
   ]);
 });
+
+test("M2-05A: safely serializes titles, source timestamps, and stop reasons with backticks, newlines, and hostile markup", async () => {
+  const reader = createDocumentReader(
+    makeSnapshot(
+      [
+        {
+          id: "m-meta",
+          provenance: { sourceOrder: 0, sourceId: "m-meta" },
+          type: "conversation-message",
+          role: "user",
+          sourceTimestamp: "2026-12-05 `12:00`\n<img src=x onerror=alert(1)>",
+          children: [
+            {
+              id: "m-meta-p",
+              provenance: { sourceOrder: 1 },
+              type: "paragraph",
+              children: [{ type: "text", value: "Hello" }],
+            },
+          ],
+        },
+      ],
+      {
+        header: {
+          schemaVersion: UDM_SCHEMA_VERSION,
+          id: "123e4567-e89b-42d3-a456-426614174502",
+          metadata: {
+            title: "Line 1\n# Injected Heading <script>alert(1)</script>",
+            capturedAt: "2026-12-05T12:00:00.000Z",
+          },
+          source: { adapterId: "chatgpt", scope: "messages" },
+          coverage: "incomplete",
+          stopReason: "bad`reason\n<b>inject</b>",
+        },
+      },
+    ),
+  );
+
+  const result = await serializeDocumentToMarkdown(reader);
+  expect(result.markdown).toContain(
+    "# Line 1 \\# Injected Heading \\<script\\>alert(1)\\</script\\>",
+  );
+  expect(result.markdown).not.toContain("\n# Injected Heading");
+  expect(result.markdown).not.toContain("<script>");
+  // Backticks preserved verbatim using dynamic double-backtick fences; newlines normalized.
+  expect(result.markdown).toContain(
+    "## User (``2026-12-05 `12:00` <img src=x onerror=alert(1)>``)",
+  );
+  expect(result.markdown).toContain("(``bad`reason <b>inject</b>``).");
+  expect(
+    result.diagnostics.some((d) => d.code === "markdown-metadata-sanitized"),
+  ).toBe(true);
+});
+
+test("M2-05A: routes tables with nested link newlines or inline-math pipes to diagnosed complex-table fallback", async () => {
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  const reader = createDocumentReader(
+    makeSnapshot([
+      {
+        id: "t-link-nl",
+        provenance: p(),
+        type: "table",
+        rows: [
+          [
+            {
+              header: true,
+              children: [
+                {
+                  id: "tl-h1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Link" }],
+                },
+              ],
+            },
+          ],
+          [
+            {
+              children: [
+                {
+                  id: "tl-c1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [
+                    {
+                      type: "link",
+                      href: "https://example.org/",
+                      children: [{ type: "text", value: "Line 1\nLine 2" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        ],
+      },
+      {
+        id: "t-math-pipe",
+        provenance: p(),
+        type: "table",
+        rows: [
+          [
+            {
+              header: true,
+              children: [
+                {
+                  id: "tm-h1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Formula" }],
+                },
+              ],
+            },
+          ],
+          [
+            {
+              children: [
+                {
+                  id: "tm-c1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [
+                    {
+                      type: "inline-math",
+                      math: {
+                        sourceKind: "latex",
+                        displayMode: false,
+                        originalLatex: "|x| = 1",
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        ],
+      },
+    ]),
+  );
+
+  const result = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+  });
+
+  // Both tables use structured fallback so neither GFM rows nor LaTeX source are corrupted.
+  expect(
+    result.markdown.match(/<!-- Generated complex-table fallback -->/gu),
+  ).toHaveLength(2);
+  expect(result.markdown).toContain("$|x| = 1$");
+  expect(result.diagnostics.map((d) => d.code)).toEqual([
+    "markdown-complex-table-fallback",
+    "markdown-complex-table-fallback",
+  ]);
+});
+
+test("M2-05A: preserves multiline inline code/math whitespace verbatim and retains derived inline MathML inertly", async () => {
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  const derivedSingle =
+    '<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>z</mi></math>';
+  const derivedMulti =
+    '<math xmlns="http://www.w3.org/1998/Math/MathML">\n  <msqrt><mi>w</mi></msqrt>\n</math>';
+
+  const reader = createDocumentReader(
+    makeSnapshot([
+      {
+        id: "p-fidelity",
+        provenance: p(),
+        type: "paragraph",
+        children: [
+          { type: "text", value: "Before " },
+          { type: "inline-code", value: "  line1\n\tline2  " },
+          { type: "text", value: " mid " },
+          {
+            type: "inline-math",
+            math: {
+              sourceKind: "latex",
+              displayMode: false,
+              originalLatex: "a +\n  b",
+            },
+          },
+          { type: "text", value: " single " },
+          {
+            type: "inline-math",
+            math: {
+              sourceKind: "unavailable",
+              displayMode: false,
+              derivedMathml: derivedSingle,
+            },
+          },
+          { type: "text", value: " multi " },
+          {
+            type: "inline-math",
+            math: {
+              sourceKind: "unavailable",
+              displayMode: false,
+              derivedMathml: derivedMulti,
+            },
+          },
+          { type: "text", value: " end." },
+        ],
+      },
+    ]),
+  );
+
+  const result = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+  });
+
+  expect(result.markdown).toContain("```text\n  line1\n\tline2  \n```");
+  expect(result.markdown).toContain("```latex\na +\n  b\n```");
+  expect(result.markdown).toContain(
+    `[Unavailable equation: \`${derivedSingle}\`]`,
+  );
+  expect(result.markdown).toContain(`\`\`\`mathml\n${derivedMulti}\n\`\`\``);
+  expect(result.diagnostics.map((d) => d.code)).toEqual([
+    "markdown-multiline-inline-code",
+    "markdown-math-delimiter-collision",
+    "markdown-math-unavailable",
+    "markdown-math-unavailable",
+  ]);
+});

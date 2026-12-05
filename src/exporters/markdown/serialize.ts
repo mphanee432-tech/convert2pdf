@@ -77,12 +77,56 @@ function renderFencedBlock(value: string, language?: string): string {
   return `${fence}${safeLang}\n${value}${separator}${fence}`;
 }
 
+function hasLineBreak(value: string): boolean {
+  return /[\r\n]/u.test(value);
+}
+
 function encodeDestination(href: string): string {
   return href
     .replaceAll("&", "&amp;")
     .replaceAll("|", "&#124;")
     .replaceAll("<", "%3C")
     .replaceAll(">", "%3E");
+}
+
+function canRenderInGfmCell(items: readonly Inline[]): boolean {
+  for (const item of items) {
+    switch (item.type) {
+      case "text":
+        if (hasLineBreak(item.value)) return false;
+        break;
+      case "inline-code":
+        if (hasLineBreak(item.value)) return false;
+        break;
+      case "citation":
+        if (hasLineBreak(item.label) || (item.href && hasLineBreak(item.href)))
+          return false;
+        break;
+      case "inline-image":
+        if (item.alt && hasLineBreak(item.alt)) return false;
+        break;
+      case "inline-math": {
+        if (item.math.displayMode) return false;
+        const sources = [
+          item.math.originalLatex,
+          item.math.originalMathml,
+          item.math.derivedMathml,
+        ];
+        for (const src of sources) {
+          if (src && (hasLineBreak(src) || src.includes("|"))) return false;
+        }
+        break;
+      }
+      case "link":
+        if (hasLineBreak(item.href) || !canRenderInGfmCell(item.children)) {
+          return false;
+        }
+        break;
+      case "break":
+        break;
+    }
+  }
+  return true;
 }
 
 function isSimpleGfmTable(rows: readonly (readonly TableCell[])[]): boolean {
@@ -94,14 +138,7 @@ function isSimpleGfmTable(rows: readonly (readonly TableCell[])[]): boolean {
       if (cell.children.length !== 1) return false;
       const only = cell.children[0];
       if (!only || only.type !== "paragraph") return false;
-      for (const item of only.children) {
-        if (item.type === "inline-code" && item.value.includes("\n")) {
-          return false;
-        }
-        if (item.type === "inline-math" && item.math.displayMode) {
-          return false;
-        }
-      }
+      if (!canRenderInGfmCell(only.children)) return false;
     }
   }
   return true;
@@ -130,13 +167,94 @@ export async function serializeDocumentToMarkdown(
     });
   }
 
+  function renderSafeMetadataCode(value: string, blockId?: string): string {
+    if (hasLineBreak(value)) {
+      warn(
+        "markdown-metadata-sanitized",
+        "Line breaks in metadata were normalized to spaces to preserve Markdown structure.",
+        blockId,
+      );
+    }
+    return renderInlineCode(value.replace(/\r\n|\r|\n/gu, " "), false);
+  }
+
+  function renderSafeTitle(title: string): string {
+    if (hasLineBreak(title)) {
+      warn(
+        "markdown-metadata-sanitized",
+        "Line breaks in document title were normalized to spaces to preserve heading structure.",
+      );
+    }
+    return escapeText(title).replace(/\r\n|\r|\n/gu, " ");
+  }
+
+  function getMultilineFallback(item: Readonly<Inline>): {
+    language: string;
+    value: string;
+    code: string;
+    message: string;
+  } | null {
+    if (item.type === "inline-code" && hasLineBreak(item.value)) {
+      return {
+        language: "text",
+        value: item.value,
+        code: "markdown-multiline-inline-code",
+        message:
+          "Multiline inline code preserved verbatim in a fenced block to prevent Markdown whitespace collapse.",
+      };
+    }
+    if (item.type === "inline-math") {
+      if (
+        item.math.sourceKind === "latex" &&
+        item.math.originalLatex &&
+        hasLineBreak(item.math.originalLatex)
+      ) {
+        return {
+          language: "latex",
+          value: item.math.originalLatex,
+          code: "markdown-math-delimiter-collision",
+          message:
+            "Multiline inline LaTeX preserved verbatim in a fenced latex block to prevent whitespace collapse.",
+        };
+      }
+      if (
+        item.math.sourceKind === "mathml" &&
+        item.math.originalMathml &&
+        hasLineBreak(item.math.originalMathml)
+      ) {
+        return {
+          language: "mathml",
+          value: item.math.originalMathml,
+          code: "markdown-mathml-fallback",
+          message:
+            "Multiline inline MathML preserved inertly in a fenced mathml block.",
+        };
+      }
+      if (
+        (item.math.sourceKind === "unavailable" ||
+          item.math.sourceKind === "visual") &&
+        item.math.derivedMathml &&
+        hasLineBreak(item.math.derivedMathml)
+      ) {
+        return {
+          language: "mathml",
+          value: item.math.derivedMathml,
+          code: "markdown-math-unavailable",
+          message:
+            "Original inline mathematical source is unavailable; multiline derived MathML preserved inertly.",
+        };
+      }
+    }
+    return null;
+  }
+
   function renderMathInline(
     math: Readonly<MathContent>,
     blockId: string,
   ): string {
     if (math.sourceKind === "latex" && math.originalLatex) {
       const tex = math.originalLatex;
-      if (tex.includes("$") || tex.includes("\n")) {
+      if (tex.includes("$") || hasLineBreak(tex)) {
         warn(
           "markdown-math-delimiter-collision",
           "Inline LaTeX contains delimiter or newline characters; preserved verbatim in inline code.",
@@ -153,6 +271,14 @@ export async function serializeDocumentToMarkdown(
         blockId,
       );
       return renderInlineCode(math.originalMathml, false);
+    }
+    if (math.derivedMathml) {
+      warn(
+        "markdown-math-unavailable",
+        "Original inline mathematical source is unavailable; derived MathML preserved inertly.",
+        blockId,
+      );
+      return `[Unavailable equation: ${renderInlineCode(math.derivedMathml, false)}]`;
     }
     warn(
       "markdown-math-unavailable",
@@ -305,8 +431,33 @@ export async function serializeDocumentToMarkdown(
           .replace(/^ +| +$/gu, "");
         return `${"#".repeat(block.level)} ${text}`;
       }
-      case "paragraph":
-        return renderInline(block.children, block.id).replace(/^ +| +$/gu, "");
+      case "paragraph": {
+        if (!block.children.some((item) => getMultilineFallback(item))) {
+          return renderInline(block.children, block.id).replace(
+            /^ +| +$/gu,
+            "",
+          );
+        }
+        const parts: string[] = [];
+        let segment: Inline[] = [];
+        const flushSegment = () => {
+          const text = renderInline(segment, block.id).replace(/^ +| +$/gu, "");
+          if (text) parts.push(text);
+          segment = [];
+        };
+        for (const item of block.children) {
+          const fallback = getMultilineFallback(item);
+          if (fallback) {
+            flushSegment();
+            warn(fallback.code, fallback.message, block.id);
+            parts.push(renderFencedBlock(fallback.value, fallback.language));
+          } else {
+            segment.push(item);
+          }
+        }
+        flushSegment();
+        return parts.join("\n\n");
+      }
       case "code":
         return renderFencedBlock(block.value, block.language);
       case "equation":
@@ -391,7 +542,7 @@ export async function serializeDocumentToMarkdown(
       case "conversation-message": {
         const role = ROLE_LABELS[block.role];
         const ts = block.sourceTimestamp
-          ? ` (\`${block.sourceTimestamp.replaceAll("`", "'")}\`)`
+          ? ` (${renderSafeMetadataCode(block.sourceTimestamp, block.id)})`
           : "";
         const heading = `<!-- Generated speaker label -->\n## ${role}${ts}`;
         const body = renderBlocks(block.children);
@@ -439,10 +590,10 @@ export async function serializeDocumentToMarkdown(
   if (includeMetadataHeader) {
     const metaLines: string[] = [
       "<!-- Generated metadata (not part of source content) -->",
-      `# ${escapeText(reader.header.metadata.title)}`,
+      `# ${renderSafeTitle(reader.header.metadata.title)}`,
       "",
-      `- **Captured:** \`${reader.header.metadata.capturedAt}\``,
-      `- **Coverage:** \`${reader.header.coverage}\``,
+      `- **Captured:** ${renderSafeMetadataCode(reader.header.metadata.capturedAt)}`,
+      `- **Coverage:** ${renderSafeMetadataCode(reader.header.coverage)}`,
     ];
     if (
       reader.header.source.safeUrl &&
@@ -454,7 +605,7 @@ export async function serializeDocumentToMarkdown(
     }
     if (reader.header.coverage !== "known-complete") {
       metaLines.push(
-        `- **Notice:** Capture coverage is \`${reader.header.coverage}\` (\`${reader.header.stopReason}\`).`,
+        `- **Notice:** Capture coverage is ${renderSafeMetadataCode(reader.header.coverage)} (${renderSafeMetadataCode(reader.header.stopReason)}).`,
       );
     }
     sections.push(metaLines.join("\n"));
