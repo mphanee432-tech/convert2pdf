@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import oracle from "../../experiments/poc-04-07/oracle.json";
 import { UDM_SCHEMA_VERSION, createDocumentReader } from "../../src/document";
@@ -755,4 +756,110 @@ test("M2-05A: preserves multiline inline code/math whitespace verbatim and retai
     "markdown-math-unavailable",
     "markdown-math-unavailable",
   ]);
+});
+
+test("M2-06: emits safe relative Markdown asset references, sanitizes traversal paths, and supports explicit online-links mode", async () => {
+  const chartBytes = readFileSync(
+    new URL("../../experiments/poc-05/synthetic-chart.png", import.meta.url),
+  );
+  const chartBlob = new Blob([chartBytes], { type: "image/png" });
+  const sha = "a".repeat(64);
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  const snapshot = makeSnapshot(
+    [
+      {
+        id: "fig-1",
+        provenance: p(),
+        type: "figure",
+        caption: [{ type: "text", value: "Chart caption" }],
+        children: [
+          {
+            id: "img-a",
+            provenance: p(),
+            type: "image",
+            assetId: "asset-chart",
+            alt: "Synthetic chart",
+          },
+        ],
+      },
+      {
+        id: "img-b",
+        provenance: p(),
+        type: "image",
+        assetId: "asset-chart",
+      },
+      {
+        id: "img-missing",
+        provenance: p(),
+        type: "image",
+        assetId: "asset-missing",
+        alt: "Missing binary",
+      },
+    ],
+    {
+      assets: [
+        {
+          id: "asset-chart",
+          kind: "raster",
+          mime: "image/png",
+          bytes: chartBytes.length,
+          sha256: sha,
+          safeSourceUrl: "https://chatgpt.com/media/chart.png",
+        },
+        {
+          id: "asset-missing",
+          kind: "raster",
+          mime: "image/png",
+          bytes: 16,
+        },
+      ],
+    },
+  );
+
+  const reader = createDocumentReader(
+    snapshot,
+    new Map([["asset-chart", chartBlob]]),
+  );
+
+  // Local-files mode with hostile traversal assetDir sanitized safely.
+  const local = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+    assetMode: "local-files",
+    assetDir: "../CON/../../evil",
+  });
+  expect(local.assets).toHaveLength(1);
+  expect(local.assets[0]?.relativePath).toBe("assets/asset-chart.png");
+  expect(local.assets[0]?.blob.size).toBe(chartBytes.length);
+  // Both repeated occurrences reference the same deduplicated relative path; missing alt stays empty.
+  expect(local.markdown).toContain(
+    "![Synthetic chart](<assets/asset-chart.png>)",
+  );
+  expect(local.markdown).toContain("![](<assets/asset-chart.png>)");
+  expect(local.markdown).toContain("*Chart caption*");
+  expect(local.markdown).toContain("> *[Image: Missing binary]*");
+  expect(local.diagnostics.map((d) => d.code)).toContain(
+    "markdown-asset-path-sanitized",
+  );
+  expect(local.diagnostics.map((d) => d.code)).toContain(
+    "markdown-asset-missing",
+  );
+
+  // Explicit online-links opt-in emits privacy/availability warning and safe URL only.
+  const online = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+    assetMode: "online-links",
+  });
+  expect(online.assets).toHaveLength(0);
+  expect(online.markdown).toContain(
+    "![Synthetic chart](<https://chatgpt.com/media/chart.png>)",
+  );
+  expect(online.markdown).toContain("> *[Image: Missing binary]*");
+  expect(online.diagnostics.map((d) => d.code)).toContain(
+    "markdown-online-image-links",
+  );
+  expect(online.diagnostics.map((d) => d.code)).toContain(
+    "markdown-asset-online-unavailable",
+  );
 });

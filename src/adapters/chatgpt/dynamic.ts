@@ -4,6 +4,7 @@ import type {
 } from "../../application/job-state";
 import { parseDocumentSnapshot } from "../../document";
 import type {
+  AssetReference,
   Block,
   CoverageStatus,
   Diagnostic,
@@ -11,6 +12,7 @@ import type {
 } from "../../document";
 import { captureChatGPTDocument } from "./semantic";
 import { mathRoot } from "./math";
+import { AssetCollector, rewriteBlockAssetIds } from "./assets";
 
 const defaults = {
   sampleMs: 180,
@@ -117,6 +119,8 @@ export async function captureDynamicChatGPT(
     signal?: AbortSignal;
     limits?: Partial<Limits>;
     onProgress?: (progress: CaptureProgress) => void;
+    collectAssets?: boolean;
+    persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
   } = {},
 ) {
   const limits = { ...defaults, ...options.limits };
@@ -128,7 +132,10 @@ export async function captureDynamicChatGPT(
     )
       throw new RangeError(`Invalid dynamic capture limit: ${key}`);
   }
-  const { signal, onProgress } = options;
+  const { signal, onProgress, collectAssets, persistAsset } = options;
+  const assetCollector = collectAssets ? new AssetCollector() : undefined;
+  let capturedAssets: AssetReference[] = [];
+  let capturedBlobs = new Map<string, Blob>();
   const diagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
     diagnostics.set(code + ":" + message, {
@@ -247,6 +254,7 @@ export async function captureDynamicChatGPT(
       if (performance.now() >= deadline) throw new CaptureStop("time-limit");
       expandedThisSample = false;
       const result = captureChatGPTDocument(source, signal, {
+        assets: assetCollector,
         onRegion(main, turns) {
           if (region && region !== main) throw new CaptureStop("source-lost");
           const candidate = turns[0]
@@ -364,8 +372,28 @@ export async function captureDynamicChatGPT(
         );
       }
 
+      let windowBlocks = result.snapshot.blocks;
+      if (assetCollector) {
+        // Resolve and retain assets BEFORE scrolling away from virtualized turns.
+        const sourceOrigin =
+          URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
+        const resolved = await assetCollector.resolvePending({
+          sourceOrigin,
+          signal,
+          issue: warn,
+          persistAsset,
+        });
+        capturedAssets = resolved.assets;
+        capturedBlobs = resolved.blobs;
+        windowBlocks = rewriteBlockAssetIds(
+          windowBlocks,
+          resolved.idMap,
+          resolved.failedTempIds,
+        );
+      }
+
       const window: Record[] = [];
-      for (const block of result.snapshot.blocks) {
+      for (const block of windowBlocks) {
         const id = block.provenance.sourceId;
         if (!id) throw new CaptureStop("missing-identity");
         // Generated IDs and local ordinals are irrelevant to stable-content comparisons.
@@ -497,7 +525,7 @@ export async function captureDynamicChatGPT(
       snapshot = parseDocumentSnapshot({
         header: { ...header, coverage, stopReason: reason },
         blocks,
-        assets: [],
+        assets: capturedAssets,
         diagnostics: [...diagnostics.values()],
       });
     } catch {
@@ -511,6 +539,7 @@ export async function captureDynamicChatGPT(
   }
   return {
     snapshot,
+    blobs: capturedBlobs,
     coverage,
     reason,
     diagnostics: [...diagnostics.values()],

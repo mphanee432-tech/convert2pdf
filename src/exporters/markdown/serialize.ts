@@ -10,9 +10,22 @@ import type {
 } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
 
+export type MarkdownAssetMode = "placeholder" | "local-files" | "online-links";
+
 export type MarkdownExportOptions = {
   includeMetadataHeader?: boolean;
   signal?: AbortSignal;
+  assetMode?: MarkdownAssetMode;
+  assetDir?: string;
+};
+
+export type ExportedMarkdownAsset = {
+  assetId: string;
+  relativePath: string;
+  mime: string;
+  bytes: number;
+  sha256?: string;
+  blob: Blob;
 };
 
 export type MarkdownExportResult = {
@@ -20,7 +33,53 @@ export type MarkdownExportResult = {
   diagnostics: Diagnostic[];
   coverage: CoverageStatus;
   hasWarnings: boolean;
+  assets: ExportedMarkdownAsset[];
 };
+
+const MIME_EXTENSIONS: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/avif": "avif",
+  "image/bmp": "bmp",
+  "image/svg+xml": "svg",
+  "application/json": "json",
+};
+
+const RESERVED_WINDOWS_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+
+function sanitizePathSegment(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]/gu, "-")
+    .replace(/^\.+|\.+$/gu, "")
+    .replace(/-+/gu, "-")
+    .slice(0, 64);
+  if (!cleaned || RESERVED_WINDOWS_NAME.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function sanitizeAssetDir(raw?: string): { dir: string; sanitized: boolean } {
+  if (raw === undefined) return { dir: "assets", sanitized: false };
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    trimmed.startsWith("/") ||
+    /[\x00-\x1f]/u.test(trimmed)
+  ) {
+    return { dir: "assets", sanitized: true };
+  }
+  const segments = trimmed.split("/").filter(Boolean);
+  if (!segments.length) return { dir: "assets", sanitized: true };
+  const safeSegments = segments.map((seg, idx) =>
+    sanitizePathSegment(seg, `dir-${idx + 1}`),
+  );
+  const dir = safeSegments.join("/");
+  return { dir, sanitized: dir !== trimmed };
+}
 
 const MARK_TAGS: Readonly<Record<Mark, string>> = {
   bold: "strong",
@@ -150,6 +209,7 @@ export async function serializeDocumentToMarkdown(
 ): Promise<MarkdownExportResult> {
   const includeMetadataHeader = options.includeMetadataHeader ?? true;
   const signal = options.signal;
+  const assetMode: MarkdownAssetMode = options.assetMode ?? "placeholder";
 
   const diagnostics: Diagnostic[] = reader.diagnostics.map((d) => ({ ...d }));
   const seenDiag = new Set(
@@ -165,6 +225,107 @@ export async function serializeDocumentToMarkdown(
       ...(blockId ? { blockId } : {}),
       message,
     });
+  }
+
+  const assetRefsById = new Map(reader.assets.map((ref) => [ref.id, ref]));
+  const localAssetPaths = new Map<string, string>();
+  const exportedAssets: ExportedMarkdownAsset[] = [];
+
+  if (assetMode === "local-files") {
+    const { dir, sanitized } = sanitizeAssetDir(options.assetDir);
+    if (sanitized) {
+      warn(
+        "markdown-asset-path-sanitized",
+        "Requested asset directory was sanitized to a safe relative path.",
+      );
+    }
+    const usedPaths = new Set<string>();
+    for (const ref of reader.assets) {
+      signal?.throwIfAborted();
+      const blob = await reader.getAsset(ref.id);
+      if (!blob) {
+        warn(
+          "markdown-asset-missing",
+          "Local binary asset was unavailable from DocumentReader; placeholder emitted.",
+        );
+        continue;
+      }
+      if (blob.size !== ref.bytes || (blob.type && blob.type !== ref.mime)) {
+        warn(
+          "markdown-asset-integrity-mismatch",
+          "Local binary asset metadata mismatched; placeholder emitted.",
+        );
+        continue;
+      }
+      const ext = MIME_EXTENSIONS[ref.mime] ?? "bin";
+      const base = sanitizePathSegment(ref.id, "asset");
+      let relativePath = `${dir}/${base}.${ext}`;
+      let suffix = 2;
+      while (usedPaths.has(relativePath)) {
+        relativePath = `${dir}/${base}-${suffix++}.${ext}`;
+      }
+      usedPaths.add(relativePath);
+      localAssetPaths.set(ref.id, relativePath);
+      exportedAssets.push({
+        assetId: ref.id,
+        relativePath,
+        mime: ref.mime,
+        bytes: ref.bytes,
+        ...(ref.sha256 ? { sha256: ref.sha256 } : {}),
+        blob,
+      });
+    }
+  } else if (assetMode === "online-links" && reader.assets.length > 0) {
+    warn(
+      "markdown-online-image-links",
+      "Online image links depend on remote availability and may trigger external requests when viewed.",
+    );
+  }
+
+  function renderImageReference(
+    assetId: string,
+    alt: string | undefined,
+    blockId: string,
+    inlineMode: boolean,
+  ): string {
+    const safeAlt = alt ? escapeText(alt).replace(/\r\n|\r|\n/gu, " ") : "";
+    if (assetMode === "local-files") {
+      const rel = localAssetPaths.get(assetId);
+      if (rel) {
+        return `![${safeAlt}](<${encodeDestination(rel)}>)`;
+      }
+      warn(
+        "markdown-asset-missing",
+        "Binary asset was unavailable locally; placeholder emitted.",
+        blockId,
+      );
+    } else if (assetMode === "online-links") {
+      const ref = assetRefsById.get(assetId);
+      if (ref?.safeSourceUrl && safeHttpUrl(ref.safeSourceUrl)) {
+        warn(
+          "markdown-online-image-links",
+          "Online image links depend on remote availability and may trigger external requests when viewed.",
+        );
+        return `![${safeAlt}](<${encodeDestination(ref.safeSourceUrl)}>)`;
+      }
+      warn(
+        "markdown-asset-online-unavailable",
+        "No safe online URL is available for this asset; placeholder emitted.",
+        blockId,
+      );
+    } else {
+      warn(
+        "markdown-asset-not-packaged",
+        inlineMode
+          ? "Inline binary asset is not packaged in standalone Markdown export; placeholder emitted."
+          : "Binary image asset is not packaged in standalone Markdown export; placeholder emitted.",
+        blockId,
+      );
+    }
+    const label = alt
+      ? `Image: ${escapeText(alt)}`
+      : `Image asset ${escapeText(assetId)}`;
+    return inlineMode ? `[${label}]` : `> *[${label}]*`;
   }
 
   function renderSafeMetadataCode(value: string, blockId?: string): string {
@@ -374,17 +535,8 @@ export async function serializeDocumentToMarkdown(
           }
           case "inline-math":
             return wrapMarks(renderMathInline(item.math, blockId), item.marks);
-          case "inline-image": {
-            warn(
-              "markdown-asset-not-packaged",
-              "Inline binary asset is not packaged in standalone Markdown export; placeholder emitted.",
-              blockId,
-            );
-            const desc = item.alt
-              ? `Image: ${escapeText(item.alt)}`
-              : `Image asset ${escapeText(item.assetId)}`;
-            return `[${desc}]`;
-          }
+          case "inline-image":
+            return renderImageReference(item.assetId, item.alt, blockId, true);
         }
       })
       .join("");
@@ -519,18 +671,16 @@ export async function serializeDocumentToMarkdown(
         return gfmRows.join("\n");
       }
       case "image": {
-        warn(
-          "markdown-asset-not-packaged",
-          "Binary image asset is not packaged in standalone Markdown export; placeholder emitted.",
+        const rendered = renderImageReference(
+          block.assetId,
+          block.alt,
           block.id,
+          false,
         );
-        const label = block.alt
-          ? `Image: ${escapeText(block.alt)}`
-          : `Image asset ${escapeText(block.assetId)}`;
         const caption = block.caption?.length
           ? `\n\n*${renderInline(block.caption, block.id).trim()}*`
           : "";
-        return `> *[${label}]*${caption}`;
+        return `${rendered}${caption}`;
       }
       case "figure": {
         const inner = renderBlocks(block.children);
@@ -630,5 +780,6 @@ export async function serializeDocumentToMarkdown(
     hasWarnings: diagnostics.some(
       (d) => d.severity === "warning" || d.severity === "error",
     ),
+    assets: exportedAssets,
   };
 }

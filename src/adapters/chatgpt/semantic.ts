@@ -14,6 +14,8 @@ import type {
 } from "../../document";
 import { observeChatGPT } from "./static";
 import { mathRoot, readMath } from "./math";
+import { AssetCollector, rewriteBlockAssetIds } from "./assets";
+import type { AssetReference } from "../../document";
 
 const marks: ReadonlyMap<string, Mark> = new Map([
   ["b", "bold"],
@@ -41,11 +43,12 @@ export function captureChatGPTDocument(
   source: Document = document,
   signal?: AbortSignal,
   traversal?: {
-    onRegion: (main: Element, turns: readonly Element[]) => void;
-    beforeMessage: (
+    onRegion?: (main: Element, turns: readonly Element[]) => void;
+    beforeMessage?: (
       message: Element,
       walk: (parent: Node, visit: (node: Node) => boolean) => void,
     ) => void;
+    assets?: AssetCollector;
   },
 ) {
   const blocks: Block[] = [];
@@ -58,7 +61,7 @@ export function captureChatGPTDocument(
     signal,
     (message, metadata, context) => {
       const { walk, count, issue, isControl, isTurnAction } = context;
-      traversal?.beforeMessage(message, walk);
+      traversal?.beforeMessage?.(message, walk);
 
       function attributes(element: Element) {
         const lang = count(
@@ -110,6 +113,71 @@ export function captureChatGPTDocument(
           } else visit(node);
           return false;
         });
+      }
+
+      function isVisualElement(element: Element): boolean {
+        return (
+          element.matches("img, picture, canvas") ||
+          (element.namespaceURI === "http://www.w3.org/2000/svg" &&
+            element.localName.toLowerCase() === "svg")
+        );
+      }
+
+      function registerVisualElement(element: Element): {
+        assetId: string;
+        alt?: string;
+      } | null {
+        const collector = traversal?.assets;
+        if (!collector) return null;
+        if (
+          element.namespaceURI === "http://www.w3.org/2000/svg" &&
+          element.localName.toLowerCase() === "svg"
+        ) {
+          const alt =
+            count(element.getAttribute("aria-label"))?.trim() || undefined;
+          return {
+            assetId: collector.registerVisual(
+              element,
+              "svg",
+              alt,
+              "inline-svg",
+            ),
+            ...(alt ? { alt } : {}),
+          };
+        }
+        if (element.matches("canvas")) {
+          const alt =
+            count(element.getAttribute("aria-label"))?.trim() || undefined;
+          return {
+            assetId: collector.registerVisual(
+              element,
+              "canvas",
+              alt,
+              "canvas-snapshot",
+            ),
+            ...(alt ? { alt } : {}),
+          };
+        }
+        const img =
+          element instanceof HTMLImageElement
+            ? element
+            : element.querySelector("img");
+        const alt =
+          count(img?.getAttribute("alt") ?? null)?.trim() || undefined;
+        const provenanceNote = element.matches("picture")
+          ? "responsive-picture"
+          : img?.hasAttribute("srcset")
+            ? "responsive-srcset"
+            : undefined;
+        return {
+          assetId: collector.registerVisual(
+            element,
+            "image",
+            alt,
+            provenanceNote,
+          ),
+          ...(alt ? { alt } : {}),
+        };
       }
 
       function opaque(element: Element) {
@@ -171,12 +239,53 @@ export function captureChatGPTDocument(
             },
           ];
         }
+        if (traversal?.assets && isVisualElement(node)) {
+          const visual = registerVisualElement(node);
+          if (visual) {
+            return [
+              {
+                type: "inline-image",
+                assetId: visual.assetId,
+                ...(visual.alt ? { alt: visual.alt } : {}),
+              },
+            ];
+          }
+        }
         if (opaque(node)) {
           issue(
             "unsupported-content",
             "An embedded item inside text was omitted.",
           );
           return [];
+        }
+        if (
+          node.matches(
+            'a[data-testid*="citation"], a[data-citation], [data-citation]',
+          )
+        ) {
+          const label = count(node.textContent)?.trim();
+          if (label && label.length <= 256) {
+            const rawHref = count(
+              node.getAttribute("href") ?? node.getAttribute("data-href"),
+            );
+            const url = rawHref?.trim() && URL.parse(rawHref, source.baseURI);
+            if (
+              url &&
+              (url.protocol === "http:" || url.protocol === "https:") &&
+              !url.username &&
+              !url.password &&
+              url.href.length <= 2048
+            ) {
+              return [{ type: "citation", label, href: url.href }];
+            }
+            if (rawHref?.trim()) {
+              issue(
+                "unsafe-link",
+                "An unsafe or invalid citation destination was omitted. Its label was kept.",
+              );
+            }
+            return [{ type: "citation", label }];
+          }
         }
         if (node.matches("br")) return [{ type: "break" }];
         if (node.matches("code")) {
@@ -319,7 +428,8 @@ export function captureChatGPTDocument(
             node instanceof Element &&
             (opaque(node) ||
               headings.has(node.localName) ||
-              (traversal && node.matches("details, summary")) ||
+              (traversal?.assets && node.matches("figure")) ||
+              (traversal?.onRegion && node.matches("details, summary")) ||
               node.matches(
                 "p, pre, ol, ul, table, blockquote, hr, div, section, article",
               ))
@@ -328,10 +438,10 @@ export function captureChatGPTDocument(
             if (
               !opaque(node) &&
               (node.matches("div, section, article") ||
-                (traversal && node.matches("details[open], summary")))
+                (traversal?.onRegion && node.matches("details[open], summary")))
             )
               children.push(...body(node));
-            else if (traversal && node.matches("details"))
+            else if (traversal?.onRegion && node.matches("details"))
               children.push(
                 unsupported(
                   node,
@@ -460,6 +570,45 @@ export function captureChatGPTDocument(
       }
 
       function block(element: Element): Block {
+        if (traversal?.assets && isVisualElement(element)) {
+          const visual = registerVisualElement(element);
+          if (visual) {
+            return {
+              ...base(element),
+              type: "image",
+              assetId: visual.assetId,
+              ...(visual.alt ? { alt: visual.alt } : {}),
+            };
+          }
+        }
+        if (traversal?.assets && element.matches("figure")) {
+          const origin = base(element);
+          const figureChildren: Block[] = [];
+          let caption: Inline[] | undefined;
+          direct(element, (child) => {
+            if (child instanceof Element && child.matches("figcaption")) {
+              if (!caption) caption = inlines(child);
+              return;
+            }
+            if (child instanceof Element && isVisualElement(child)) {
+              figureChildren.push(block(child));
+            } else if (child instanceof Element) {
+              figureChildren.push(...body(child));
+            }
+          });
+          if (figureChildren.length) {
+            return {
+              ...origin,
+              type: "figure",
+              children: figureChildren,
+              ...(caption?.length ? { caption } : {}),
+            };
+          }
+          return unsupported(
+            element,
+            "A figure had no supported accessible visual content.",
+          );
+        }
         if (opaque(element))
           return unsupported(
             element,
@@ -609,26 +758,35 @@ export function captureChatGPTDocument(
   const root = source.documentElement;
   const lang = root.lang;
   const dir = root.dir.toLowerCase();
+  const rawSnapshot: DocumentSnapshot = {
+    header: {
+      schemaVersion: UDM_SCHEMA_VERSION,
+      id: documentId,
+      metadata: {
+        title: observed.title,
+        capturedAt,
+        ...(/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/iu.test(lang) ? { lang } : {}),
+        ...(dir === "ltr" || dir === "rtl" || dir === "auto" ? { dir } : {}),
+      },
+      source: { adapterId: "chatgpt", scope: "messages" },
+      coverage: observed.coverage,
+      stopReason: "static-observation",
+    },
+    blocks,
+    assets: [],
+    diagnostics: observed.diagnostics,
+  };
+  // When an AssetCollector is attached, caller resolves pending assets before snapshot validation.
+  if (traversal?.assets) {
+    return {
+      snapshot: rawSnapshot,
+      detection: observed.detection,
+      diagnostics: observed.diagnostics,
+    };
+  }
   let snapshot: DocumentSnapshot;
   try {
-    snapshot = parseDocumentSnapshot({
-      header: {
-        schemaVersion: UDM_SCHEMA_VERSION,
-        id: documentId,
-        metadata: {
-          title: observed.title,
-          capturedAt,
-          ...(/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/iu.test(lang) ? { lang } : {}),
-          ...(dir === "ltr" || dir === "rtl" || dir === "auto" ? { dir } : {}),
-        },
-        source: { adapterId: "chatgpt", scope: "messages" },
-        coverage: observed.coverage,
-        stopReason: "static-observation",
-      },
-      blocks,
-      assets: [],
-      diagnostics: observed.diagnostics,
-    } satisfies DocumentSnapshot);
+    snapshot = parseDocumentSnapshot(rawSnapshot);
   } catch {
     return failed(
       "document-validation",
@@ -640,4 +798,69 @@ export function captureChatGPTDocument(
     detection: observed.detection,
     diagnostics: snapshot.diagnostics,
   };
+}
+
+export async function captureChatGPTDocumentWithAssets(
+  source: Document = document,
+  options: {
+    signal?: AbortSignal;
+    persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
+  } = {},
+) {
+  const collector = new AssetCollector();
+  const captured = captureChatGPTDocument(source, options.signal, {
+    assets: collector,
+  });
+  if (!captured.snapshot) {
+    return {
+      snapshot: null,
+      blobs: new Map<string, Blob>(),
+      detection: captured.detection,
+      diagnostics: captured.diagnostics,
+    };
+  }
+  const diagnostics = [...captured.diagnostics];
+  let coverage = captured.snapshot.header.coverage;
+  const issue = (code: string, message: string) => {
+    coverage = "incomplete";
+    diagnostics.push({ code, message, severity: "warning" });
+  };
+
+  const sourceUrl = URL.parse(source.URL);
+  const resolved = await collector.resolvePending({
+    sourceOrigin: sourceUrl?.origin ?? "https://chatgpt.com",
+    signal: options.signal,
+    issue,
+    persistAsset: options.persistAsset,
+  });
+  const rewrittenBlocks = rewriteBlockAssetIds(
+    captured.snapshot.blocks,
+    resolved.idMap,
+    resolved.failedTempIds,
+  );
+  try {
+    const validated = parseDocumentSnapshot({
+      header: { ...captured.snapshot.header, coverage },
+      blocks: rewrittenBlocks,
+      assets: resolved.assets,
+      diagnostics,
+    });
+    return {
+      snapshot: validated,
+      blobs: resolved.blobs,
+      detection: captured.detection,
+      diagnostics: validated.diagnostics,
+    };
+  } catch {
+    issue(
+      "document-validation",
+      "The observed document with assets exceeds UDM constraints.",
+    );
+    return {
+      snapshot: null,
+      blobs: new Map<string, Blob>(),
+      detection: captured.detection,
+      diagnostics,
+    };
+  }
 }
