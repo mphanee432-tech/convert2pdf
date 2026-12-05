@@ -290,3 +290,49 @@ test("M2-06: retains binary assets during dynamic virtualized capture and respec
   expect(outcome.assetCount).toBe(1); // Deduplicated across Turn 1 and Turn 3!
   expect(outcome.blobCount).toBe(1);
 });
+
+test("M2-07 hardening: rejects SVG <style>/relative refs, spoofed PNG magic bytes, oversized canvas, and verifies exported SVG safety outside CSP", async ({
+  page,
+  context,
+}) => {
+  const spoofedPng = `data:image/png;base64,${Buffer.from("<html>not-a-png</html>").toString("base64")}`;
+  const bodyHtml = `
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="assistant" data-message-id="m-hard-1">
+        <svg aria-label="Style SVG" xmlns="http://www.w3.org/2000/svg"><style>@import url(evil.css);</style><rect width="10" height="10" /></svg>
+        <svg aria-label="Relative Ref SVG" xmlns="http://www.w3.org/2000/svg"><use href="relative-sprite.svg#icon" /></svg>
+        <svg aria-label="Safe Exported SVG" width="16" height="16" xmlns="http://www.w3.org/2000/svg"><circle cx="8" cy="8" r="6" /></svg>
+        <img src="${spoofedPng}" alt="Spoofed PNG" />
+        <canvas id="huge-canvas" aria-label="Huge canvas" width="5000" height="5000"></canvas>
+      </div>
+    </article>
+  `;
+  await mountFixture(page, bodyHtml);
+
+  const result = await page.evaluate(async () => {
+    const mod = await import("https://chatgpt.com/bundle/semantic.js");
+    const out = await mod.captureChatGPTDocumentWithAssets(document);
+    const svgBlob = [...out.blobs.values()].find(
+      (b) => b.type === "image/svg+xml",
+    );
+    return {
+      codes: out.snapshot?.diagnostics.map((d) => d.code) ?? [],
+      assetCount: out.snapshot?.assets.length ?? 0,
+      exportedSvgText: svgBlob ? await svgBlob.text() : null,
+    };
+  });
+
+  expect(result.assetCount).toBe(1); // Only the safe SVG survived!
+  expect(result.codes).toContain("asset-unsafe-svg");
+  expect(result.codes).toContain("asset-invalid-binary");
+  expect(result.codes).toContain("asset-size-limit");
+  expect(result.exportedSvgText).toContain("<circle");
+
+  // Render the exported SVG in a separate CSP-free blank page to verify zero script execution or external requests.
+  const cleanPage = await context.newPage();
+  const outbound = [];
+  cleanPage.on("request", (req) => outbound.push(req.url()));
+  await cleanPage.setContent(result.exportedSvgText);
+  expect(outbound).toEqual([]);
+  await cleanPage.close();
+});

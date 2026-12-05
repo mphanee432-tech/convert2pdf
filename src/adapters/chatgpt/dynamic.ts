@@ -120,6 +120,7 @@ export async function captureDynamicChatGPT(
     limits?: Partial<Limits>;
     onProgress?: (progress: CaptureProgress) => void;
     collectAssets?: boolean;
+    allowDetailsExpansion?: boolean;
     persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
   } = {},
 ) {
@@ -132,7 +133,13 @@ export async function captureDynamicChatGPT(
     )
       throw new RangeError(`Invalid dynamic capture limit: ${key}`);
   }
-  const { signal, onProgress, collectAssets, persistAsset } = options;
+  const {
+    signal,
+    onProgress,
+    collectAssets,
+    allowDetailsExpansion = true,
+    persistAsset,
+  } = options;
   const assetCollector = collectAssets ? new AssetCollector() : undefined;
   let capturedAssets: AssetReference[] = [];
   let capturedBlobs = new Map<string, Blob>();
@@ -285,6 +292,7 @@ export async function captureDynamicChatGPT(
           }
         },
         beforeMessage(message, walk) {
+          if (!allowDetailsExpansion) return;
           const id = message.getAttribute("data-message-id");
           if (!id?.trim()) return;
           walk(message, (node) => {
@@ -337,6 +345,8 @@ export async function captureDynamicChatGPT(
         expandedThisSample ||
         now - Math.max(changedAt, movedAt) < limits.sampleMs;
       if (streaming || busy || unsettled) {
+        // Discard any pending visual entries from unsettled/streaming observations.
+        assetCollector?.clearPending();
         waitingSince ??= now;
         progress(true);
         if (now - waitingSince >= limits.waitMs)
@@ -374,7 +384,7 @@ export async function captureDynamicChatGPT(
 
       let windowBlocks = result.snapshot.blocks;
       if (assetCollector) {
-        // Resolve and retain assets BEFORE scrolling away from virtualized turns.
+        // Resolve and retain assets ONLY from settled observations before scrolling away.
         const sourceOrigin =
           URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
         const resolved = await assetCollector.resolvePending({
@@ -382,7 +392,9 @@ export async function captureDynamicChatGPT(
           signal,
           issue: warn,
           persistAsset,
+          isStillValid: sameSource,
         });
+        if (!sameSource()) throw new CaptureStop("source-lost");
         capturedAssets = resolved.assets;
         capturedBlobs = resolved.blobs;
         windowBlocks = rewriteBlockAssetIds(

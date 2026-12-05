@@ -11,6 +11,11 @@ export const ASSET_LIMITS = {
   maxSvgNodes: 2_048,
   maxSvgDepth: 32,
   maxSvgChars: 262_144,
+  maxCanvasDimension: 4_096,
+  maxCanvasPixels: 16_777_216,
+  maxImageDimension: 16_384,
+  maxImagePixels: 67_108_864,
+  fetchTimeoutMs: 10_000,
 } as const;
 
 const ALLOWED_IMAGE_MIMES = new Set([
@@ -24,10 +29,13 @@ const ALLOWED_IMAGE_MIMES = new Set([
 
 const UNSAFE_SVG_TAGS = new Set([
   "script",
+  "style",
   "foreignobject",
   "iframe",
   "object",
   "embed",
+  "image",
+  "feimage",
   "animate",
   "animatemotion",
   "animatetransform",
@@ -37,6 +45,137 @@ const UNSAFE_SVG_TAGS = new Set([
   "video",
   "a",
 ]);
+
+const LOCAL_FRAGMENT_REF = /^#[a-zA-Z0-9_-]+$/u;
+const LOCAL_URL_FUNC = /^url\(\s*['"]?#[a-zA-Z0-9_-]+['"]?\s*\)$/u;
+
+export function verifyRasterMagicBytes(
+  bytes: Uint8Array,
+  declaredMime: string,
+): boolean {
+  switch (declaredMime) {
+    case "image/png":
+      return (
+        bytes.length >= 8 &&
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47 &&
+        bytes[4] === 0x0d &&
+        bytes[5] === 0x0a &&
+        bytes[6] === 0x1a &&
+        bytes[7] === 0x0a
+      );
+    case "image/jpeg":
+      return (
+        bytes.length >= 3 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes[2] === 0xff
+      );
+    case "image/webp":
+      return (
+        bytes.length >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x45 &&
+        bytes[10] === 0x42 &&
+        bytes[11] === 0x50
+      );
+    case "image/bmp":
+      return bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d;
+    case "image/avif": {
+      if (
+        bytes.length < 12 ||
+        bytes[4] !== 0x66 ||
+        bytes[5] !== 0x74 ||
+        bytes[6] !== 0x79 ||
+        bytes[7] !== 0x70
+      ) {
+        return false;
+      }
+      const brand = String.fromCharCode(
+        bytes[8]!,
+        bytes[9]!,
+        bytes[10]!,
+        bytes[11]!,
+      );
+      return brand === "avif" || brand === "avis" || brand === "mif1";
+    }
+    default:
+      return false;
+  }
+}
+
+async function readResponseBytesBounded(
+  resp: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | "too-large"> {
+  const declaredLen = Number(resp.headers.get("content-length"));
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    await resp.body?.cancel().catch(() => undefined);
+    return "too-large";
+  }
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return buf.byteLength > maxBytes ? "too-large" : buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return "too-large";
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function fetchWithBoundedTimeout(
+  url: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(),
+    ASSET_LIMITS.fetchTimeoutMs,
+  );
+  try {
+    return await fetch(url, {
+      credentials: "omit",
+      redirect: "error",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
 
 export type PendingVisual = {
   tempId: string;
@@ -78,16 +217,30 @@ function sanitizeSvgTree(root: Element, signal?: AbortSignal): string | null {
         name === "href" ||
         name === "xlink:href" ||
         name === "src" ||
-        name === "data"
+        name === "data" ||
+        name === "poster" ||
+        name === "action" ||
+        name === "formaction"
       ) {
-        // Allow only internal fragment references (#id) on <use> or gradients.
-        if (!val.startsWith("#")) return false;
+        // Only local fragment IDs (#id) permitted; reject relative and external URLs.
+        if (!LOCAL_FRAGMENT_REF.test(val)) return false;
       }
-      if (
-        /javascript:|vbscript:|data\s*:\s*text\/html|url\s*\(\s*['"]?\s*(?:https?:|\/\/|data:|javascript:)/iu.test(
-          val,
-        )
-      ) {
+      if (name === "style") {
+        // Conservative rejection of unsafe CSS functions/imports/external URLs in inline styles.
+        if (
+          /@import|expression\s*\(|behavior\s*:|-moz-binding|javascript:|vbscript:|data\s*:/iu.test(
+            val,
+          )
+        ) {
+          return false;
+        }
+        for (const match of val.matchAll(/url\s*\([^)]*\)/giu)) {
+          if (!LOCAL_URL_FUNC.test(match[0].trim())) return false;
+        }
+      } else if (/url\s*\(/iu.test(val)) {
+        if (!LOCAL_URL_FUNC.test(val)) return false;
+      }
+      if (/javascript:|vbscript:|data\s*:\s*text\/html/iu.test(val)) {
         return false;
       }
     }
@@ -157,6 +310,12 @@ function decodeDataUrl(
         return {
           blob: new Blob([safeXml], { type: "image/svg+xml" }),
           mime: "image/svg+xml",
+        };
+      }
+      if (!verifyRasterMagicBytes(bytes, mime)) {
+        return {
+          code: "asset-invalid-binary",
+          error: "Data URL binary bytes do not match declared image MIME type.",
         };
       }
       return { blob: new Blob([bytes], { type: mime }), mime };
@@ -257,6 +416,10 @@ export class AssetCollector {
   private tempCounter = 0;
   private assetCounter = 0;
 
+  clearPending(): void {
+    this.pending.length = 0;
+  }
+
   registerVisual(
     element: Element,
     kind: PendingVisual["kind"],
@@ -279,12 +442,23 @@ export class AssetCollector {
     signal?: AbortSignal;
     issue: (code: string, message: string) => void;
     persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
+    isStillValid?: () => boolean;
   }): Promise<ResolvedAssetResult> {
-    const { sourceOrigin, signal, issue, persistAsset } = options;
+    const { sourceOrigin, signal, issue, persistAsset, isStillValid } = options;
 
     while (this.pending.length > 0) {
       signal?.throwIfAborted();
+      if (isStillValid && !isStillValid()) {
+        this.pending.length = 0;
+        break;
+      }
       const item = this.pending.shift()!;
+      if (!item.element.isConnected) {
+        const msg = "Visual element detached before asset resolution.";
+        issue("asset-detached", msg);
+        this.failed.set(item.tempId, { code: "asset-detached", reason: msg });
+        continue;
+      }
 
       if (this.assets.length >= ASSET_LIMITS.maxAssets) {
         const msg = "Document asset count exceeded provisional limit.";
@@ -334,6 +508,19 @@ export class AssetCollector {
           if (canvasEl.width === 0 || canvasEl.height === 0) {
             throw new Error("empty-canvas");
           }
+          if (
+            canvasEl.width > ASSET_LIMITS.maxCanvasDimension ||
+            canvasEl.height > ASSET_LIMITS.maxCanvasDimension ||
+            canvasEl.width * canvasEl.height > ASSET_LIMITS.maxCanvasPixels
+          ) {
+            const msg = "Canvas dimensions exceed provisional snapshot limits.";
+            issue("asset-size-limit", msg);
+            this.failed.set(item.tempId, {
+              code: "asset-size-limit",
+              reason: msg,
+            });
+            continue;
+          }
           blob = await new Promise<Blob | null>((resolve) =>
             canvasEl.toBlob((b) => resolve(b), "image/png"),
           );
@@ -356,6 +543,21 @@ export class AssetCollector {
           item.element instanceof HTMLImageElement
             ? item.element
             : item.element.querySelector("img");
+        if (
+          img &&
+          (img.naturalWidth > ASSET_LIMITS.maxImageDimension ||
+            img.naturalHeight > ASSET_LIMITS.maxImageDimension ||
+            img.naturalWidth * img.naturalHeight > ASSET_LIMITS.maxImagePixels)
+        ) {
+          const msg =
+            "Image decoded dimensions exceed provisional pixel limit.";
+          issue("asset-size-limit", msg);
+          this.failed.set(item.tempId, {
+            code: "asset-size-limit",
+            reason: msg,
+          });
+          continue;
+        }
         const rawSrc = img?.currentSrc || img?.getAttribute("src") || "";
         if (!rawSrc.trim()) {
           const msg = "Image has no accessible source URL.";
@@ -393,14 +595,23 @@ export class AssetCollector {
             continue;
           }
           try {
-            const resp = await fetch(rawSrc, {
-              credentials: "omit",
-              redirect: "error",
-              signal,
-            });
+            const resp = await fetchWithBoundedTimeout(rawSrc, signal);
             if (!resp.ok) throw new Error("blob-fetch-failed");
-            const fetched = await resp.blob();
-            mime = (fetched.type || resp.headers.get("content-type") || "")
+            const bytes = await readResponseBytesBounded(
+              resp,
+              ASSET_LIMITS.maxAssetBytes,
+              signal,
+            );
+            if (bytes === "too-large") {
+              const msg = "Blob image exceeds maximum per-asset byte limit.";
+              issue("asset-size-limit", msg);
+              this.failed.set(item.tempId, {
+                code: "asset-size-limit",
+                reason: msg,
+              });
+              continue;
+            }
+            mime = (resp.headers.get("content-type") || "")
               .split(";")[0]!
               .trim()
               .toLowerCase();
@@ -414,7 +625,7 @@ export class AssetCollector {
               continue;
             }
             if (mime === "image/svg+xml") {
-              const svgText = await fetched.text();
+              const svgText = new TextDecoder().decode(bytes);
               const doc = new DOMParser().parseFromString(
                 svgText,
                 "image/svg+xml",
@@ -436,7 +647,17 @@ export class AssetCollector {
               blob = new Blob([safeXml], { type: "image/svg+xml" });
               assetKind = "svg";
             } else {
-              blob = new Blob([await fetched.arrayBuffer()], { type: mime });
+              if (!verifyRasterMagicBytes(bytes, mime)) {
+                const msg =
+                  "Blob image binary bytes do not match declared MIME type.";
+                issue("asset-invalid-binary", msg);
+                this.failed.set(item.tempId, {
+                  code: "asset-invalid-binary",
+                  reason: msg,
+                });
+                continue;
+              }
+              blob = new Blob([new Uint8Array(bytes)], { type: mime });
             }
             provenanceNote ??= "blob-url";
           } catch {
@@ -471,18 +692,14 @@ export class AssetCollector {
             continue;
           }
           try {
-            const resp = await fetch(resolved.href, {
-              credentials: "omit",
-              redirect: "error",
-              signal,
-            });
+            const resp = await fetchWithBoundedTimeout(resolved.href, signal);
             if (!resp.ok) throw new Error("http-status");
-            const fetched = await resp.blob();
-            mime = (resp.headers.get("content-type") || fetched.type || "")
+            mime = (resp.headers.get("content-type") || "")
               .split(";")[0]!
               .trim()
               .toLowerCase();
             if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+              await resp.body?.cancel().catch(() => undefined);
               const msg = "Image response has unsupported MIME type.";
               issue("asset-unsupported-mime", msg);
               this.failed.set(item.tempId, {
@@ -491,7 +708,12 @@ export class AssetCollector {
               });
               continue;
             }
-            if (fetched.size > ASSET_LIMITS.maxAssetBytes) {
+            const bytes = await readResponseBytesBounded(
+              resp,
+              ASSET_LIMITS.maxAssetBytes,
+              signal,
+            );
+            if (bytes === "too-large") {
               const msg = "Image exceeds maximum per-asset byte limit.";
               issue("asset-size-limit", msg);
               this.failed.set(item.tempId, {
@@ -501,7 +723,7 @@ export class AssetCollector {
               continue;
             }
             if (mime === "image/svg+xml") {
-              const svgText = await fetched.text();
+              const svgText = new TextDecoder().decode(bytes);
               const doc = new DOMParser().parseFromString(
                 svgText,
                 "image/svg+xml",
@@ -523,7 +745,17 @@ export class AssetCollector {
               blob = new Blob([safeXml], { type: "image/svg+xml" });
               assetKind = "svg";
             } else {
-              blob = new Blob([await fetched.arrayBuffer()], { type: mime });
+              if (!verifyRasterMagicBytes(bytes, mime)) {
+                const msg =
+                  "Image binary bytes do not match declared MIME type.";
+                issue("asset-invalid-binary", msg);
+                this.failed.set(item.tempId, {
+                  code: "asset-invalid-binary",
+                  reason: msg,
+                });
+                continue;
+              }
+              blob = new Blob([new Uint8Array(bytes)], { type: mime });
             }
           } catch {
             const msg = "Same-origin image could not be retrieved safely.";
