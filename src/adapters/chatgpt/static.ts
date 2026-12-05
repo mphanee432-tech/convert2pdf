@@ -1,10 +1,13 @@
 import type { CaptureAdapter } from "../../application/adapter";
 import type { CoverageStatus, Diagnostic } from "../../document";
 
-type MessageObservation = {
+type MessageMetadata = {
   sourceId?: string;
   role: "user" | "assistant";
   sourceTimestamp?: string;
+};
+
+type MessageObservation = MessageMetadata & {
   parts: { kind: "text" | "preformatted"; value: string }[];
 };
 
@@ -20,10 +23,23 @@ export type ChatGPTObservation = {
   diagnostics: Diagnostic[];
 };
 
+type MessageReader = (
+  message: Element,
+  metadata: MessageMetadata,
+  context: {
+    walk: (parent: Node, visit: (node: Node) => boolean) => void;
+    count: (value: string | null) => string | undefined;
+    issue: (code: string, message: string) => void;
+    isControl: (element: Element) => boolean;
+    isTurnAction: (element: Element) => boolean;
+  },
+) => void;
+
 // Kept self-contained so the same code can run in the source document's isolated world.
 export function observeChatGPT(
   source: Document = document,
   signal?: AbortSignal,
+  readMessage?: MessageReader,
 ): ChatGPTObservation {
   const result: ChatGPTObservation = {
     detection: "unsupported-source",
@@ -206,6 +222,34 @@ export function observeChatGPT(
         return result;
       } else seenIds.add(sourceId);
 
+      const timestamps = timeElements
+        .filter((element) => !message.contains(element))
+        .map((element) => count(element.getAttribute("datetime")))
+        .filter(Boolean);
+      if (timestamps.length > 1)
+        issue(
+          "ambiguous-timestamp",
+          "A turn has multiple accessible timestamps.",
+        );
+      const metadata: MessageMetadata = {
+        role,
+        ...(sourceId?.trim() ? { sourceId } : {}),
+        ...(timestamps.length === 1 ? { sourceTimestamp: timestamps[0] } : {}),
+      };
+      if (readMessage) {
+        readMessage(message, metadata, {
+          walk,
+          count,
+          issue,
+          isControl: (element) => element.matches(controls),
+          isTurnAction: (element) =>
+            element.matches("button, [role=button]") &&
+            element.matches(turnActions),
+        });
+        result.messages.push({ ...metadata, parts: [] });
+        continue;
+      }
+
       const parts: MessageObservation["parts"] = [];
       let rich = false;
       let text = "";
@@ -280,21 +324,7 @@ export function observeChatGPT(
           "A message has no supported accessible content.",
         );
       }
-      const timestamps = timeElements
-        .filter((element) => !message.contains(element))
-        .map((element) => count(element.getAttribute("datetime")))
-        .filter(Boolean);
-      if (timestamps.length > 1)
-        issue(
-          "ambiguous-timestamp",
-          "A turn has multiple accessible timestamps.",
-        );
-      result.messages.push({
-        role,
-        ...(sourceId?.trim() ? { sourceId } : {}),
-        ...(timestamps.length === 1 ? { sourceTimestamp: timestamps[0] } : {}),
-        parts,
-      });
+      result.messages.push({ ...metadata, parts });
     }
     return result;
   } catch (error) {
