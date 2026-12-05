@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { createDocumentReader } from "../../src/document";
+import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
 
 test.use({ launchOptions: { chromiumSandbox: true } });
 
@@ -560,5 +561,10 @@ test("keeps unavailable equations positioned and diagnoses unsafe, malformed, am
   ]);
   expect(requests).toEqual([...before, entryUrl]);
   expect(await page.evaluate(() => globalThis.executed)).toBeUndefined();
-  createDocumentReader(snapshot);
+  const reader = createDocumentReader(snapshot);
+  const exported = await serializeDocumentToMarkdown(reader);
+  expect(exported.coverage).toBe("incomplete");
+  expect(exported.hasWarnings).toBe(true);
+  expect(exported.markdown).not.toContain("<script>");
+  expect(exported.markdown).toContain("Unavailable");
 });

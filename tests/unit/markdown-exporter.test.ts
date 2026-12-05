@@ -1,0 +1,534 @@
+import { expect, test } from "vitest";
+import oracle from "../../experiments/poc-04-07/oracle.json";
+import { UDM_SCHEMA_VERSION, createDocumentReader } from "../../src/document";
+import type { Block, DocumentSnapshot } from "../../src/document";
+import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
+
+function makeSnapshot(
+  blocks: Block[],
+  overrides: Partial<DocumentSnapshot> = {},
+): DocumentSnapshot {
+  return {
+    header: {
+      schemaVersion: UDM_SCHEMA_VERSION,
+      id: "123e4567-e89b-42d3-a456-426614174500",
+      metadata: {
+        title: "ChatGPT Export <Test>",
+        lang: "en",
+        dir: "ltr",
+        capturedAt: "2026-12-05T12:00:00.000Z",
+      },
+      source: {
+        adapterId: "chatgpt",
+        safeUrl: "https://chatgpt.com/c/example-1",
+        scope: "messages",
+      },
+      coverage: "known-complete",
+      stopReason: "edges",
+    },
+    blocks,
+    assets: [],
+    diagnostics: [],
+    ...overrides,
+  };
+}
+
+test("serializes headings, nested marks, lists, blockquotes, links, inline/fenced code, and generated role labels", async () => {
+  let order = 0;
+  const p = (sourceId?: string) => ({
+    sourceOrder: order++,
+    ...(sourceId ? { sourceId } : {}),
+  });
+
+  const snapshot = makeSnapshot([
+    {
+      id: "m1",
+      provenance: p("msg-1"),
+      type: "conversation-message",
+      role: "user",
+      sourceTimestamp: "2026-12-05T11:55:00Z",
+      children: [
+        {
+          id: "h2",
+          provenance: p(),
+          type: "heading",
+          level: 2,
+          children: [{ type: "text", value: "Overview" }],
+        },
+        {
+          id: "p1",
+          provenance: p(),
+          type: "paragraph",
+          children: [
+            { type: "text", value: "Bold italic", marks: ["bold", "italic"] },
+            { type: "text", value: " and " },
+            { type: "inline-code", value: "a `b` c", marks: ["underline"] },
+            { type: "break" },
+            {
+              type: "link",
+              href: "https://example.org/a?x=1&y=2|3",
+              children: [{ type: "text", value: "Safe Link" }],
+            },
+            { type: "text", value: " " },
+            { type: "citation", label: "[1]", href: "https://example.org/ref" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "m2",
+      provenance: p("msg-2"),
+      type: "conversation-message",
+      role: "assistant",
+      children: [
+        {
+          id: "bq",
+          provenance: p(),
+          type: "blockquote",
+          children: [
+            {
+              id: "bq-p",
+              provenance: p(),
+              type: "paragraph",
+              children: [{ type: "text", value: "Quoted line" }],
+            },
+          ],
+        },
+        {
+          id: "hr",
+          provenance: p(),
+          type: "horizontal-rule",
+        },
+        {
+          id: "list-a",
+          provenance: p(),
+          type: "list",
+          ordered: true,
+          start: 3,
+          items: [
+            [
+              {
+                id: "li-1",
+                provenance: p(),
+                type: "paragraph",
+                children: [{ type: "text", value: "Third item" }],
+              },
+              {
+                id: "li-nested",
+                provenance: p(),
+                type: "list",
+                ordered: false,
+                start: 1,
+                items: [
+                  [
+                    {
+                      id: "li-nested-p",
+                      provenance: p(),
+                      type: "paragraph",
+                      children: [{ type: "text", value: "Nested bullet" }],
+                    },
+                  ],
+                ],
+              },
+            ],
+          ],
+        },
+        {
+          id: "list-b",
+          provenance: p(),
+          type: "list",
+          ordered: true,
+          start: 1,
+          items: [
+            [
+              {
+                id: "li-b1",
+                provenance: p(),
+                type: "paragraph",
+                children: [{ type: "text", value: "Separate ordered list" }],
+              },
+            ],
+          ],
+        },
+        {
+          id: "code-1",
+          provenance: p(),
+          type: "code",
+          language: "ts",
+          value: "  const fence = '```';\n\treturn fence;  \n",
+        },
+      ],
+    },
+  ]);
+
+  const reader = createDocumentReader(snapshot);
+  const result = await serializeDocumentToMarkdown(reader);
+
+  expect(result.hasWarnings).toBe(false);
+  expect(result.coverage).toBe("known-complete");
+  expect(result.markdown).toContain(
+    "<!-- Generated metadata (not part of source content) -->\n# ChatGPT Export \\<Test\\>",
+  );
+  expect(result.markdown).toContain(
+    "<!-- Generated speaker label -->\n## User (`2026-12-05T11:55:00Z`)",
+  );
+  expect(result.markdown).toContain(
+    "<!-- Generated speaker label -->\n## Assistant\n",
+  );
+  expect(result.markdown).toContain(
+    "<strong><em>Bold italic</em></strong> and <u>``a `b` c``</u>  \n[Safe Link](<https://example.org/a?x=1&amp;y=2&#124;3>) [\\[1\\]](<https://example.org/ref>)",
+  );
+  expect(result.markdown).toContain("> Quoted line\n\n---");
+  expect(result.markdown).toContain(
+    "3. Third item\n\n   - Nested bullet\n\n<!-- -->\n\n1. Separate ordered list",
+  );
+  // Exact 4-backtick fence chosen for embedded triple backticks, whitespace untouched.
+  expect(result.markdown).toContain(
+    "````ts\n  const fence = '```';\n\treturn fence;  \n````",
+  );
+
+  // Repeated export produces byte-identical output and leaves frozen UDM untouched.
+  const second = await serializeDocumentToMarkdown(reader);
+  expect(second.markdown).toBe(result.markdown);
+  expect(Object.isFrozen(reader.header)).toBe(true);
+});
+
+test("preserves all 16 exact Unicode sequences, repeated identical messages, and escapes hostile markup", async () => {
+  let order = 0;
+  const p = (sourceId?: string) => ({
+    sourceOrder: order++,
+    ...(sourceId ? { sourceId } : {}),
+  });
+
+  const blocks: Block[] = oracle.unicode.map((item) => ({
+    id: `u-${item.id}`,
+    provenance: p(item.id),
+    type: "paragraph",
+    children: [{ type: "text", value: item.text }],
+  }));
+
+  blocks.push(
+    {
+      id: "hostile",
+      provenance: p(),
+      type: "paragraph",
+      children: [
+        {
+          type: "text",
+          value: '<script>alert("xss")</script> --- \u00a01. not a list',
+        },
+      ],
+    },
+    {
+      id: "rep-1",
+      provenance: p("m03"),
+      type: "conversation-message",
+      role: "user",
+      children: [
+        {
+          id: "rep-1-p",
+          provenance: p(),
+          type: "paragraph",
+          children: [{ type: "text", value: "Exact repeated prompt" }],
+        },
+      ],
+    },
+    {
+      id: "rep-2",
+      provenance: p("m05"),
+      type: "conversation-message",
+      role: "user",
+      children: [
+        {
+          id: "rep-2-p",
+          provenance: p(),
+          type: "paragraph",
+          children: [{ type: "text", value: "Exact repeated prompt" }],
+        },
+      ],
+    },
+  );
+
+  const reader = createDocumentReader(makeSnapshot(blocks));
+  const result = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+  });
+
+  // Verify non-normalized decomposed e + U+0301 vs precomposed U+00E9 and non-ASCII spacing.
+  expect(result.markdown).toContain("e\u0301");
+  expect(result.markdown).toContain("\u00e9");
+  expect(result.markdown).toContain("తెలుగు");
+  expect(result.markdown).toContain("العربية");
+  expect(result.markdown).toContain("\u00a0");
+  // Hostile HTML escaped (never executable raw <script>).
+  expect(result.markdown).not.toContain("<script>");
+  expect(result.markdown).toContain('\\<script\\>alert("xss")\\</script\\>');
+  // Both genuine repeated messages retained.
+  expect(result.markdown.match(/Exact repeated prompt/gu)).toHaveLength(2);
+});
+
+test("serializes original LaTeX, diagnoses delimiter collisions, MathML-only, and unavailable equations", async () => {
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  const reader = createDocumentReader(
+    makeSnapshot([
+      {
+        id: "p-math",
+        provenance: p(),
+        type: "paragraph",
+        children: [
+          { type: "text", value: "Inline " },
+          {
+            type: "inline-math",
+            math: {
+              sourceKind: "latex",
+              displayMode: false,
+              originalLatex: "x^2 + y_1",
+            },
+          },
+          { type: "text", value: " and collision " },
+          {
+            type: "inline-math",
+            math: {
+              sourceKind: "latex",
+              displayMode: false,
+              originalLatex: "\\text{$5}",
+            },
+          },
+        ],
+      },
+      {
+        id: "eq-display",
+        provenance: p(),
+        type: "equation",
+        math: {
+          sourceKind: "latex",
+          displayMode: true,
+          originalLatex: "\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+        },
+      },
+      {
+        id: "eq-collision",
+        provenance: p(),
+        type: "equation",
+        math: {
+          sourceKind: "latex",
+          displayMode: true,
+          originalLatex: "a $$ b",
+        },
+      },
+      {
+        id: "eq-mathml",
+        provenance: p(),
+        type: "equation",
+        math: {
+          sourceKind: "mathml",
+          displayMode: true,
+          originalMathml:
+            '<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>',
+        },
+      },
+      {
+        id: "eq-unavail",
+        provenance: p(),
+        type: "equation",
+        math: {
+          sourceKind: "unavailable",
+          displayMode: true,
+          derivedMathml:
+            '<math xmlns="http://www.w3.org/1998/Math/MathML"><msqrt><mi>y</mi></msqrt></math>',
+        },
+      },
+    ]),
+  );
+
+  const result = await serializeDocumentToMarkdown(reader, {
+    includeMetadataHeader: false,
+  });
+
+  expect(result.markdown).toContain("Inline $x^2 + y_1$");
+  expect(result.markdown).toContain("and collision `\\text{$5}`");
+  expect(result.markdown).toContain(
+    "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$",
+  );
+  expect(result.markdown).toContain("```latex\na $$ b\n```");
+  expect(result.markdown).toContain(
+    '```mathml\n<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>\n```',
+  );
+  expect(result.markdown).toContain("Unavailable original equation");
+  expect(result.diagnostics.map((d) => d.code)).toEqual([
+    "markdown-math-delimiter-collision",
+    "markdown-math-delimiter-collision",
+    "markdown-mathml-fallback",
+    "markdown-math-unavailable",
+  ]);
+});
+
+test("renders simple GFM tables, complex table fallbacks, assets, unsupported blocks, and coverage notices", async () => {
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  const snapshot = makeSnapshot(
+    [
+      {
+        id: "t-simple",
+        provenance: p(),
+        type: "table",
+        rows: [
+          [
+            {
+              header: true,
+              children: [
+                {
+                  id: "ts-1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Col A" }],
+                },
+              ],
+            },
+            {
+              header: true,
+              children: [
+                {
+                  id: "ts-2",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Col B" }],
+                },
+              ],
+            },
+          ],
+          [
+            {
+              children: [
+                {
+                  id: "ts-3",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "a|b" }],
+                },
+              ],
+            },
+            {
+              children: [
+                {
+                  id: "ts-4",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "inline-code", value: "x|y" }],
+                },
+              ],
+            },
+          ],
+        ],
+      },
+      {
+        id: "t-complex",
+        provenance: p(),
+        type: "table",
+        rows: [
+          [
+            {
+              header: true,
+              colSpan: 2,
+              children: [
+                {
+                  id: "tc-1",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Merged header" }],
+                },
+              ],
+            },
+          ],
+          [
+            {
+              children: [
+                {
+                  id: "tc-2",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Left" }],
+                },
+              ],
+            },
+            {
+              children: [
+                {
+                  id: "tc-3",
+                  provenance: p(),
+                  type: "paragraph",
+                  children: [{ type: "text", value: "Right" }],
+                },
+              ],
+            },
+          ],
+        ],
+      },
+      {
+        id: "img-1",
+        provenance: p(),
+        type: "image",
+        assetId: "asset-chart",
+        alt: "Synthetic chart",
+      },
+      {
+        id: "unsup-1",
+        provenance: p(),
+        type: "unsupported",
+        reason: "Collapsed widget",
+        inertText: "raw inert text",
+      },
+    ],
+    {
+      header: {
+        schemaVersion: UDM_SCHEMA_VERSION,
+        id: "123e4567-e89b-42d3-a456-426614174501",
+        metadata: {
+          title: "Partial Capture",
+          capturedAt: "2026-12-05T12:00:00.000Z",
+        },
+        source: { adapterId: "chatgpt", scope: "messages" },
+        coverage: "incomplete",
+        stopReason: "step-limit",
+      },
+      assets: [
+        {
+          id: "asset-chart",
+          kind: "raster",
+          mime: "image/png",
+          bytes: 128,
+        },
+      ],
+    },
+  );
+
+  const reader = createDocumentReader(snapshot);
+  const result = await serializeDocumentToMarkdown(reader);
+
+  expect(result.coverage).toBe("incomplete");
+  expect(result.hasWarnings).toBe(true);
+  expect(result.markdown).toContain(
+    "- **Notice:** Capture coverage is `incomplete` (`step-limit`).",
+  );
+  expect(result.markdown).toContain(
+    "| Col A | Col B |\n| --- | --- |\n| a\\|b | `x\\|y` |",
+  );
+  expect(result.markdown).toContain(
+    "<!-- Generated complex-table fallback -->",
+  );
+  expect(result.markdown).toContain(
+    "**Cell 1 (header, colSpan=2):** Merged header",
+  );
+  expect(result.markdown).toContain("> *[Image: Synthetic chart]*");
+  expect(result.markdown).toContain(
+    "> *[Unsupported content: Collapsed widget]*\n\n```text\nraw inert text\n```",
+  );
+  expect(result.diagnostics.map((d) => d.code)).toEqual([
+    "markdown-complex-table-fallback",
+    "markdown-asset-not-packaged",
+    "markdown-unsupported-block",
+  ]);
+});

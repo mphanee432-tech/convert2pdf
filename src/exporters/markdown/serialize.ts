@@ -1,0 +1,483 @@
+import type {
+  Block,
+  CoverageStatus,
+  Diagnostic,
+  DocumentReader,
+  Inline,
+  Mark,
+  MathContent,
+  TableCell,
+} from "../../document";
+import { safeHttpUrl } from "../../poc-01/udm";
+
+export type MarkdownExportOptions = {
+  includeMetadataHeader?: boolean;
+  signal?: AbortSignal;
+};
+
+export type MarkdownExportResult = {
+  markdown: string;
+  diagnostics: Diagnostic[];
+  coverage: CoverageStatus;
+  hasWarnings: boolean;
+};
+
+const MARK_TAGS: Readonly<Record<Mark, string>> = {
+  bold: "strong",
+  italic: "em",
+  underline: "u",
+  strike: "del",
+  sup: "sup",
+  sub: "sub",
+};
+
+const ROLE_LABELS: Readonly<Record<"user" | "assistant" | "other", string>> = {
+  user: "User",
+  assistant: "Assistant",
+  other: "Other",
+};
+
+function escapeText(value: string): string {
+  return value
+    .replace(/[\\#*_~\x60[\]<>!|&$]/gu, "\\$&")
+    .replace(/([0-9])([.)])(?= )/gu, "$1\\$2")
+    .replace(/(^| )([-+=])(?= |$)/gu, "$1\\$2")
+    .replace(/^( *)(-{2,})(?= *$)/u, "$1\\$2");
+}
+
+function longestRun(value: string, pattern: RegExp): number {
+  return Math.max(0, ...(value.match(pattern) ?? []).map((run) => run.length));
+}
+
+function wrapMarks(content: string, marks?: readonly Mark[]): string {
+  if (!marks?.length || !content) return content;
+  const edges = /^( *)([\s\S]*?)( *)$/u.exec(content);
+  const body = edges?.[2];
+  if (!body) return content;
+  let wrapped = body;
+  for (let i = marks.length - 1; i >= 0; i--) {
+    const tag = MARK_TAGS[marks[i]!];
+    wrapped = `<${tag}>${wrapped}</${tag}>`;
+  }
+  return (edges?.[1] ?? "") + wrapped + (edges?.[3] ?? "");
+}
+
+function renderInlineCode(value: string, inTable: boolean): string {
+  const delimiter = "\x60".repeat(longestRun(value, /\x60+/gu) + 1);
+  const padding = /^\x60|\x60$|^ .* $/u.test(value) ? " " : "";
+  const safe = inTable ? value.replaceAll("|", "\\|") : value;
+  return delimiter + padding + safe + padding + delimiter;
+}
+
+function renderFencedBlock(value: string, language?: string): string {
+  const fence = "\x60".repeat(Math.max(3, longestRun(value, /\x60+/gu) + 1));
+  const safeLang =
+    language && /^[a-z0-9+#._-]{1,32}$/iu.test(language) ? language : "";
+  const separator = value && !value.endsWith("\n") ? "\n" : "";
+  return `${fence}${safeLang}\n${value}${separator}${fence}`;
+}
+
+function encodeDestination(href: string): string {
+  return href
+    .replaceAll("&", "&amp;")
+    .replaceAll("|", "&#124;")
+    .replaceAll("<", "%3C")
+    .replaceAll(">", "%3E");
+}
+
+function isSimpleGfmTable(rows: readonly (readonly TableCell[])[]): boolean {
+  if (rows.length === 0) return false;
+  for (const row of rows) {
+    if (row.length === 0) return false;
+    for (const cell of row) {
+      if ((cell.rowSpan ?? 1) > 1 || (cell.colSpan ?? 1) > 1) return false;
+      if (cell.children.length !== 1) return false;
+      const only = cell.children[0];
+      if (!only || only.type !== "paragraph") return false;
+      for (const item of only.children) {
+        if (item.type === "inline-code" && item.value.includes("\n")) {
+          return false;
+        }
+        if (item.type === "inline-math" && item.math.displayMode) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+export async function serializeDocumentToMarkdown(
+  reader: DocumentReader,
+  options: MarkdownExportOptions = {},
+): Promise<MarkdownExportResult> {
+  const includeMetadataHeader = options.includeMetadataHeader ?? true;
+  const signal = options.signal;
+
+  const diagnostics: Diagnostic[] = reader.diagnostics.map((d) => ({ ...d }));
+  const seenDiag = new Set(
+    diagnostics.map((d) => `${d.code}:${d.blockId ?? ""}:${d.message}`),
+  );
+  function warn(code: string, message: string, blockId?: string) {
+    const key = `${code}:${blockId ?? ""}:${message}`;
+    if (seenDiag.has(key)) return;
+    seenDiag.add(key);
+    diagnostics.push({
+      code,
+      severity: "warning",
+      ...(blockId ? { blockId } : {}),
+      message,
+    });
+  }
+
+  function renderMathInline(
+    math: Readonly<MathContent>,
+    blockId: string,
+  ): string {
+    if (math.sourceKind === "latex" && math.originalLatex) {
+      const tex = math.originalLatex;
+      if (tex.includes("$") || tex.includes("\n")) {
+        warn(
+          "markdown-math-delimiter-collision",
+          "Inline LaTeX contains delimiter or newline characters; preserved verbatim in inline code.",
+          blockId,
+        );
+        return renderInlineCode(tex, false);
+      }
+      return `$${tex}$`;
+    }
+    if (math.sourceKind === "mathml" && math.originalMathml) {
+      warn(
+        "markdown-mathml-fallback",
+        "Inline MathML has no original LaTeX source; preserved inertly.",
+        blockId,
+      );
+      return renderInlineCode(math.originalMathml, false);
+    }
+    warn(
+      "markdown-math-unavailable",
+      "Original inline mathematical source is unavailable.",
+      blockId,
+    );
+    return "[Unavailable equation]";
+  }
+
+  function renderMathBlock(
+    math: Readonly<MathContent>,
+    blockId: string,
+  ): string {
+    if (math.sourceKind === "latex" && math.originalLatex) {
+      const tex = math.originalLatex;
+      if (tex.includes("$$")) {
+        warn(
+          "markdown-math-delimiter-collision",
+          "Display LaTeX contains $$ delimiter sequence; preserved verbatim in a fenced latex block.",
+          blockId,
+        );
+        return renderFencedBlock(tex, "latex");
+      }
+      return `$$\n${tex}\n$$`;
+    }
+    if (math.sourceKind === "mathml" && math.originalMathml) {
+      warn(
+        "markdown-mathml-fallback",
+        "Display equation has native MathML without LaTeX source; preserved inertly in a fenced mathml block.",
+        blockId,
+      );
+      return renderFencedBlock(math.originalMathml, "mathml");
+    }
+    warn(
+      "markdown-math-unavailable",
+      "Original display mathematical source is unavailable.",
+      blockId,
+    );
+    if (math.derivedMathml) {
+      return (
+        "> *[Unavailable original equation; renderer-derived MathML preserved below]*\n\n" +
+        renderFencedBlock(math.derivedMathml, "mathml")
+      );
+    }
+    return "> *[Unavailable equation]*";
+  }
+
+  function renderInline(
+    items: readonly Inline[],
+    blockId: string,
+    inTable = false,
+  ): string {
+    return items
+      .map((item): string => {
+        switch (item.type) {
+          case "text":
+            return wrapMarks(escapeText(item.value), item.marks);
+          case "inline-code":
+            return wrapMarks(renderInlineCode(item.value, inTable), item.marks);
+          case "break":
+            return inTable ? "<br>" : "  \n";
+          case "link": {
+            const label = renderInline(item.children, blockId, inTable).replace(
+              /^ +| +$/gu,
+              "",
+            );
+            if (!safeHttpUrl(item.href)) {
+              warn(
+                "markdown-unsafe-link",
+                "Unsafe hyperlink destination omitted during Markdown export; label preserved.",
+                blockId,
+              );
+              return wrapMarks(label, item.marks);
+            }
+            return wrapMarks(
+              `[${label}](<${encodeDestination(item.href)}>)`,
+              item.marks,
+            );
+          }
+          case "citation": {
+            const label = escapeText(item.label);
+            if (item.href && safeHttpUrl(item.href)) {
+              return `[${label}](<${encodeDestination(item.href)}>)`;
+            }
+            if (item.href) {
+              warn(
+                "markdown-unsafe-link",
+                "Unsafe citation destination omitted during Markdown export; label preserved.",
+                blockId,
+              );
+            }
+            return label;
+          }
+          case "inline-math":
+            return wrapMarks(renderMathInline(item.math, blockId), item.marks);
+          case "inline-image": {
+            warn(
+              "markdown-asset-not-packaged",
+              "Inline binary asset is not packaged in standalone Markdown export; placeholder emitted.",
+              blockId,
+            );
+            const desc = item.alt
+              ? `Image: ${escapeText(item.alt)}`
+              : `Image asset ${escapeText(item.assetId)}`;
+            return `[${desc}]`;
+          }
+        }
+      })
+      .join("");
+  }
+
+  function renderComplexTable(
+    rows: readonly (readonly TableCell[])[],
+    caption: readonly Inline[] | undefined,
+    blockId: string,
+  ): string {
+    warn(
+      "markdown-complex-table-fallback",
+      "Complex table with merged cells or nested blocks rendered as a structured Markdown fallback.",
+      blockId,
+    );
+    const lines: string[] = ["<!-- Generated complex-table fallback -->"];
+    if (caption?.length) {
+      lines.push(`*${renderInline(caption, blockId).trim()}*`);
+    }
+    rows.forEach((row, rIdx) => {
+      lines.push(`- **Row ${rIdx + 1}**`);
+      row.forEach((cell, cIdx) => {
+        const meta: string[] = [];
+        if (cell.header) meta.push("header");
+        if ((cell.rowSpan ?? 1) > 1) meta.push(`rowSpan=${cell.rowSpan}`);
+        if ((cell.colSpan ?? 1) > 1) meta.push(`colSpan=${cell.colSpan}`);
+        const suffix = meta.length ? ` (${meta.join(", ")})` : "";
+        const cellBody = renderBlocks(cell.children)
+          .split("\n")
+          .map((line, i) => (i === 0 ? line : line ? "    " + line : ""))
+          .join("\n");
+        lines.push(`  - **Cell ${cIdx + 1}${suffix}:** ${cellBody}`);
+      });
+    });
+    return lines.join("\n");
+  }
+
+  function renderBlock(block: Readonly<Block>): string {
+    signal?.throwIfAborted();
+    switch (block.type) {
+      case "heading": {
+        const text = renderInline(block.children, block.id)
+          .replace(/\r?\n/gu, " ")
+          .replace(/^ +| +$/gu, "");
+        return `${"#".repeat(block.level)} ${text}`;
+      }
+      case "paragraph":
+        return renderInline(block.children, block.id).replace(/^ +| +$/gu, "");
+      case "code":
+        return renderFencedBlock(block.value, block.language);
+      case "equation":
+        return renderMathBlock(block.math, block.id);
+      case "horizontal-rule":
+        return "---";
+      case "blockquote":
+        return renderBlocks(block.children)
+          .split("\n")
+          .map((line) => (line ? `> ${line}` : ">"))
+          .join("\n");
+      case "list":
+        return block.items
+          .map((item, index) => {
+            const marker = block.ordered ? `${block.start + index}. ` : "- ";
+            const body = renderBlocks(item);
+            const lines = body.split("\n");
+            const indent = " ".repeat(marker.length);
+            return (
+              marker +
+              (lines[0] ?? "") +
+              lines
+                .slice(1)
+                .map((line) => "\n" + (line ? indent + line : ""))
+                .join("")
+            );
+          })
+          .join("\n");
+      case "table": {
+        if (!isSimpleGfmTable(block.rows)) {
+          return renderComplexTable(block.rows, block.caption, block.id);
+        }
+        const gfmRows = block.rows.map(
+          (row) =>
+            "| " +
+            row
+              .map((cell) => {
+                const para = cell.children[0];
+                const content =
+                  para && para.type === "paragraph"
+                    ? renderInline(para.children, block.id, true)
+                    : "";
+                return content.replace(/^ +| +$/gu, "");
+              })
+              .join(" | ") +
+            " |",
+        );
+        gfmRows.splice(
+          1,
+          0,
+          "| " + (block.rows[0]?.map(() => "---").join(" | ") ?? "") + " |",
+        );
+        if (block.caption?.length) {
+          return (
+            `*${renderInline(block.caption, block.id).trim()}*\n\n` +
+            gfmRows.join("\n")
+          );
+        }
+        return gfmRows.join("\n");
+      }
+      case "image": {
+        warn(
+          "markdown-asset-not-packaged",
+          "Binary image asset is not packaged in standalone Markdown export; placeholder emitted.",
+          block.id,
+        );
+        const label = block.alt
+          ? `Image: ${escapeText(block.alt)}`
+          : `Image asset ${escapeText(block.assetId)}`;
+        const caption = block.caption?.length
+          ? `\n\n*${renderInline(block.caption, block.id).trim()}*`
+          : "";
+        return `> *[${label}]*${caption}`;
+      }
+      case "figure": {
+        const inner = renderBlocks(block.children);
+        const caption = block.caption?.length
+          ? `\n\n*${renderInline(block.caption, block.id).trim()}*`
+          : "";
+        return inner + caption;
+      }
+      case "conversation-message": {
+        const role = ROLE_LABELS[block.role];
+        const ts = block.sourceTimestamp
+          ? ` (\`${block.sourceTimestamp.replaceAll("`", "'")}\`)`
+          : "";
+        const heading = `<!-- Generated speaker label -->\n## ${role}${ts}`;
+        const body = renderBlocks(block.children);
+        return body ? `${heading}\n\n${body}` : heading;
+      }
+      case "widget": {
+        warn(
+          "markdown-widget-fallback",
+          "Interactive widget rendered using accessible text fallback.",
+          block.id,
+        );
+        const body = renderBlocks(block.children);
+        return body || "> *[Unsupported widget]*";
+      }
+      case "unsupported": {
+        warn(
+          "markdown-unsupported-block",
+          "Unsupported block represented as an explicit placeholder.",
+          block.id,
+        );
+        const placeholder = `> *[Unsupported content: ${escapeText(block.reason)}]*`;
+        if (block.inertText) {
+          return `${placeholder}\n\n${renderFencedBlock(block.inertText, "text")}`;
+        }
+        return placeholder;
+      }
+    }
+  }
+
+  function renderBlocks(blocks: readonly Readonly<Block>[]): string {
+    return blocks
+      .map((block, index) => {
+        const previous = blocks[index - 1];
+        const needsBoundary =
+          block.type === "list" &&
+          previous?.type === "list" &&
+          previous.ordered === block.ordered;
+        return (needsBoundary ? "<!-- -->\n\n" : "") + renderBlock(block);
+      })
+      .join("\n\n");
+  }
+
+  const sections: string[] = [];
+
+  if (includeMetadataHeader) {
+    const metaLines: string[] = [
+      "<!-- Generated metadata (not part of source content) -->",
+      `# ${escapeText(reader.header.metadata.title)}`,
+      "",
+      `- **Captured:** \`${reader.header.metadata.capturedAt}\``,
+      `- **Coverage:** \`${reader.header.coverage}\``,
+    ];
+    if (
+      reader.header.source.safeUrl &&
+      safeHttpUrl(reader.header.source.safeUrl)
+    ) {
+      metaLines.push(
+        `- **Source:** <${encodeDestination(reader.header.source.safeUrl)}>`,
+      );
+    }
+    if (reader.header.coverage !== "known-complete") {
+      metaLines.push(
+        `- **Notice:** Capture coverage is \`${reader.header.coverage}\` (\`${reader.header.stopReason}\`).`,
+      );
+    }
+    sections.push(metaLines.join("\n"));
+  }
+
+  let previousTopBlock: Readonly<Block> | undefined;
+  for await (const block of reader.blocks()) {
+    signal?.throwIfAborted();
+    const needsBoundary =
+      block.type === "list" &&
+      previousTopBlock?.type === "list" &&
+      previousTopBlock.ordered === block.ordered;
+    sections.push((needsBoundary ? "<!-- -->\n\n" : "") + renderBlock(block));
+    previousTopBlock = block;
+  }
+
+  const markdown = sections.join("\n\n") + "\n";
+  return {
+    markdown,
+    diagnostics,
+    coverage: reader.header.coverage,
+    hasWarnings: diagnostics.some(
+      (d) => d.severity === "warning" || d.severity === "error",
+    ),
+  };
+}
