@@ -40,6 +40,7 @@ export function observeChatGPT(
   source: Document = document,
   signal?: AbortSignal,
   readMessage?: MessageReader,
+  onRegion?: (main: Element, turns: readonly Element[]) => void,
 ): ChatGPTObservation {
   const result: ChatGPTObservation = {
     detection: "unsupported-source",
@@ -152,6 +153,7 @@ export function observeChatGPT(
       if (node.matches(roleSelector)) unscoped = true;
       return !node.matches(controls);
     });
+    onRegion?.(main, turns);
     if (unscoped || !turns.length) {
       issue(
         "conversation-turns",

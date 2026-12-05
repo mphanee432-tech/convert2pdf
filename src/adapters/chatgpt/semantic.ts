@@ -39,6 +39,13 @@ const headings: ReadonlyMap<string, 1 | 2 | 3 | 4 | 5 | 6> = new Map([
 export function captureChatGPTDocument(
   source: Document = document,
   signal?: AbortSignal,
+  traversal?: {
+    onRegion: (main: Element, turns: readonly Element[]) => void;
+    beforeMessage: (
+      message: Element,
+      walk: (parent: Node, visit: (node: Node) => boolean) => void,
+    ) => void;
+  },
 ) {
   const blocks: Block[] = [];
   const documentId = crypto.randomUUID();
@@ -49,6 +56,7 @@ export function captureChatGPTDocument(
     signal,
     (message, metadata, context) => {
       const { walk, count, issue, isControl, isTurnAction } = context;
+      traversal?.beforeMessage(message, walk);
 
       function attributes(element: Element) {
         const lang = count(
@@ -233,13 +241,25 @@ export function captureChatGPTDocument(
             node instanceof Element &&
             (opaque(node) ||
               headings.has(node.localName) ||
+              (traversal && node.matches("details, summary")) ||
               node.matches(
                 "p, pre, ol, ul, table, blockquote, hr, div, section, article",
               ))
           ) {
             flush();
-            if (!opaque(node) && node.matches("div, section, article"))
+            if (
+              !opaque(node) &&
+              (node.matches("div, section, article") ||
+                (traversal && node.matches("details[open], summary")))
+            )
               children.push(...body(node));
+            else if (traversal && node.matches("details"))
+              children.push(
+                unsupported(
+                  node,
+                  "Collapsed details could not be safely expanded.",
+                ),
+              );
             else children.push(block(node));
           } else pending.push(...inline(node, parent, []));
         });
@@ -487,6 +507,7 @@ export function captureChatGPTDocument(
         children,
       });
     },
+    traversal?.onRegion,
   );
 
   function failed(code?: string, message?: string) {
