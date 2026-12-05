@@ -109,6 +109,15 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
     targetTabId: z.number().int().nonnegative(),
     scope: z.enum(["entire", "main", "selection", "messages"]),
     sourceUrl: safeUrl,
+    adapter: z.enum(["chatgpt"]).optional(),
+    selectedMessageIndices: z
+      .array(z.number().int().positive())
+      .max(500)
+      .optional(),
+  }),
+  z.strictObject({
+    type: z.literal("capture:status"),
+    sessionId: idToken.optional(),
   }),
   z.strictObject({
     type: z.literal("capture:chunk"),
@@ -130,6 +139,8 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
       .base64()
       .min(4)
       .max(128 * 1024),
+    partIndex: z.number().int().min(0).max(64).optional(),
+    totalParts: z.number().int().min(1).max(64).optional(),
   }),
   z.strictObject({
     type: z.literal("document:read"),
@@ -216,6 +227,7 @@ export type ExtensionMessageType = ExtensionMessage["type"];
 
 const ALLOWED_ROLES: Record<ExtensionMessageType, ReadonlySet<SenderRole>> = {
   "capture:start": new Set(["extension-ui"]),
+  "capture:status": new Set(["extension-ui"]),
   "capture:cancel": new Set(["extension-ui"]),
   "export:request": new Set(["extension-ui"]),
   "session:end": new Set(["extension-ui"]),
@@ -394,6 +406,17 @@ export function validateExtensionMessage(
       code: "unauthorized-sender-role",
       message: `Sender role ${sender.role} is not authorized for ${msg.type}.`,
     };
+  }
+
+  if (msg.type === "capture:status") {
+    if (msg.sessionId !== undefined && msg.sessionId !== expected.sessionId) {
+      return {
+        ok: false,
+        code: "session-mismatch",
+        message: "Message sessionId does not match expected active session.",
+      };
+    }
+    return { ok: true, message: msg };
   }
 
   if (msg.sessionId !== expected.sessionId) {

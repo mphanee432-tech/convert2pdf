@@ -11,7 +11,21 @@ import type {
   ExpectedJobContext,
   TrustedSenderContext,
 } from "../../application";
+import type { AssetReference } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
+
+const MAX_ASSET_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_ASSET_BYTES = 25 * 1024 * 1024;
+
+type PendingAssetTransfer = {
+  sessionId: string;
+  documentId: string;
+  ref: AssetReference;
+  totalParts: number;
+  nextPart: number;
+  parts: Uint8Array[];
+  receivedBytes: number;
+};
 import {
   NativeDocumentStore,
   openPersistentDocumentReader,
@@ -61,12 +75,33 @@ export function registerFoundation(): void {
   const ownerId = browser.runtime.id;
   let active:
     { sessionId: string; tabId: number; documentId: string } | undefined;
+  let lastFailure:
+    { sessionId: string; code: string; message: string } | undefined;
   let recovery: Promise<void> | undefined;
   let queue = Promise.resolve();
   let pendingMessages = 0;
+  const pendingAssets = new Map<string, PendingAssetTransfer>();
+  const sessionAssetBytes = new Map<string, number>();
+
+  function clearSessionTransfers(sessionId: string) {
+    for (const [key, entry] of pendingAssets) {
+      if (entry.sessionId === sessionId) pendingAssets.delete(key);
+    }
+    sessionAssetBytes.delete(sessionId);
+  }
+
+  function hasPendingAssets(sessionId: string): boolean {
+    for (const entry of pendingAssets.values()) {
+      if (entry.sessionId === sessionId) return true;
+    }
+    return false;
+  }
 
   async function sweep() {
     const outcome = await lifecycle.sweepExpiredSessions();
+    for (const sweptId of outcome.sweptSessionIds) {
+      clearSessionTransfers(sweptId);
+    }
     if (active && outcome.sweptSessionIds.includes(active.sessionId))
       active = undefined;
   }
@@ -143,7 +178,77 @@ export function registerFoundation(): void {
       ownerId,
       reason,
     });
-    if (outcome.cleanup.ok) active = undefined;
+    if (outcome.cleanup.ok) {
+      clearSessionTransfers(sessionId);
+      lastFailure = {
+        sessionId,
+        code: reason,
+        message:
+          reason === "source-closed"
+            ? "Source tab closed during capture."
+            : "Source tab navigated away during capture.",
+      };
+      active = undefined;
+    }
+  }
+
+  async function launchChatGPTCapture(params: {
+    tabId: number;
+    sessionId: string;
+    jobId: string;
+    documentId: string;
+    scope: "entire" | "main" | "selection" | "messages";
+    selectedMessageIndices?: number[];
+  }) {
+    try {
+      await browser.scripting.executeScript({
+        target: { tabId: params.tabId, frameIds: [0] },
+        world: "ISOLATED",
+        func: (job: {
+          sessionId: string;
+          jobId: string;
+          documentId: string;
+          scope: "entire" | "main" | "selection" | "messages";
+          selectedMessageIndices?: number[];
+        }) => {
+          (globalThis as Record<string, unknown>).__gptToPdfJob = job;
+        },
+        args: [
+          {
+            sessionId: params.sessionId,
+            jobId: params.jobId,
+            documentId: params.documentId,
+            scope: params.scope,
+            ...(params.selectedMessageIndices
+              ? { selectedMessageIndices: params.selectedMessageIndices }
+              : {}),
+          },
+        ],
+      });
+      await browser.scripting.executeScript({
+        target: { tabId: params.tabId, frameIds: [0] },
+        world: "ISOLATED",
+        files: ["/chatgpt-capture.js"],
+      });
+    } catch {
+      runEvent(async () => {
+        if (active?.sessionId !== params.sessionId) return;
+        const cleanup = await lifecycle.cleanupSession({
+          sessionId: params.sessionId,
+          ownerId,
+          jobId: params.jobId,
+          terminalJobState: "failed",
+        });
+        if (cleanup.ok) {
+          lastFailure = {
+            sessionId: params.sessionId,
+            code: "injection-failed",
+            message: "Active tab cannot be captured.",
+          };
+          active = undefined;
+        }
+      });
+    }
   }
 
   async function dispatch(raw: unknown, sender: TrustedSenderContext) {
@@ -153,6 +258,81 @@ export function registerFoundation(): void {
     const request = parsed.data;
     if (!isAllowedMessageSender(request.type, sender.role))
       return rejected("unauthorized-sender-role");
+    if (request.type === "capture:status") {
+      await sweep();
+      if (active) {
+        const current = await store.getSessionJob(active.sessionId, ownerId);
+        if (current) {
+          return {
+            ...accepted,
+            status: "active" as const,
+            sessionId: current.session.sessionId,
+            jobId: current.job.jobId,
+            documentId: current.job.documentId,
+            captureState: current.job.captureState,
+            scope: current.job.source?.scope,
+          };
+        }
+      }
+      const targetId = request.sessionId;
+      let finalized:
+        | {
+            session: { sessionId: string; updatedAt: number };
+            job: {
+              jobId: string;
+              documentId: string;
+              captureState: string;
+              source?: { scope: "entire" | "main" | "selection" | "messages" };
+            };
+          }
+        | undefined;
+      if (targetId) {
+        const found = await store.getSessionJob(targetId, ownerId);
+        if (
+          found &&
+          found.session.state === "active" &&
+          (found.job.captureState === "ready" ||
+            found.job.captureState === "incomplete")
+        ) {
+          finalized = found;
+        }
+      } else {
+        for await (const session of store.ownedSessions(ownerId)) {
+          if (session.state !== "active") continue;
+          const found = await store.getSessionJob(session.sessionId, ownerId);
+          if (
+            found &&
+            (found.job.captureState === "ready" ||
+              found.job.captureState === "incomplete") &&
+            (!finalized ||
+              found.session.updatedAt > finalized.session.updatedAt)
+          ) {
+            finalized = found;
+          }
+        }
+      }
+      if (finalized) {
+        return {
+          ...accepted,
+          status: "finalized" as const,
+          sessionId: finalized.session.sessionId,
+          jobId: finalized.job.jobId,
+          documentId: finalized.job.documentId,
+          captureState: finalized.job.captureState,
+          scope: finalized.job.source?.scope,
+        };
+      }
+      if (lastFailure && (!targetId || lastFailure.sessionId === targetId)) {
+        return {
+          ...accepted,
+          status: "failed" as const,
+          sessionId: lastFailure.sessionId,
+          code: lastFailure.code,
+          message: lastFailure.message,
+        };
+      }
+      return { ...accepted, status: "idle" as const };
+    }
     const { sessionId } = request;
     if (
       (request.type === "capture:start" || request.type === "document:read") &&
@@ -235,6 +415,19 @@ export function registerFoundation(): void {
         jobId: message.jobId,
         tabId: active.tabId,
       });
+      lastFailure = undefined;
+      if (message.adapter === "chatgpt") {
+        void launchChatGPTCapture({
+          tabId: active.tabId,
+          sessionId,
+          jobId: message.jobId,
+          documentId: message.documentId,
+          scope: message.scope,
+          ...(message.selectedMessageIndices
+            ? { selectedMessageIndices: message.selectedMessageIndices }
+            : {}),
+        });
+      }
       return { ...accepted, sourceDocumentId: source.documentId };
     }
 
@@ -249,16 +442,116 @@ export function registerFoundation(): void {
             ack: await store.appendChunkAtomic({ ...message, ...context }),
           };
         case "capture:asset": {
+          if (message.ref.bytes > MAX_ASSET_BYTES) {
+            return rejected("asset-size-limit");
+          }
+          const hasPart = message.partIndex !== undefined;
+          const hasTotal = message.totalParts !== undefined;
+          if (hasPart !== hasTotal) {
+            return rejected("invalid-asset-segment");
+          }
+          const partIndex = message.partIndex ?? 0;
+          const totalParts = message.totalParts ?? 1;
+          if (partIndex >= totalParts) {
+            return rejected("invalid-asset-segment");
+          }
+
           const bytes = Uint8Array.from(atob(message.base64), (character) =>
             character.charCodeAt(0),
           );
-          const blob = new Blob([bytes], { type: message.ref.mime });
-          return {
-            ...accepted,
-            asset: await store.storeAsset({ ...message, ...context, blob }),
-          };
+          const currentTotal = sessionAssetBytes.get(sessionId) ?? 0;
+
+          if (totalParts === 1) {
+            if (currentTotal + bytes.length > MAX_TOTAL_ASSET_BYTES) {
+              return rejected("asset-size-limit");
+            }
+            const blob = new Blob([bytes], { type: message.ref.mime });
+            const asset = await store.storeAsset({
+              ...message,
+              ...context,
+              blob,
+            });
+            sessionAssetBytes.set(sessionId, currentTotal + blob.size);
+            return { ...accepted, asset };
+          }
+
+          const key = `${sessionId}:${message.documentId}:${message.ref.id}`;
+          const existing = pendingAssets.get(key);
+          if (partIndex === 0) {
+            if (existing) {
+              return rejected("duplicate-asset-segment");
+            }
+            if (currentTotal + message.ref.bytes > MAX_TOTAL_ASSET_BYTES) {
+              return rejected("asset-size-limit");
+            }
+            if (bytes.length > message.ref.bytes) {
+              return rejected("asset-integrity-mismatch");
+            }
+            pendingAssets.set(key, {
+              sessionId,
+              documentId: message.documentId,
+              ref: message.ref,
+              totalParts,
+              nextPart: 1,
+              parts: [bytes],
+              receivedBytes: bytes.length,
+            });
+            return { ...accepted, staged: true, partIndex };
+          }
+
+          if (!existing) {
+            return rejected("missing-asset-segment");
+          }
+          if (partIndex < existing.nextPart) {
+            return rejected("duplicate-asset-segment");
+          }
+          if (partIndex > existing.nextPart) {
+            return rejected("out-of-order-sequence");
+          }
+          if (
+            existing.totalParts !== totalParts ||
+            existing.ref.bytes !== message.ref.bytes ||
+            existing.ref.mime !== message.ref.mime ||
+            existing.ref.sha256 !== message.ref.sha256
+          ) {
+            pendingAssets.delete(key);
+            return rejected("asset-integrity-mismatch");
+          }
+          if (
+            existing.receivedBytes + bytes.length > existing.ref.bytes ||
+            existing.receivedBytes + bytes.length > MAX_ASSET_BYTES
+          ) {
+            pendingAssets.delete(key);
+            return rejected("asset-size-limit");
+          }
+
+          existing.parts.push(bytes);
+          existing.nextPart += 1;
+          existing.receivedBytes += bytes.length;
+
+          if (partIndex < totalParts - 1) {
+            return { ...accepted, staged: true, partIndex };
+          }
+
+          pendingAssets.delete(key);
+          if (existing.receivedBytes !== existing.ref.bytes) {
+            return rejected("asset-integrity-mismatch");
+          }
+          const blob = new Blob(existing.parts as BlobPart[], {
+            type: existing.ref.mime,
+          });
+          const asset = await store.storeAsset({
+            ...message,
+            ...context,
+            blob,
+          });
+          sessionAssetBytes.set(sessionId, currentTotal + blob.size);
+          return { ...accepted, asset };
         }
         case "capture:complete": {
+          if (hasPendingAssets(sessionId)) {
+            return rejected("incomplete-asset-transfer");
+          }
           if (
             message.header.source.scope !== record?.job.source?.scope ||
             (message.header.source.safeUrl &&
@@ -278,6 +571,7 @@ export function registerFoundation(): void {
               message.header.coverage === "incomplete" ? "incomplete" : "ready",
           });
           lifecycle.releaseCaptureLock(tabId, sessionId);
+          clearSessionTransfers(sessionId);
           active = undefined;
           return { ...accepted, header, restoration: message.restoration };
         }
@@ -297,6 +591,16 @@ export function registerFoundation(): void {
               message.type === "capture:fail" ? "failed" : "cancelled",
           });
           if (!cleanup.ok) return rejected(cleanup.status);
+          clearSessionTransfers(sessionId);
+          if (message.type === "capture:fail") {
+            lastFailure = {
+              sessionId,
+              code: message.code,
+              message: message.message,
+            };
+          } else if (lastFailure?.sessionId === sessionId) {
+            lastFailure = undefined;
+          }
           if (active?.sessionId === sessionId) active = undefined;
           return accepted;
         }

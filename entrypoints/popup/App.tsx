@@ -1,40 +1,208 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
+import type { CaptureScope } from "../../src/document";
 import {
-  buildTextSelectionSnapshot,
-  selectConversationScope,
-} from "../../src/adapters/chatgpt/selection";
-import { createDocumentReader } from "../../src/document";
-import type {
-  CaptureScope,
-  CoverageStatus,
-  Diagnostic,
-  DocumentSnapshot,
-} from "../../src/document";
-import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
-import { requestLocalMarkdownDownload } from "../../src/exporters/markdown/download";
+  packageMarkdownZip,
+  serializeDocumentToMarkdown,
+} from "../../src/exporters/markdown";
+import {
+  requestLocalMarkdownDownload,
+  requestLocalZipDownload,
+} from "../../src/exporters/markdown/download";
+import {
+  NativeDocumentStore,
+  openPersistentDocumentReader,
+} from "../../src/infrastructure/storage";
 import { captureActiveFixture } from "../../src/poc-01/capture";
 import { requestMarkdownDownload } from "../../src/poc-01/download";
 import { toMarkdown } from "../../src/poc-01/markdown";
-
+import { safeHttpUrl } from "../../src/poc-01/udm";
 import { openConversationCapture } from "../../src/poc-02-03/chrome-source";
 
-type InjectedCapturePayload = {
-  snapshot: DocumentSnapshot | null;
-  coverage: CoverageStatus;
-  reason: string;
-  diagnostics: Diagnostic[];
-  assetCount: number;
+type SwStatusResponse =
+  | {
+      ok: true;
+      status: "active";
+      sessionId: string;
+      jobId: string;
+      documentId: string;
+      captureState: string;
+      scope?: CaptureScope;
+    }
+  | {
+      ok: true;
+      status: "finalized";
+      sessionId: string;
+      jobId: string;
+      documentId: string;
+      captureState: string;
+      scope?: CaptureScope;
+    }
+  | {
+      ok: true;
+      status: "failed";
+      sessionId: string;
+      code: string;
+      message: string;
+    }
+  | { ok: true; status: "idle" }
+  | { ok: false; code: string };
+
+type ActiveJobRef = {
+  sessionId: string;
+  jobId: string;
+  documentId: string;
 };
+
+async function sendSw<T>(message: Record<string, unknown>): Promise<T> {
+  return (await browser.runtime.sendMessage(message)) as T;
+}
 
 export default function App() {
   const busy = useRef(false);
-  const controller = useRef<AbortController | null>(null);
+  const pollTimer = useRef<number | null>(null);
+  const mounted = useRef(true);
+  const autoDownloadSession = useRef<string | null>(null);
   const [running, setRunning] = useState(false);
   const [status, setStatus] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   const [scope, setScope] = useState<CaptureScope>("entire");
   const [messageFilter, setMessageFilter] = useState("");
+  const [activeJob, setActiveJob] = useState<ActiveJobRef | null>(null);
+  const [readyJob, setReadyJob] = useState<ActiveJobRef | null>(null);
+
+  function stopPolling() {
+    if (pollTimer.current !== null) {
+      window.clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+  }
+
+  async function downloadFromIndexedDb(job: ActiveJobRef) {
+    const store = new NativeDocumentStore();
+    await store.open();
+    try {
+      const reader = await openPersistentDocumentReader(store, {
+        sessionId: job.sessionId,
+        ownerId: browser.runtime.id,
+        documentId: job.documentId,
+      });
+      const exported = await serializeDocumentToMarkdown(reader, {
+        assetMode: "local-files",
+      });
+      const hasLocalAssets = exported.assets.length > 0;
+      const dl = hasLocalAssets
+        ? requestLocalZipDownload(
+            (
+              await packageMarkdownZip(reader, exported, {
+                title: reader.header.metadata.title,
+              })
+            ).blob,
+            reader.header.metadata.title,
+          )
+        : requestLocalMarkdownDownload(
+            exported.markdown,
+            reader.header.metadata.title,
+          );
+      if (!dl.ok) {
+        if (mounted.current) {
+          setStatus(
+            hasLocalAssets
+              ? "ZIP download could not be started."
+              : "Markdown download could not be started.",
+          );
+        }
+        return;
+      }
+      const notes = [
+        ...new Set(exported.diagnostics.map(({ message }) => message)),
+      ];
+      if (!mounted.current) return;
+      setWarnings(notes);
+      setStatus(
+        reader.header.coverage === "incomplete" || notes.length > 0
+          ? `${hasLocalAssets ? "ZIP" : "Markdown"} download requested (${dl.filename}) with warnings (${reader.header.coverage}).`
+          : `${hasLocalAssets ? "ZIP" : "Markdown"} download requested (${dl.filename}).`,
+      );
+    } finally {
+      store.close();
+    }
+  }
+
+  async function refreshStatus(sessionId?: string) {
+    try {
+      const res = await sendSw<SwStatusResponse>({
+        type: "capture:status",
+        ...(sessionId ? { sessionId } : {}),
+      });
+      if (!mounted.current || !res?.ok) return;
+
+      if (res.status === "active") {
+        setActiveJob({
+          sessionId: res.sessionId,
+          jobId: res.jobId,
+          documentId: res.documentId,
+        });
+        setReadyJob(null);
+        setRunning(true);
+        setStatus("Capturing ChatGPT conversation…");
+        stopPolling();
+        pollTimer.current = window.setTimeout(() => {
+          void refreshStatus(res.sessionId);
+        }, 120);
+        return;
+      }
+
+      stopPolling();
+      setActiveJob(null);
+      setRunning(false);
+      busy.current = false;
+
+      if (res.status === "finalized") {
+        const finalized: ActiveJobRef = {
+          sessionId: res.sessionId,
+          jobId: res.jobId,
+          documentId: res.documentId,
+        };
+        setReadyJob(finalized);
+        if (autoDownloadSession.current === res.sessionId) {
+          autoDownloadSession.current = null;
+          await downloadFromIndexedDb(finalized);
+        } else {
+          setStatus(
+            `Capture ready (${res.captureState}). Download Markdown from local session.`,
+          );
+        }
+        return;
+      }
+
+      if (res.status === "failed") {
+        autoDownloadSession.current = null;
+        setReadyJob(null);
+        setWarnings([]);
+        setStatus(res.message);
+        return;
+      }
+
+      autoDownloadSession.current = null;
+      setReadyJob(null);
+    } catch {
+      stopPolling();
+      if (mounted.current) {
+        setRunning(false);
+        busy.current = false;
+      }
+    }
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    void refreshStatus();
+    return () => {
+      mounted.current = false;
+      stopPolling();
+    };
+  }, []);
 
   async function capture() {
     if (busy.current) return;
@@ -70,148 +238,104 @@ export default function App() {
   async function captureChatGPT() {
     if (busy.current) return;
     busy.current = true;
-    const ac = new AbortController();
-    controller.current = ac;
     setRunning(true);
-    setStatus("Capturing ChatGPT conversation…");
+    setStatus("Starting ChatGPT capture…");
     setWarnings([]);
     try {
       const [tab] = await browser.tabs.query({
         active: true,
-        currentWindow: true,
+        lastFocusedWindow: true,
       });
-      if (tab?.id === undefined) {
-        setStatus("No active tab available for capture.");
-        return;
-      }
-
-      if (scope === "selection") {
-        const [sel] = await browser.scripting.executeScript({
-          target: { tabId: tab.id, frameIds: [0] },
-          world: "ISOLATED",
-          func: () => ({
-            title: document.title,
-            text: window.getSelection()?.toString() ?? "",
-            url: location.href,
-          }),
-        });
-        if (ac.signal.aborted) {
-          setStatus("Capture cancelled.");
-          return;
-        }
-        const raw = sel?.result;
-        const built = buildTextSelectionSnapshot({
-          title: raw?.title ?? "Selected text",
-          selectedText: raw?.text ?? "",
-          ...(raw?.url && /^https?:\/\//u.test(raw.url)
-            ? { safeUrl: raw.url }
-            : {}),
-        });
-        if (!built.snapshot) {
-          setWarnings(built.diagnostics.map((d) => d.message));
-          setStatus("No text selected in the active tab.");
-          return;
-        }
-        const reader = createDocumentReader(built.snapshot);
-        const exported = await serializeDocumentToMarkdown(reader, {
-          signal: ac.signal,
-        });
-        const dl = requestLocalMarkdownDownload(
-          exported.markdown,
-          built.snapshot.header.metadata.title,
-        );
-        if (!dl.ok) {
-          setStatus("Markdown download could not be started.");
-          return;
-        }
-        setWarnings(exported.diagnostics.map((d) => d.message));
-        setStatus(`Markdown download requested (${dl.filename}).`);
-        return;
-      }
-
-      await browser.scripting.executeScript({
-        target: { tabId: tab.id, frameIds: [0] },
-        world: "ISOLATED",
-        files: ["/chatgpt-capture.js"],
-      });
-      const [captured] = await browser.scripting.executeScript({
-        target: { tabId: tab.id, frameIds: [0] },
-        world: "ISOLATED",
-        func: async () => {
-          const host = globalThis as Record<string, unknown>;
-          const pending = host.__gptToPdfCapturePromise as
-            Promise<InjectedCapturePayload> | undefined;
-          delete host.__gptToPdfCapturePromise;
-          return pending ? await pending : null;
-        },
-      });
-      if (ac.signal.aborted) {
-        setStatus("Capture cancelled.");
-        return;
-      }
-      const payload = captured?.result as InjectedCapturePayload | null;
-      if (!payload?.snapshot) {
-        setWarnings((payload?.diagnostics ?? []).map((d) => d.message));
+      if (tab?.id === undefined || !tab.url || !safeHttpUrl(tab.url)) {
         setStatus("Open an active ChatGPT conversation tab and try again.");
+        busy.current = false;
+        setRunning(false);
         return;
+      }
+
+      if (readyJob) {
+        await sendSw({
+          type: "session:end",
+          sessionId: readyJob.sessionId,
+          reason: "user-close",
+        });
+        setReadyJob(null);
       }
 
       const indices = messageFilter
         .split(",")
         .map((part) => Number(part.trim()))
         .filter((n) => Number.isInteger(n) && n > 0);
-      const scoped = selectConversationScope(payload.snapshot, {
+
+      const sessionId = crypto.randomUUID();
+      const jobId = crypto.randomUUID();
+      const documentId = crypto.randomUUID();
+
+      const started = await sendSw<{ ok: boolean; code?: string }>({
+        type: "capture:start",
+        sessionId,
+        jobId,
+        documentId,
+        targetTabId: tab.id,
         scope,
+        sourceUrl: tab.url,
+        adapter: "chatgpt",
         ...(scope === "messages" ? { selectedMessageIndices: indices } : {}),
       });
-      if (!scoped.snapshot) {
-        setWarnings(scoped.diagnostics.map((d) => d.message));
-        setStatus("No messages matched the selected filter.");
+
+      if (!started?.ok) {
+        setStatus(
+          started?.code === "capture-already-active"
+            ? "A capture is already running."
+            : "ChatGPT capture could not access the active tab.",
+        );
+        busy.current = false;
+        setRunning(false);
         return;
       }
 
-      const reader = createDocumentReader(scoped.snapshot);
-      const exported = await serializeDocumentToMarkdown(reader, {
-        signal: ac.signal,
-        assetMode: "placeholder",
-      });
-      const dl = requestLocalMarkdownDownload(
-        exported.markdown,
-        scoped.snapshot.header.metadata.title,
-      );
-      if (!dl.ok) {
-        setStatus("Markdown download could not be started.");
-        return;
-      }
-      const notes = [
-        ...new Set(exported.diagnostics.map(({ message }) => message)),
-      ];
-      if (payload.assetCount > 0) {
-        notes.push(
-          "Local binary assets were captured; ZIP packaging awaits approved ZIP library integration.",
-        );
-      }
-      setWarnings(notes);
-      setStatus(
-        scoped.snapshot.header.coverage === "incomplete" || notes.length > 0
-          ? `Markdown download requested (${dl.filename}) with warnings (${scoped.snapshot.header.coverage}).`
-          : `Markdown download requested (${dl.filename}).`,
-      );
+      autoDownloadSession.current = sessionId;
+      setActiveJob({ sessionId, jobId, documentId });
+      setStatus("Capturing ChatGPT conversation…");
+      stopPolling();
+      pollTimer.current = window.setTimeout(() => {
+        void refreshStatus(sessionId);
+      }, 100);
     } catch {
-      setStatus(
-        ac.signal.aborted
-          ? "Capture cancelled."
-          : "ChatGPT capture could not access the active tab.",
-      );
-    } finally {
-      controller.current = null;
+      setStatus("ChatGPT capture could not access the active tab.");
       busy.current = false;
       setRunning(false);
     }
   }
 
-  function cancelActive() {
-    controller.current?.abort();
+  async function cancelActive() {
+    if (!activeJob) return;
+    autoDownloadSession.current = null;
+    stopPolling();
+    await sendSw({
+      type: "capture:cancel",
+      sessionId: activeJob.sessionId,
+      jobId: activeJob.jobId,
+      reason: "user-cancelled",
+    });
+    setActiveJob(null);
+    setReadyJob(null);
+    setRunning(false);
+    busy.current = false;
+    setWarnings([]);
+    setStatus("Capture cancelled.");
+  }
+
+  async function clearSession() {
+    if (!readyJob) return;
+    await sendSw({
+      type: "session:end",
+      sessionId: readyJob.sessionId,
+      reason: "user-close",
+    });
+    setReadyJob(null);
+    setWarnings([]);
+    setStatus("Local capture session cleared.");
   }
 
   return (
@@ -263,17 +387,30 @@ export default function App() {
         <button type="button" disabled={running} onClick={captureChatGPT}>
           Export ChatGPT to Markdown
         </button>
-        {running && (
-          <button type="button" onClick={cancelActive}>
+        {activeJob && (
+          <button type="button" onClick={() => void cancelActive()}>
             Cancel
           </button>
+        )}
+        {readyJob && !activeJob && (
+          <>
+            <button
+              type="button"
+              onClick={() => void downloadFromIndexedDb(readyJob)}
+            >
+              Download Markdown
+            </button>
+            <button type="button" onClick={() => void clearSession()}>
+              Clear session
+            </button>
+          </>
         )}
       </section>
       <p role="status">{status}</p>
       {warnings.length > 0 && (
         <ul aria-label="Export warnings">
-          {warnings.map((message) => (
-            <li key={message}>{message}</li>
+          {warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
           ))}
         </ul>
       )}

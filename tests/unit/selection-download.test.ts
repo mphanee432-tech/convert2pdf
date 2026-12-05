@@ -1,5 +1,9 @@
+import { strFromU8, unzipSync } from "fflate";
 import { expect, test } from "vitest";
-import { verifyRasterMagicBytes } from "../../src/adapters/chatgpt/assets";
+import {
+  ASSET_LIMITS,
+  verifyRasterMagicBytes,
+} from "../../src/adapters/chatgpt/assets";
 import {
   buildSafeMarkdownFilename,
   buildTextSelectionSnapshot,
@@ -7,7 +11,12 @@ import {
 } from "../../src/adapters/chatgpt/selection";
 import { UDM_SCHEMA_VERSION, createDocumentReader } from "../../src/document";
 import type { DocumentSnapshot } from "../../src/document";
-import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
+import {
+  buildSafeZipFilename,
+  isSafeZipEntryPath,
+  packageMarkdownZip,
+  serializeDocumentToMarkdown,
+} from "../../src/exporters/markdown";
 
 test("buildSafeMarkdownFilename rejects traversal, control chars, and Windows reserved names", () => {
   expect(buildSafeMarkdownFilename("My Chat: Part 1?")).toBe(
@@ -16,6 +25,11 @@ test("buildSafeMarkdownFilename rejects traversal, control chars, and Windows re
   expect(buildSafeMarkdownFilename("../../CON")).toBe("chatgpt-export.md");
   expect(buildSafeMarkdownFilename("NUL")).toBe("chatgpt-export.md");
   expect(buildSafeMarkdownFilename("   ")).toBe("chatgpt-export.md");
+});
+
+test("ASSET_LIMITS enforces 5 MiB per asset and 25 MiB total asset bounds", () => {
+  expect(ASSET_LIMITS.maxAssetBytes).toBe(5 * 1024 * 1024);
+  expect(ASSET_LIMITS.maxTotalBytes).toBe(25 * 1024 * 1024);
 });
 
 test("verifyRasterMagicBytes validates PNG, JPEG, WebP, BMP, AVIF and rejects spoofed text", () => {
@@ -121,4 +135,94 @@ test("selectConversationScope filters messages accurately, prunes unreferenced a
   );
   expect(exported.markdown).toContain("Exact\u00a0Cafe\u0301");
   expect(exported.markdown).toContain("Second paragraph");
+});
+
+test("packageMarkdownZip preserves exact binary bytes, deduplicates repeated images, enforces safe paths, and honors AbortSignal", async () => {
+  expect(buildSafeZipFilename("Chat: Part 1")).toBe("Chat-Part-1.zip");
+  expect(isSafeZipEntryPath("assets/img-1.png")).toBe(true);
+  expect(isSafeZipEntryPath("../evil.png")).toBe(false);
+  expect(isSafeZipEntryPath("/abs.png")).toBe(false);
+  expect(isSafeZipEntryPath("assets\\win.png")).toBe(false);
+  expect(isSafeZipEntryPath("assets/CON.png")).toBe(false);
+
+  // Deterministic 128 KiB PNG payload (>90 KiB single-IPC boundary).
+  const payload = new Uint8Array(128 * 1024);
+  payload.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  for (let i = 8; i < payload.length; i++) payload[i] = (i * 31) & 0xff;
+  const blob = new Blob([payload], { type: "image/png" });
+
+  const snapshot: DocumentSnapshot = {
+    header: {
+      schemaVersion: UDM_SCHEMA_VERSION,
+      id: "223e4567-e89b-42d3-a456-426614174600",
+      metadata: {
+        title: "ZIP Export Test",
+        capturedAt: "2026-12-05T12:00:00.000Z",
+      },
+      source: { adapterId: "chatgpt", scope: "entire" },
+      coverage: "known-complete",
+      stopReason: "edges",
+    },
+    blocks: [
+      {
+        id: "m1",
+        provenance: { sourceOrder: 0, sourceId: "msg-1" },
+        type: "conversation-message",
+        role: "assistant",
+        children: [
+          {
+            id: "m1-img-a",
+            provenance: { sourceOrder: 1 },
+            type: "image",
+            assetId: "asset-1",
+            alt: "First occurrence",
+          },
+          {
+            id: "m1-img-b",
+            provenance: { sourceOrder: 2 },
+            type: "image",
+            assetId: "asset-1",
+            alt: "Second occurrence",
+          },
+        ],
+      },
+    ],
+    assets: [
+      {
+        id: "asset-1",
+        kind: "raster",
+        mime: "image/png",
+        bytes: payload.byteLength,
+      },
+    ],
+    diagnostics: [],
+  };
+
+  const reader = createDocumentReader(snapshot, new Map([["asset-1", blob]]));
+  const exported = await serializeDocumentToMarkdown(reader, {
+    assetMode: "local-files",
+  });
+  expect(exported.assets).toHaveLength(1);
+  const relPath = exported.assets[0]!.relativePath;
+  expect(exported.markdown).toContain(`![First occurrence](<${relPath}>)`);
+  expect(exported.markdown).toContain(`![Second occurrence](<${relPath}>)`);
+
+  const packaged = await packageMarkdownZip(reader, exported);
+  expect(packaged.filename).toBe("ZIP-Export-Test.zip");
+  expect(packaged.entryPaths).toEqual(["ZIP-Export-Test.md", relPath]);
+
+  // Verify archive validity and byte-for-byte fidelity (test-only unzipSync).
+  const unpacked = unzipSync(new Uint8Array(await packaged.blob.arrayBuffer()));
+  expect(Object.keys(unpacked).sort()).toEqual(
+    ["ZIP-Export-Test.md", relPath].sort(),
+  );
+  expect(strFromU8(unpacked["ZIP-Export-Test.md"]!)).toBe(exported.markdown);
+  expect(Buffer.compare(unpacked[relPath]!, payload)).toBe(0);
+
+  // Pre-aborted AbortSignal rejects cleanly.
+  const ac = new AbortController();
+  ac.abort();
+  await expect(
+    packageMarkdownZip(reader, exported, { signal: ac.signal }),
+  ).rejects.toThrow(/aborted/iu);
 });
