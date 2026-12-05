@@ -99,7 +99,10 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
           },
           "data-limit": {
             code: "data-limit",
-            message: "Capture stopped: conversation exceeded bounded limits.",
+            message:
+              res.diagnostics.find(({ code }) => code === "static-limit")
+                ?.message ??
+              "Capture stopped: conversation exceeded bounded limits.",
           },
           "time-limit": {
             code: "time-limit",

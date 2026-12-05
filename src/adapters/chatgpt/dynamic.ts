@@ -332,8 +332,10 @@ export async function captureDynamicChatGPT(
       }
       const now = performance.now();
       if (now >= deadline) throw new CaptureStop("time-limit");
-      if (result.diagnostics.some(({ code }) => code === "static-limit"))
+      if (result.diagnostics.some(({ code }) => code === "static-limit")) {
+        for (const item of result.diagnostics) warn(item.code, item.message);
         throw new CaptureStop("data-limit");
+      }
       const streaming = result.diagnostics.some(
         ({ code }) => code === "streaming",
       );

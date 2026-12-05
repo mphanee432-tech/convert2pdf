@@ -95,12 +95,25 @@ export function observeChatGPT(
     '[data-testid="bad-response-turn-action-button"]',
     streamSelector,
   ].join(",");
-  const limit = new Error("static-limit");
+  class LimitExceededError extends Error {
+    constructor(
+      readonly metric: "nodes" | "depth" | "characters" | "turns",
+      readonly measured: number,
+      readonly max: number,
+      readonly stage: string,
+    ) {
+      super(
+        `Static observation exceeded ${metric} limit (${measured} > ${max}) during ${stage}.`,
+      );
+    }
+  }
+  let stage = "region-discovery";
   let nodes = 0;
   let characters = 0;
   function count(value: string | null) {
     characters += value?.length ?? 0;
-    if (characters > 120_000) throw limit;
+    if (characters > 120_000)
+      throw new LimitExceededError("characters", characters, 120_000, stage);
     return value ?? undefined;
   }
 
@@ -115,12 +128,26 @@ export function observeChatGPT(
     );
   }
 
+  function visibleInTree(element: Element, stopAt?: Element): boolean {
+    let cur: Element | null = element;
+    let hops = 0;
+    while (cur) {
+      signal?.throwIfAborted();
+      if (++hops > 64) return false;
+      if (!visible(cur)) return false;
+      if (cur === stopAt) return true;
+      cur = cur.parentElement;
+    }
+    return !stopAt;
+  }
+
   function walk(parent: Node, visit: (node: Node) => boolean, depth = 0) {
     signal?.throwIfAborted();
-    if (depth > 48) throw limit;
+    if (depth > 48) throw new LimitExceededError("depth", depth, 48, stage);
     for (let node = parent.firstChild; node; node = node.nextSibling) {
       signal?.throwIfAborted();
-      if (++nodes > 20_000) throw limit;
+      if (++nodes > 20_000)
+        throw new LimitExceededError("nodes", nodes, 20_000, stage);
       if (node instanceof Element && !visible(node)) continue;
       if (visit(node) && node.firstChild) walk(node, visit, depth + 1);
     }
@@ -128,15 +155,16 @@ export function observeChatGPT(
 
   result.detection = "ambiguous-markup";
   try {
+    // Locate and validate the conversation region directly without traversing unrelated page chrome.
+    stage = "region-discovery";
+    const candidateMains = source.querySelectorAll(mainSelector);
+    if (candidateMains.length > 64) {
+      throw new LimitExceededError("nodes", candidateMains.length, 64, stage);
+    }
     const mains: Element[] = [];
-    const stopButtons: Element[] = [];
-    walk(source, (node) => {
-      if (node instanceof Element && node.matches(mainSelector))
-        mains.push(node);
-      if (node instanceof Element && node.matches(streamSelector))
-        stopButtons.push(node);
-      return true;
-    });
+    for (const candidate of candidateMains) {
+      if (visibleInTree(candidate)) mains.push(candidate);
+    }
     const main = mains[0];
     if (mains.length !== 1 || !main) {
       issue(
@@ -146,8 +174,12 @@ export function observeChatGPT(
       return result;
     }
 
+    stage = "turn-discovery";
     const turns: Element[] = [];
-    let streaming = stopButtons.some((button) => main.contains(button));
+    const stopCandidate = main.querySelector(streamSelector);
+    let streaming = Boolean(
+      stopCandidate && visibleInTree(stopCandidate, main),
+    );
     let unscoped = false;
     walk(main, (node) => {
       if (!(node instanceof Element)) return false;
@@ -158,7 +190,8 @@ export function observeChatGPT(
           node.getAttribute("data-talvt-turn-state") === "pending"
         )
           streaming = true;
-        if (turns.length === 150) throw limit;
+        if (turns.length === 150)
+          throw new LimitExceededError("turns", 151, 150, stage);
         turns.push(node);
         return false;
       }
@@ -212,17 +245,19 @@ export function observeChatGPT(
     }
 
     function hasVisibleDescendant(root: Element, selector: string): boolean {
-      let found = false;
-      walk(root, (node) => {
-        if (found) return false;
-        if (!(node instanceof Element) || node.matches(controls)) return false;
-        if (node.matches(selector)) {
-          found = true;
-          return false;
+      const matches = root.querySelectorAll(selector);
+      const cap = Math.min(matches.length, 64);
+      for (let i = 0; i < cap; i++) {
+        const candidate = matches[i];
+        if (
+          candidate &&
+          !candidate.matches(controls) &&
+          visibleInTree(candidate, root)
+        ) {
+          return true;
         }
-        return true;
-      });
-      return found;
+      }
+      return false;
     }
 
     function resolveTurnKey(
@@ -234,25 +269,22 @@ export function observeChatGPT(
         count(turn.getAttribute("data-turn-key"))?.trim() ||
         count(turn.getAttribute("data-content-search-turn-key"))?.trim();
       if (direct) return direct;
-      let nestedKey: string | undefined;
-      walk(turn, (node) => {
-        if (nestedKey) return false;
-        if (!(node instanceof Element) || node.matches(controls)) return false;
-        const candidate =
-          count(node.getAttribute("data-turn-key"))?.trim() ||
-          count(node.getAttribute("data-content-search-turn-key"))?.trim();
-        if (candidate) {
-          nestedKey = candidate;
-          return false;
-        }
-        return true;
-      });
-      return nestedKey;
+      const nested = turn.querySelector(
+        "[data-turn-key], [data-content-search-turn-key]",
+      );
+      if (nested && !nested.matches(controls) && visibleInTree(nested, turn)) {
+        return (
+          count(nested.getAttribute("data-turn-key"))?.trim() ||
+          count(nested.getAttribute("data-content-search-turn-key"))?.trim()
+        );
+      }
+      return undefined;
     }
 
     const seenIds = new Set<string>();
     const seenTurns = new Set<string>();
     for (const turn of turns) {
+      stage = "turn-inspection";
       const isLegacyTurn = turn.matches(legacyTurnSelector);
       const turnKey = resolveTurnKey(turn, isLegacyTurn);
       if (
@@ -430,6 +462,7 @@ export function observeChatGPT(
             ? { sourceTimestamp: timestamps[0] }
             : {}),
         };
+        stage = "message-read";
         if (readMessage) {
           readMessage(message, metadata, {
             walk,
@@ -523,11 +556,11 @@ export function observeChatGPT(
     }
     return result;
   } catch (error) {
-    if (error !== limit) throw error;
+    if (!(error instanceof LimitExceededError)) throw error;
     result.messages = [];
     delete result.title;
     result.detection = "ambiguous-markup";
-    issue("static-limit", "Static observation exceeded its resource budget.");
+    issue("static-limit", error.message);
     return result;
   }
 }

@@ -271,3 +271,88 @@ test("M2-BUG-001: dynamic virtualized traversal merges new-layout turns and safe
   expect(outcome.unscopedDetection).toBe("ambiguous-markup");
   expect(outcome.unscopedCodes).toContain("conversation-turns");
 });
+
+test("M2-BUG-002: captures two-message greeting surrounded by >20k-node and >48-deep UI outside main, and reports specific metric/stage on genuine oversized main", async ({
+  page,
+}) => {
+  await mountFixture(page, "");
+
+  const outcome = await page.evaluate(async () => {
+    const stat = await import("https://chatgpt.com/bundle/static.js");
+    const dyn = await import("https://chatgpt.com/bundle/dynamic.js");
+
+    // 1. Surround <main> with >21,000 sidebar nodes AND a 55-level deep non-main shell.
+    const deepOpen = "<div>".repeat(55);
+    const deepClose = "</div>".repeat(55);
+    const heavySidebar = `<section id="sidebar">${"<span>item</span>".repeat(21_500)}${deepOpen}<span>Unrelated deep UI</span>${deepClose}</section>`;
+    document.body.innerHTML = `
+      ${heavySidebar}
+      <main>
+        <div data-virtualized-turn="" data-turn-key="g-1" data-talvt-turn-state="idle">
+          <div data-accepted-prompt-id="greet-u1">
+            <div data-user-message-bubble="" data-user-message-has-prompt="true">
+              <div data-thread-reading-passage=""><p>Hello!</p></div>
+            </div>
+          </div>
+          <div data-final-response="">
+            <div data-response-body="">
+              <div data-dil-response="" data-dil-message-id="greet-a1">
+                <p>Hi there! How can I help you today?</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    `;
+
+    const obs = stat.observeChatGPT(document);
+    const captured = await dyn.captureDynamicChatGPT(document, {
+      allowDetailsExpansion: false,
+      limits: { sampleMs: 30, waitMs: 500, timeMs: 3000, steps: 5 },
+    });
+
+    // 2. Genuine oversized conversation INSIDE <main> stops safely with specific metric + stage diagnostic.
+    document.body.innerHTML = `
+      <main>
+        <div data-virtualized-turn="" data-turn-key="big-1">
+          <div data-accepted-prompt-id="big-u1">
+            <div data-user-message-bubble=""><p>${"x".repeat(120_005)}</p></div>
+          </div>
+        </div>
+      </main>
+    `;
+    const overChars = stat.observeChatGPT(document);
+    const overCharsDyn = await dyn.captureDynamicChatGPT(document, {
+      allowDetailsExpansion: false,
+      limits: { sampleMs: 30, waitMs: 500, timeMs: 3000, steps: 5 },
+    });
+
+    return {
+      detection: obs.detection,
+      ids: obs.messages.map((m) => m.sourceId),
+      dynBlockCount: captured.snapshot?.blocks.length ?? 0,
+      dynJson: JSON.stringify(captured.snapshot),
+      overCharsCode: overChars.diagnostics.at(-1)?.code,
+      overCharsMsg: overChars.diagnostics.at(-1)?.message,
+      overCharsDynReason: overCharsDyn.reason,
+      overCharsDynDiag: overCharsDyn.diagnostics.find(
+        (d) => d.code === "static-limit",
+      )?.message,
+    };
+  });
+
+  expect(outcome.detection).toBe("conversation");
+  expect(outcome.ids).toEqual(["greet-u1", "greet-a1"]);
+  expect(outcome.dynBlockCount).toBe(2);
+  expect(outcome.dynJson).toContain("Hello!");
+  expect(outcome.dynJson).toContain("Hi there! How can I help you today?");
+  expect(outcome.dynJson).not.toContain("Unrelated deep UI");
+  expect(outcome.overCharsCode).toBe("static-limit");
+  expect(outcome.overCharsMsg).toMatch(
+    /characters limit \(\d+ > 120000\) during message-read/u,
+  );
+  expect(outcome.overCharsDynReason).toBe("data-limit");
+  expect(outcome.overCharsDynDiag).toMatch(
+    /characters limit \(\d+ > 120000\) during message-read/u,
+  );
+});

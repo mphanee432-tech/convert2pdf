@@ -631,6 +631,7 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
 <html lang="en">
 <head><meta charset="utf-8" /><title>Virtualized Live Layout Chat</title></head>
 <body>
+  <section aria-label="Unrelated heavy sidebar">${"<span>history</span>".repeat(21_000)}${"<div>".repeat(52)}<span>Deep shell</span>${"</div>".repeat(52)}</section>
   <main>
     <div data-virtualized-turn="" data-turn-key="live-tk-1" data-content-search-turn-key="live-cstk-1" data-talvt-turn-state="idle">
       <div data-accepted-prompt-id="live-u1" data-chatgpt-search-message-ids="live-u1">
