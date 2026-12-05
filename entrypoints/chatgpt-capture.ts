@@ -76,10 +76,63 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         restorationStatus = res.restoration.status;
       }
       if (!res.snapshot) {
-        await fail(
-          "unsupported-page",
-          "No supported ChatGPT conversation found on this page.",
-        );
+        if (res.reason === "cancelled") return;
+        const reasonMap: Record<string, { code: string; message: string }> = {
+          "invalid-source": {
+            code: "unsupported-page",
+            message: "No supported ChatGPT conversation found on this page.",
+          },
+          "missing-identity": {
+            code: "missing-identity",
+            message:
+              "Capture stopped: visible messages are missing stable source identities.",
+          },
+          "ordering-conflict": {
+            code: "ordering-conflict",
+            message:
+              "Capture stopped: message ordering conflict detected during scrolling.",
+          },
+          "window-gap": {
+            code: "window-gap",
+            message:
+              "Capture stopped: a gap occurred while traversing virtualized turns.",
+          },
+          "data-limit": {
+            code: "data-limit",
+            message: "Capture stopped: conversation exceeded bounded limits.",
+          },
+          "time-limit": {
+            code: "time-limit",
+            message: "Capture stopped: traversal exceeded the time limit.",
+          },
+          "step-limit": {
+            code: "step-limit",
+            message: "Capture stopped: traversal exceeded the scroll limit.",
+          },
+          "loading-timeout": {
+            code: "loading-timeout",
+            message: "Capture stopped: page loading did not settle in time.",
+          },
+          "stream-timeout": {
+            code: "stream-timeout",
+            message: "Capture stopped: active response streaming timed out.",
+          },
+          "source-lost": {
+            code: "source-lost",
+            message: "Capture stopped: source conversation changed or closed.",
+          },
+          busy: {
+            code: "busy",
+            message: "A capture is already active for this document.",
+          },
+        };
+        const mapped = reasonMap[res.reason] ?? {
+          code: "capture-failed",
+          message:
+            res.diagnostics[0]?.message ??
+            `Capture failed (${res.reason || "unknown"}).`,
+        };
+        await fail(mapped.code, mapped.message);
         return;
       }
       const scoped = selectConversationScope(res.snapshot, {

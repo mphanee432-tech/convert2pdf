@@ -621,3 +621,86 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   );
   expect(unexpected).toEqual([]);
 });
+
+test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtualized ChatGPT DOM without legacy attributes", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const virtualizedHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Virtualized Live Layout Chat</title></head>
+<body>
+  <main>
+    <div data-virtualized-turn="" data-turn-key="live-tk-1" data-content-search-turn-key="live-cstk-1" data-talvt-turn-state="idle">
+      <div data-accepted-prompt-id="live-u1" data-chatgpt-search-message-ids="live-u1">
+        <div data-content-search-unit-key="live-unit-1">
+          <div data-user-message-bubble="" data-user-message-has-prompt="true">
+            <div data-search-result-target="">
+              <div data-thread-reading-passage="">
+                <p>Explain Euler's identity cleanly.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div data-final-response="" data-chatgpt-search-message-ids="live-a1">
+        <div data-response-body="">
+          <div data-chatgpt-selection-message-id="live-sel-1">
+            <div data-dil-source-message-id="live-src-1">
+              <div data-dil-response="" data-dil-message-id="live-a1">
+                <p>Euler's identity is <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><annotation encoding="application/x-tex">e^{i\\pi} + 1 = 0</annotation></semantics></math></span></span>.</p>
+                <pre><code class="language-py">print("hello")\n</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/m2-bug-001-live") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: virtualizedHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+  const requests = [];
+  context.on("request", (request) => requests.push(request.url()));
+
+  await page.goto("https://chatgpt.com/c/m2-bug-001-live");
+  const helper = await createPopupHelper(context, page, profile);
+  const { evaluate } = await helper.openPopup();
+
+  await evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+  expect(helper.downloads[0].suggestedFilename).toBe(
+    "Virtualized-Live-Layout-Chat.md",
+  );
+  const md = await readFile(path.join(profile, helper.completed[0]), "utf8");
+  expect(md).toContain("## User");
+  expect(md).toContain("Explain Euler's identity cleanly.");
+  expect(md).toContain("## Assistant");
+  expect(md).toContain("e^{i\\pi} + 1 = 0");
+  expect(md).toContain('print("hello")');
+
+  const unexpected = requests.filter(
+    (url) =>
+      !url.startsWith("https://chatgpt.com/c/m2-bug-001-live") &&
+      !url.startsWith(`chrome-extension://${helper.id}/`) &&
+      !url.startsWith(`blob:chrome-extension://${helper.id}/`),
+  );
+  expect(unexpected).toEqual([]);
+});
