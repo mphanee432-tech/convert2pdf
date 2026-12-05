@@ -2,14 +2,17 @@ import type {
   CaptureProgress,
   RestorationReport,
 } from "../../application/job-state";
-import { parseDocumentSnapshot } from "../../document";
-import type {
-  AssetReference,
-  Block,
-  CoverageStatus,
-  Diagnostic,
-  DocumentSnapshot,
+import {
+  parseDocumentSnapshot,
+  type AssetReference,
+  type Block,
+  type CoverageStatus,
+  type Diagnostic,
+  type DocumentHeader,
+  type DocumentSnapshot,
+  type Inline,
 } from "../../document";
+import { sha256HexFromText } from "../../infrastructure/storage/invariants";
 import { captureChatGPTDocument } from "./semantic";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
@@ -22,6 +25,18 @@ const defaults = {
   messages: 150,
   characters: 120_000,
 };
+
+// Provisional experimental total-document budgets for incremental IndexedDB persistence
+// (not validated 1,000-page guarantees; per-window static safeguards remain unchanged).
+export const INCREMENTAL_LIMITS = {
+  sampleMs: 180,
+  waitMs: 6_500,
+  timeMs: 120_000,
+  steps: 300,
+  messages: 2_000,
+  characters: 25 * 1024 * 1024,
+} as const;
+
 type Limits = typeof defaults;
 type Stop =
   | "unproven-edge"
@@ -47,7 +62,12 @@ class CaptureStop extends Error {
   }
 }
 
-type Record = { id: string; block: Block; signature: string };
+type Record = {
+  id: string;
+  block?: Block;
+  contentHash: string;
+  serializedBytes: number;
+};
 
 function merge(ordered: Record[], window: Record[]) {
   if (!ordered.length) return { ordered: window, duplicates: 0 };
@@ -62,13 +82,14 @@ function merge(ordered: Record[], window: Record[]) {
       pending.push(record);
       continue;
     }
-    if (index <= previous || ordered[index]?.signature !== record.signature)
+    if (index <= previous || ordered[index]?.contentHash !== record.contentHash)
       throw new CaptureStop("ordering-conflict");
     const gap = ordered.slice(previous + 1, index);
     if (gap.length && pending.length)
       throw new CaptureStop("ordering-conflict");
     if (previous >= 0 && gap.length) throw new CaptureStop("window-gap");
-    next.push(...gap, ...pending, record);
+    // Preserve already-persisted (released) record entries while advancing order.
+    next.push(...gap, ...pending, ordered[index]!);
     pending = [];
     previous = index;
     duplicates++;
@@ -77,6 +98,44 @@ function merge(ordered: Record[], window: Record[]) {
   const tail = ordered.slice(previous + 1);
   if (tail.length && pending.length) throw new CaptureStop("ordering-conflict");
   return { ordered: [...next, ...tail, ...pending], duplicates };
+}
+
+function collectInlineAssetIds(items: Inline[], target: Set<string>) {
+  for (const item of items) {
+    if (item.type === "inline-image") target.add(item.assetId);
+    else if (item.type === "inline-math" && item.math.fallbackAssetId)
+      target.add(item.math.fallbackAssetId);
+    else if (item.type === "link") collectInlineAssetIds(item.children, target);
+  }
+}
+
+function collectBlockAssetIds(block: Block, target = new Set<string>()) {
+  if (block.type === "image") target.add(block.assetId);
+  else if (block.type === "equation" && block.math.fallbackAssetId)
+    target.add(block.math.fallbackAssetId);
+  else if (block.type === "widget") {
+    if (block.snapshotAssetId) target.add(block.snapshotAssetId);
+    if (block.dataAssetId) target.add(block.dataAssetId);
+    for (const child of block.children) collectBlockAssetIds(child, target);
+  } else if (block.type === "unsupported" && block.fallbackAssetId)
+    target.add(block.fallbackAssetId);
+  else if (block.type === "heading" || block.type === "paragraph")
+    collectInlineAssetIds(block.children, target);
+  else if (block.type === "list") {
+    for (const item of block.items)
+      for (const child of item) collectBlockAssetIds(child, target);
+  } else if (block.type === "table") {
+    for (const row of block.rows)
+      for (const cell of row)
+        for (const child of cell.children) collectBlockAssetIds(child, target);
+  } else if (
+    block.type === "blockquote" ||
+    block.type === "conversation-message" ||
+    block.type === "figure"
+  ) {
+    for (const child of block.children) collectBlockAssetIds(child, target);
+  }
+  return target;
 }
 
 function walkBlocks(blocks: Block[], visit: (block: Block) => void) {
@@ -122,14 +181,23 @@ export async function captureDynamicChatGPT(
     collectAssets?: boolean;
     allowDetailsExpansion?: boolean;
     persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
+    documentId?: string;
+    selectedMessageIndices?: ReadonlySet<number>;
+    onPersistBlock?: (entry: {
+      sequence: number;
+      block: Block;
+      assets: { ref: AssetReference; blob: Blob }[];
+    }) => Promise<void>;
   } = {},
 ) {
-  const limits = { ...defaults, ...options.limits };
-  for (const key of Object.keys(defaults) as (keyof Limits)[]) {
+  const incremental = Boolean(options.onPersistBlock);
+  const baseLimits = incremental ? INCREMENTAL_LIMITS : defaults;
+  const limits = { ...baseLimits, ...options.limits };
+  for (const key of Object.keys(baseLimits) as (keyof Limits)[]) {
     if (
       !Number.isInteger(limits[key]) ||
       limits[key] < 1 ||
-      limits[key] > defaults[key]
+      limits[key] > baseLimits[key]
     )
       throw new RangeError(`Invalid dynamic capture limit: ${key}`);
   }
@@ -139,10 +207,21 @@ export async function captureDynamicChatGPT(
     collectAssets,
     allowDetailsExpansion = true,
     persistAsset,
+    documentId: requestedDocumentId,
+    selectedMessageIndices,
+    onPersistBlock,
   } = options;
   const assetCollector = collectAssets ? new AssetCollector() : undefined;
   let capturedAssets: AssetReference[] = [];
   let capturedBlobs = new Map<string, Blob>();
+  let topEdgeReached = false;
+  let nextPersistIndex = 0;
+  let persistedSequence = 0;
+  let nextSourceOrder = 0;
+  let totalSerializedBytes = 0;
+  let peakRetainedBlocks = 0;
+  let peakRetainedBlobs = 0;
+  const persistedAssetIds = new Set<string>();
   const diagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
     diagnostics.set(code + ":" + message, {
@@ -258,7 +337,13 @@ export async function captureDynamicChatGPT(
     while (true) {
       if (signal?.aborted) throw new CaptureStop("cancelled");
       if (!sameSource()) throw new CaptureStop("source-lost");
-      if (performance.now() >= deadline) throw new CaptureStop("time-limit");
+      if (performance.now() >= deadline) {
+        warn(
+          "dynamic-limit",
+          `Dynamic capture exceeded time limit (${Math.round(performance.now() - start)} ms >= ${limits.timeMs} ms) during scroll-traversal.`,
+        );
+        throw new CaptureStop("time-limit");
+      }
       expandedThisSample = false;
       const result = captureChatGPTDocument(source, signal, {
         assets: assetCollector,
@@ -311,8 +396,13 @@ export async function captureDynamicChatGPT(
               node.firstElementChild?.matches("summary") &&
               !expansion.has(node)
             ) {
-              if (expansion.size === defaults.steps)
+              if (expansion.size === defaults.steps) {
+                warn(
+                  "dynamic-limit",
+                  `Dynamic capture exceeded details-expansion limit (${expansion.size + 1} > ${defaults.steps}) during details-expansion.`,
+                );
                 throw new CaptureStop("data-limit");
+              }
               expansion.set(node, { owner: message, id });
               node.open = true;
               expandedThisSample = true;
@@ -331,7 +421,13 @@ export async function captureDynamicChatGPT(
         );
       }
       const now = performance.now();
-      if (now >= deadline) throw new CaptureStop("time-limit");
+      if (now >= deadline) {
+        warn(
+          "dynamic-limit",
+          `Dynamic capture exceeded time limit (${Math.round(now - start)} ms >= ${limits.timeMs} ms) during scroll-traversal.`,
+        );
+        throw new CaptureStop("time-limit");
+      }
       if (result.diagnostics.some(({ code }) => code === "static-limit")) {
         for (const item of result.diagnostics) warn(item.code, item.message);
         throw new CaptureStop("data-limit");
@@ -408,26 +504,112 @@ export async function captureDynamicChatGPT(
 
       const window: Record[] = [];
       for (const block of windowBlocks) {
+        if (signal?.aborted) throw new CaptureStop("cancelled");
         const id = block.provenance.sourceId;
         if (!id) throw new CaptureStop("missing-identity");
-        // Generated IDs and local ordinals are irrelevant to stable-content comparisons.
-        const signature = JSON.stringify(block, (key, value: unknown) =>
+        // Hash normalized block structure with Web Crypto SHA-256 and discard the JSON string immediately.
+        const serialized = JSON.stringify(block, (key, value: unknown) =>
           key === "id" || key === "sourceOrder" ? undefined : value,
         );
-        window.push({ id, block, signature });
+        const contentHash = await sha256HexFromText(serialized);
+        if (signal?.aborted) throw new CaptureStop("cancelled");
+        window.push({
+          id,
+          block,
+          contentHash,
+          serializedBytes: serialized.length,
+        });
       }
       const merged = merge(ordered, window);
-      if (
-        merged.ordered.length > limits.messages ||
-        merged.ordered.reduce(
-          (size, record) => size + record.signature.length,
-          0,
-        ) > limits.characters
-      )
+      if (merged.ordered.length > limits.messages) {
+        warn(
+          "dynamic-limit",
+          `Dynamic capture exceeded messages limit (${merged.ordered.length} > ${limits.messages}) during window-merge.`,
+        );
         throw new CaptureStop("data-limit");
+      }
+      const mergedBytes = merged.ordered.reduce(
+        (size, record) => size + record.serializedBytes,
+        0,
+      );
+      if (mergedBytes > limits.characters) {
+        warn(
+          "dynamic-limit",
+          incremental
+            ? `Dynamic capture exceeded total-document byte limit (${mergedBytes} > ${limits.characters}) during window-merge.`
+            : `Dynamic capture exceeded signature-characters limit (${mergedBytes} > ${limits.characters}) during window-merge.`,
+        );
+        throw new CaptureStop("data-limit");
+      }
       ordered = merged.ordered;
+      totalSerializedBytes = mergedBytes;
       duplicateObservations += merged.duplicates;
       header ??= result.snapshot.header;
+
+      const retainedBlocksNow = ordered.reduce(
+        (n, rec) => n + (rec.block ? 1 : 0),
+        0,
+      );
+      if (retainedBlocksNow > peakRetainedBlocks)
+        peakRetainedBlocks = retainedBlocksNow;
+      const retainedBlobsNow = assetCollector?.retainedBlobCount() ?? 0;
+      if (retainedBlobsNow > peakRetainedBlobs)
+        peakRetainedBlobs = retainedBlobsNow;
+
+      async function flushPersistedBlocks() {
+        if (!onPersistBlock || !topEdgeReached || !header) return;
+        const docId = requestedDocumentId ?? header.id;
+        while (nextPersistIndex < ordered.length) {
+          if (signal?.aborted) throw new CaptureStop("cancelled");
+          const rec = ordered[nextPersistIndex];
+          const messageNumber = nextPersistIndex + 1;
+          nextPersistIndex++;
+          if (!rec?.block) continue;
+          if (
+            selectedMessageIndices &&
+            !selectedMessageIndices.has(messageNumber)
+          ) {
+            // Never persist unselected messages or their binary assets.
+            for (const assetId of collectBlockAssetIds(rec.block)) {
+              if (!persistedAssetIds.has(assetId)) {
+                assetCollector?.releaseBlob(assetId);
+              }
+            }
+            rec.block = undefined;
+            continue;
+          }
+          walkBlocks([rec.block], (node) => {
+            node.id = `b-${docId}-${nextSourceOrder}`;
+            node.provenance.sourceOrder = nextSourceOrder++;
+          });
+          const assetIds = collectBlockAssetIds(rec.block);
+          const assetsToPersist: { ref: AssetReference; blob: Blob }[] = [];
+          for (const assetId of assetIds) {
+            if (persistedAssetIds.has(assetId)) continue;
+            const ref = assetCollector?.getAssetRef(assetId);
+            const blob = assetCollector?.getBlob(assetId);
+            if (ref && blob) {
+              assetsToPersist.push({ ref, blob });
+              persistedAssetIds.add(assetId);
+            }
+          }
+          await onPersistBlock({
+            sequence: persistedSequence,
+            block: rec.block,
+            assets: assetsToPersist,
+          });
+          persistedSequence++;
+          // Release acknowledged block tree and persisted binary blobs from content-script memory.
+          rec.block = undefined;
+          for (const { ref } of assetsToPersist) {
+            assetCollector?.releaseBlob(ref.id);
+          }
+        }
+      }
+
+      if (topEdgeReached) {
+        await flushPersistedBlocks();
+      }
       progress(false);
       if (signal?.aborted) throw new CaptureStop("cancelled");
 
@@ -438,7 +620,12 @@ export async function captureDynamicChatGPT(
       if (atEdge) {
         const edge = `${direction}:${maximum}:${ordered.length}`;
         if (edge === priorEdge) {
-          if (direction > 0) break;
+          if (direction > 0) {
+            await flushPersistedBlocks();
+            break;
+          }
+          topEdgeReached = true;
+          await flushPersistedBlocks();
           direction = 1;
           priorEdge = undefined;
           continue;
@@ -446,7 +633,13 @@ export async function captureDynamicChatGPT(
         priorEdge = edge;
       } else {
         priorEdge = undefined;
-        if (steps >= limits.steps) throw new CaptureStop("step-limit");
+        if (steps >= limits.steps) {
+          warn(
+            "dynamic-limit",
+            `Dynamic capture exceeded scroll-steps limit (${steps + 1} > ${limits.steps}) during scroll-traversal.`,
+          );
+          throw new CaptureStop("step-limit");
+        }
         steps++;
         const top =
           host.scrollTop +
@@ -517,7 +710,16 @@ export async function captureDynamicChatGPT(
     );
   let coverage: CoverageStatus = diagnostics.size ? "incomplete" : "unknown";
   let snapshot: DocumentSnapshot | null = null;
+  const finalHeader: DocumentHeader | null = header
+    ? {
+        ...header,
+        id: requestedDocumentId ?? header.id,
+        coverage,
+        stopReason: reason,
+      }
+    : null;
   if (
+    !incremental &&
     header &&
     ordered.length &&
     ![
@@ -528,8 +730,10 @@ export async function captureDynamicChatGPT(
       "capture-failed",
     ].includes(reason)
   ) {
-    const blocks = ordered.map(({ block }) => block);
-    const documentId = header.id;
+    const blocks = ordered
+      .map(({ block }) => block)
+      .filter((block): block is Block => block !== undefined);
+    const documentId = requestedDocumentId ?? header.id;
     let order = 0;
     walkBlocks(blocks, (block) => {
       block.id = `b-${documentId}-${order}`;
@@ -537,7 +741,7 @@ export async function captureDynamicChatGPT(
     });
     try {
       snapshot = parseDocumentSnapshot({
-        header: { ...header, coverage, stopReason: reason },
+        header: { ...header, id: documentId, coverage, stopReason: reason },
         blocks,
         assets: capturedAssets,
         diagnostics: [...diagnostics.values()],
@@ -553,11 +757,18 @@ export async function captureDynamicChatGPT(
   }
   return {
     snapshot,
-    blobs: capturedBlobs,
+    header: finalHeader,
+    blobs: incremental ? new Map<string, Blob>() : capturedBlobs,
     coverage,
     reason,
     diagnostics: [...diagnostics.values()],
     restoration,
     duplicateObservations,
+    observedCount: ordered.length,
+    persistedCount: persistedSequence,
+    persistedAssetCount: persistedAssetIds.size,
+    totalSerializedBytes,
+    peakRetainedBlocks,
+    peakRetainedBlobs,
   };
 }

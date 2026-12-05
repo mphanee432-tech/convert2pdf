@@ -40,3 +40,7 @@ To deliver usable value early without reducing V1 scope, the owner approved thre
 - **M8:** Complete validated V1 release.
 
 These are delivery checkpoints, not scope reductions. Milestones **M3** and **M5–M7**, all existing V1 acceptance criteria, and the **1,000-page benchmark target** remain retained in full. M1 prioritizes the minimum reliable foundation required to reach M2.
+
+### Approved M2 scalability sequencing update (2026-12-05, ADR 045)
+
+The owner approved bringing forward scalable incremental capture into **M2** (`M2-08C` diagnosis and `M2-08D` incremental window persistence) reusing the existing validated messaging, `NativeDocumentStore` (IndexedDB), and `DocumentReader` architecture. This sequencing change resolves rich-conversation resource-budget bottlenecks early for Markdown, PDF, and DOCX while retaining the final 100/500/1,000 actual PDF-page benchmarks, `AC-19`, all subsequent milestones (`M3–M8`), and all V1 release gates.

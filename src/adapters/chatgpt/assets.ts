@@ -848,6 +848,22 @@ export class AssetCollector {
       failedTempIds: new Map(this.failed),
     };
   }
+
+  getAssetRef(assetId: string): AssetReference | undefined {
+    return this.assets.find((asset) => asset.id === assetId);
+  }
+
+  getBlob(assetId: string): Blob | undefined {
+    return this.blobs.get(assetId);
+  }
+
+  releaseBlob(assetId: string): void {
+    this.blobs.delete(assetId);
+  }
+
+  retainedBlobCount(): number {
+    return this.blobs.size;
+  }
 }
 
 export function rewriteBlockAssetIds(
