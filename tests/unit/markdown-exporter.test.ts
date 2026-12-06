@@ -863,3 +863,140 @@ test("M2-06: emits safe relative Markdown asset references, sanitizes traversal 
     "markdown-asset-online-unavailable",
   );
 });
+
+test("M2-08D-OMF-H04 (H04 / HARDEN-10–11): diagnoses Markdown language and directionality metadata loss without mutating UDM or Unicode text", async () => {
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+
+  // 1. Multilingual document with block/inline/nested lang & dir, combining chars, bidi controls, code, links, citations, math
+  const combiningCafe = "Cafe\u0301";
+  const rtlControl = "\u200fمرحبا";
+  const snapshot = makeSnapshot([
+    {
+      id: "m-multi",
+      provenance: p(),
+      type: "conversation-message",
+      role: "assistant",
+      children: [
+        {
+          id: "b-te",
+          provenance: p(),
+          type: "paragraph",
+          lang: "te",
+          children: [
+            { type: "text", value: "తెలుగు వాక్యం " },
+            { type: "text", value: combiningCafe, lang: "fr" },
+          ],
+        },
+        {
+          id: "b-ar",
+          provenance: p(),
+          type: "paragraph",
+          dir: "rtl",
+          lang: "ar",
+          children: [
+            { type: "text", value: rtlControl },
+            { type: "text", value: " and " },
+            { type: "text", value: "LTR segment", dir: "ltr" },
+            { type: "text", value: " with " },
+            { type: "text", value: "مرحبا", dir: "auto" },
+          ],
+        },
+        {
+          id: "b-nested",
+          provenance: p(),
+          type: "blockquote",
+          dir: "rtl",
+          children: [
+            {
+              id: "b-nested-p",
+              provenance: p(),
+              type: "paragraph",
+              children: [
+                {
+                  type: "link",
+                  href: "https://example.org/bidi",
+                  children: [{ type: "text", value: "مصدر", lang: "ar" }],
+                },
+                { type: "text", value: " " },
+                {
+                  type: "citation",
+                  label: "[1]",
+                  href: "https://example.org/ref",
+                },
+                { type: "text", value: " " },
+                {
+                  type: "inline-math",
+                  math: {
+                    sourceKind: "latex",
+                    originalLatex: "x + y",
+                    displayMode: false,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "b-code",
+          provenance: p(),
+          type: "code",
+          language: "python",
+          value: '  msg = "తెలుగు مرحبا Cafe\u0301"\n',
+        },
+      ],
+    },
+  ]);
+
+  const beforeJson = JSON.stringify(snapshot);
+  const exported = await serializeDocumentToMarkdown(
+    createDocumentReader(snapshot),
+    { includeMetadataHeader: false },
+  );
+
+  // Original UDM must remain completely unchanged
+  expect(JSON.stringify(snapshot)).toBe(beforeJson);
+
+  // Exact Unicode, combining marks, existing bidi controls, links, citations, math, and code whitespace preserved
+  expect(exported.markdown).toContain("తెలుగు వాక్యం");
+  expect(exported.markdown).toContain(combiningCafe);
+  expect(exported.markdown).toContain(rtlControl);
+  expect(exported.markdown).toContain("LTR segment");
+  expect(exported.markdown).toContain("[مصدر](<https://example.org/bidi>)");
+  expect(exported.markdown).toContain("[\\[1\\]](<https://example.org/ref>)");
+  expect(exported.markdown).toContain("$x + y$");
+  expect(exported.markdown).toContain('  msg = "తెలుగు مرحبا Cafe\u0301"\n');
+  // Must NOT insert synthetic bidi isolate/embedding controls (U+2066..U+2069, U+202A..U+202E)
+  expect(/[\u2066-\u2069\u202A-\u202E]/u.test(exported.markdown)).toBe(false);
+
+  // Both format-specific representation-loss diagnostics emitted with hasWarnings = true and coverage preserved
+  const codes = exported.diagnostics.map((d) => d.code);
+  expect(codes).toContain("markdown-language-omitted");
+  expect(codes).toContain("markdown-direction-omitted");
+  expect(exported.hasWarnings).toBe(true);
+  expect(exported.coverage).toBe("known-complete");
+
+  // 2. Plain document without explicit block/inline lang or dir produces ZERO false diagnostics
+  const plainSnapshot = makeSnapshot([
+    {
+      id: "m-plain",
+      provenance: p(),
+      type: "conversation-message",
+      role: "user",
+      children: [
+        {
+          id: "b-plain",
+          provenance: p(),
+          type: "paragraph",
+          children: [{ type: "text", value: "Plain text without metadata." }],
+        },
+      ],
+    },
+  ]);
+  const plainExported = await serializeDocumentToMarkdown(
+    createDocumentReader(plainSnapshot),
+    { includeMetadataHeader: false },
+  );
+  expect(plainExported.diagnostics).toEqual([]);
+  expect(plainExported.hasWarnings).toBe(false);
+});

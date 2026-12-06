@@ -6,16 +6,33 @@ import {
   parseDocumentSnapshot,
   type AssetReference,
   type Block,
+  type CaptureScope,
   type CoverageStatus,
   type Diagnostic,
   type DocumentHeader,
   type DocumentSnapshot,
   type Inline,
 } from "../../document";
-import { sha256HexFromText } from "../../infrastructure/storage/invariants";
-import { captureChatGPTDocument } from "./semantic";
+import { sha256HexFromBytes } from "../../infrastructure/storage/invariants";
+import {
+  captureChatGPTDocument,
+  type VisualOccurrenceDescriptor,
+} from "./semantic";
+import { observeChatGPT } from "./static";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
+import {
+  CaptureTraceRecorder,
+  classifyScrollContainer,
+  TRACE_BUILD_ID,
+  TRACE_FORMAT_VERSION,
+  type CaptureTrace,
+  type TraceBounds,
+} from "./trace";
+import {
+  classifyDynamicCoverage,
+  summarizeDiagnosticsForTrace,
+} from "./diagnostics";
 
 const defaults = {
   sampleMs: 180,
@@ -31,8 +48,8 @@ const defaults = {
 export const INCREMENTAL_LIMITS = {
   sampleMs: 180,
   waitMs: 6_500,
-  timeMs: 120_000,
-  steps: 300,
+  timeMs: 900_000,
+  steps: 3_000,
   messages: 2_000,
   characters: 25 * 1024 * 1024,
 } as const;
@@ -55,22 +72,480 @@ type Stop =
   | "capture-failed"
   | "document-validation";
 
+type GapKind = "disjoint" | "internal-hole";
+type InsertionKind = "prepend" | "interior" | "tail-drop";
+
 const active = new WeakSet<Document>();
 class CaptureStop extends Error {
-  constructor(readonly reason: Stop) {
+  constructor(
+    readonly reason: Stop,
+    readonly detail?: GapKind,
+  ) {
     super(reason);
   }
 }
+
+type CategoryFingerprints = {
+  text: string;
+  codeMath: string;
+  structure: string;
+  assets: string;
+  meta: string;
+};
+
+type DiffCategory =
+  | "text-whitespace"
+  | "code-math"
+  | "structure-formatting"
+  | "assets"
+  | "citations-widgets-metadata"
+  | "multiple";
 
 type Record = {
   id: string;
   block?: Block;
   contentHash: string;
+  semanticContinuityHash: string;
+  categories: CategoryFingerprints;
   serializedBytes: number;
+  visualDescriptors?: VisualOccurrenceDescriptor[];
+  diagnostics?: Diagnostic[];
 };
 
-function merge(ordered: Record[], window: Record[]) {
-  if (!ordered.length) return { ordered: window, duplicates: 0 };
+function hasMeaningfulInlines(items: readonly Inline[]): boolean {
+  for (const item of items) {
+    switch (item.type) {
+      case "text": {
+        const trimmed = item.value.trim();
+        if (
+          trimmed.length > 0 &&
+          !/^\[Unavailable image:[\s\S]*\]$/u.test(trimmed)
+        ) {
+          return true;
+        }
+        break;
+      }
+      case "inline-code":
+        if (item.value.length > 0) return true;
+        break;
+      case "inline-math":
+        if (
+          item.math.originalLatex ||
+          item.math.originalMathml ||
+          item.math.fallbackAssetId
+        ) {
+          return true;
+        }
+        break;
+      case "inline-image":
+        if (item.assetId) return true;
+        break;
+      case "link":
+        if (hasMeaningfulInlines(item.children)) return true;
+        break;
+      case "citation":
+        if (item.label.trim().length > 0) return true;
+        break;
+      case "break":
+        break;
+    }
+  }
+  return false;
+}
+
+function hasMeaningfulBlockContent(block: Block): boolean {
+  switch (block.type) {
+    case "conversation-message":
+    case "blockquote":
+      return block.children.some(hasMeaningfulBlockContent);
+    case "paragraph":
+    case "heading":
+      return hasMeaningfulInlines(block.children);
+    case "code":
+      return block.value.length > 0;
+    case "equation":
+      return Boolean(
+        block.math.originalLatex ||
+        block.math.originalMathml ||
+        block.math.fallbackAssetId,
+      );
+    case "image":
+      return Boolean(block.assetId);
+    case "figure":
+      return (
+        block.children.some(hasMeaningfulBlockContent) ||
+        Boolean(block.caption && hasMeaningfulInlines(block.caption))
+      );
+    case "list":
+      return block.items.some((item) => item.some(hasMeaningfulBlockContent));
+    case "table":
+      return (
+        block.rows.some((row) =>
+          row.some((cell) => cell.children.some(hasMeaningfulBlockContent)),
+        ) || Boolean(block.caption && hasMeaningfulInlines(block.caption))
+      );
+    case "horizontal-rule":
+    case "widget":
+    case "unsupported":
+      return false;
+  }
+}
+
+function hasSupportedMessageContent(block?: Block): boolean {
+  if (!block || block.type !== "conversation-message") return false;
+  return hasMeaningfulBlockContent(block);
+}
+
+function visualCorrespondenceKey(desc: VisualOccurrenceDescriptor): string {
+  return `${desc.kind}\u001f${desc.sourceKey}\u001f${desc.structuralKey}\u001f${desc.alt ?? ""}`;
+}
+
+function canClearPriorAssetDiagnostic(
+  prevCode: string,
+  prior: Record,
+  incoming: Record,
+  incomingCodes: ReadonlySet<string>,
+): boolean {
+  if (incomingCodes.has(prevCode)) return false;
+  const priorList = prior.visualDescriptors ?? [];
+  const incomingList = incoming.visualDescriptors ?? [];
+  if (!priorList.length || incomingList.length !== priorList.length) {
+    return false;
+  }
+  const failedMarker = `failed:${prevCode}`;
+  const failedIndices: number[] = [];
+  const priorKeyCounts = new Map<string, number>();
+  const incomingKeyCounts = new Map<string, number>();
+
+  for (let i = 0; i < priorList.length; i++) {
+    const p = priorList[i]!;
+    const inc = incomingList[i]!;
+    if (!p.sourceKey || !inc.sourceKey) return false;
+    const pKey = visualCorrespondenceKey(p);
+    const incKey = visualCorrespondenceKey(inc);
+    priorKeyCounts.set(pKey, (priorKeyCounts.get(pKey) ?? 0) + 1);
+    incomingKeyCounts.set(incKey, (incomingKeyCounts.get(incKey) ?? 0) + 1);
+    if (p.resolvedSha256 === failedMarker) failedIndices.push(i);
+  }
+  if (!failedIndices.length) return false;
+
+  // Require order-preserving, unique, unambiguous 1-to-1 correspondence across all visual occurrences.
+  for (let i = 0; i < priorList.length; i++) {
+    const p = priorList[i]!;
+    const inc = incomingList[i]!;
+    const pKey = visualCorrespondenceKey(p);
+    const incKey = visualCorrespondenceKey(inc);
+    if (pKey !== incKey) return false;
+    if (priorKeyCounts.get(pKey) !== 1 || incomingKeyCounts.get(incKey) !== 1) {
+      return false;
+    }
+  }
+
+  // Every previously failed occurrence for prevCode must now be resolved to a non-failed asset hash.
+  for (const idx of failedIndices) {
+    const inc = incomingList[idx]!;
+    if (!inc.resolvedSha256 || inc.resolvedSha256.startsWith("failed:")) {
+      return false;
+    }
+  }
+
+  // Verify recovered visual(s) are represented as actual asset references in the accepted block.
+  if (!incoming.block) return false;
+  return collectBlockAssetIds(incoming.block).size > 0;
+}
+
+function reconcileUpdatedRecordDiagnostics(
+  prior: Record,
+  incoming: Record,
+): Diagnostic[] {
+  const merged = new Map<string, Diagnostic>();
+  const incomingList = incoming.diagnostics ?? [];
+  for (const d of incomingList) {
+    if (merged.size < 32) merged.set(`${d.code}:${d.message}`, d);
+  }
+  const hasRecoveredContent = hasSupportedMessageContent(incoming.block);
+  const incomingCodes = new Set(incomingList.map((d) => d.code));
+  for (const prev of prior.diagnostics ?? []) {
+    const key = `${prev.code}:${prev.message}`;
+    if (merged.has(key)) continue;
+    // Resolve earlier omission only with positive evidence of recovery of the affected content.
+    if (
+      prev.code === "unsupported-content" &&
+      prev.message === "A message has no supported accessible content." &&
+      hasRecoveredContent
+    ) {
+      continue;
+    }
+    if (
+      prev.code.startsWith("asset-") &&
+      canClearPriorAssetDiagnostic(prev.code, prior, incoming, incomingCodes)
+    ) {
+      continue;
+    }
+    if (merged.size < 32) merged.set(key, prev);
+  }
+  return [...merged.values()];
+}
+
+async function computeSemanticContinuityHash(
+  block: Block,
+  encoder: TextEncoder,
+): Promise<string> {
+  let visualIndex = 0;
+  const normalized = JSON.stringify(block, (key, value: unknown) => {
+    if (key === "id" || key === "sourceOrder") return undefined;
+    if (key === "assetId" && typeof value === "string") {
+      return `vis:${visualIndex++}`;
+    }
+    return Array.isArray(value) ? joinTextRuns(value) : value;
+  });
+  return sha256HexFromBytes(encoder.encode(normalized).buffer);
+}
+
+async function revalidateVisualElement(
+  desc: VisualOccurrenceDescriptor,
+  sourceOrigin: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!desc.element || !desc.element.isConnected)
+    return "failed:asset-detached";
+  const tempCollector = new AssetCollector();
+  const tempId = tempCollector.registerVisual(
+    desc.element,
+    desc.kind,
+    desc.alt,
+  );
+  const resolved = await tempCollector.resolvePending({
+    sourceOrigin,
+    signal,
+    issue: () => undefined,
+  });
+  const mappedId = resolved.idMap.get(tempId);
+  if (mappedId) {
+    const ref = tempCollector.getAssetRef(mappedId);
+    if (ref?.sha256) return ref.sha256;
+  }
+  const fail = resolved.failedTempIds.get(tempId);
+  return `failed:${fail?.code ?? "asset-inaccessible"}`;
+}
+
+function classifyCategoryDiff(
+  a: CategoryFingerprints,
+  b: CategoryFingerprints,
+): DiffCategory {
+  const diffs: DiffCategory[] = [];
+  if (a.text !== b.text) diffs.push("text-whitespace");
+  if (a.codeMath !== b.codeMath) diffs.push("code-math");
+  if (a.structure !== b.structure) diffs.push("structure-formatting");
+  if (a.assets !== b.assets) diffs.push("assets");
+  if (a.meta !== b.meta) diffs.push("citations-widgets-metadata");
+  if (diffs.length === 1) return diffs[0]!;
+  return "multiple";
+}
+
+async function computeCategoryFingerprints(
+  block: Block,
+  encoder: TextEncoder,
+): Promise<CategoryFingerprints> {
+  const textParts: string[] = [];
+  const codeMathParts: string[] = [];
+  const structureParts: string[] = [];
+  const assetParts: string[] = [];
+  const metaParts: string[] = [];
+
+  function walkInlines(items: Inline[]) {
+    const joined = joinTextRuns(items) as Inline[];
+    for (const item of joined) {
+      structureParts.push(item.type);
+      switch (item.type) {
+        case "text":
+          textParts.push(item.value);
+          if (item.marks?.length) structureParts.push(item.marks.join(","));
+          if (item.lang || item.dir)
+            metaParts.push(`${item.lang ?? ""}:${item.dir ?? ""}`);
+          break;
+        case "inline-code":
+          codeMathParts.push(`ic:${item.value}`);
+          break;
+        case "inline-math":
+          codeMathParts.push(
+            `im:${item.math.sourceKind}:${item.math.originalLatex ?? ""}:${item.math.originalMathml ?? ""}`,
+          );
+          if (item.math.fallbackAssetId)
+            assetParts.push(`imf:${item.math.fallbackAssetId}`);
+          break;
+        case "inline-image":
+          assetParts.push(`ii:${item.assetId}:${item.alt ?? ""}`);
+          break;
+        case "link":
+          metaParts.push(`lk:${item.href}`);
+          if (item.marks?.length) structureParts.push(item.marks.join(","));
+          walkInlines(item.children);
+          break;
+        case "citation":
+          metaParts.push(`cit:${item.label}:${item.href ?? ""}`);
+          break;
+        case "break":
+          textParts.push("\n");
+          break;
+      }
+    }
+  }
+
+  function walkNode(node: Block) {
+    structureParts.push(node.type);
+    if (node.lang || node.dir)
+      metaParts.push(`${node.lang ?? ""}:${node.dir ?? ""}`);
+    switch (node.type) {
+      case "heading":
+        structureParts.push(`h${node.level}`);
+        walkInlines(node.children);
+        break;
+      case "paragraph":
+        walkInlines(node.children);
+        break;
+      case "code":
+        codeMathParts.push(`cb:${node.language ?? ""}:${node.value}`);
+        break;
+      case "equation":
+        codeMathParts.push(
+          `eq:${node.math.sourceKind}:${node.math.originalLatex ?? ""}:${node.math.originalMathml ?? ""}`,
+        );
+        if (node.math.fallbackAssetId)
+          assetParts.push(`eqf:${node.math.fallbackAssetId}`);
+        break;
+      case "image":
+        assetParts.push(`img:${node.assetId}:${node.alt ?? ""}`);
+        if (node.caption) walkInlines(node.caption);
+        break;
+      case "figure":
+        for (const child of node.children) walkNode(child);
+        if (node.caption) walkInlines(node.caption);
+        break;
+      case "list":
+        structureParts.push(
+          `${node.ordered ? "ol" : "ul"}:${node.start ?? 1}:${node.items.length}`,
+        );
+        for (const item of node.items) {
+          structureParts.push("li");
+          for (const child of item) walkNode(child);
+        }
+        break;
+      case "table":
+        structureParts.push(`tbl:${node.rows.length}`);
+        for (const row of node.rows) {
+          structureParts.push(`tr:${row.length}`);
+          for (const cell of row) {
+            structureParts.push(
+              `td:${cell.header ? 1 : 0}:${cell.rowSpan ?? 1}:${cell.colSpan ?? 1}`,
+            );
+            for (const child of cell.children) walkNode(child);
+          }
+        }
+        if (node.caption) walkInlines(node.caption);
+        break;
+      case "blockquote":
+        for (const child of node.children) walkNode(child);
+        break;
+      case "conversation-message":
+        metaParts.push(`role:${node.role}:${node.sourceTimestamp ?? ""}`);
+        for (const child of node.children) walkNode(child);
+        break;
+      case "widget":
+        metaParts.push("widget");
+        if (node.snapshotAssetId) assetParts.push(`ws:${node.snapshotAssetId}`);
+        if (node.dataAssetId) assetParts.push(`wd:${node.dataAssetId}`);
+        for (const child of node.children) walkNode(child);
+        break;
+      case "unsupported":
+        if (
+          node.fallbackAssetId ||
+          /image|asset|svg|canvas/iu.test(node.reason)
+        )
+          assetParts.push(
+            `uimg:${node.reason}:${node.fallbackAssetId ?? ""}:${node.inertText ?? ""}`,
+          );
+        else metaParts.push(`u:${node.reason}:${node.inertText ?? ""}`);
+        break;
+      case "horizontal-rule":
+        break;
+    }
+  }
+
+  walkNode(block);
+  const hashPart = async (parts: string[]) =>
+    (
+      await sha256HexFromBytes(encoder.encode(parts.join("\u001f")).buffer)
+    ).slice(0, 16);
+  const [text, codeMath, structure, assets, meta] = await Promise.all([
+    hashPart(textParts),
+    hashPart(codeMathParts),
+    hashPart(structureParts),
+    hashPart(assetParts),
+    hashPart(metaParts),
+  ]);
+  return { text, codeMath, structure, assets, meta };
+}
+
+function isTextRun(value: unknown): value is Extract<Inline, { type: "text" }> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    value.type === "text"
+  );
+}
+
+function joinTextRuns(items: unknown[]): unknown[] {
+  const joined: unknown[] = [];
+  for (const item of items) {
+    const previous = joined.at(-1);
+    if (
+      isTextRun(item) &&
+      isTextRun(previous) &&
+      item.lang === previous.lang &&
+      item.dir === previous.dir &&
+      JSON.stringify(item.marks) === JSON.stringify(previous.marks)
+    ) {
+      joined[joined.length - 1] = {
+        ...previous,
+        value: previous.value + item.value,
+      };
+    } else joined.push(item);
+  }
+  return joined;
+}
+
+type Conflict =
+  | "reversed-order"
+  | "content-changed"
+  | "unexpected-insertion"
+  | "duplicate-identity"
+  | "ambiguous-order"
+  | "ambiguous-message";
+
+type ContentMismatch = {
+  index: number;
+  incoming: Record;
+  category: DiffCategory;
+  affectsProcessed: boolean;
+};
+
+function merge(
+  ordered: Record[],
+  window: Record[],
+  processed: number,
+  conflict: (
+    category: Conflict,
+    affectsProcessed?: boolean,
+    diffCategory?: DiffCategory,
+    insertionKind?: InsertionKind,
+  ) => never,
+  onMismatch?: (
+    mismatch: ContentMismatch,
+  ) => "accept-updated" | "retry" | "fail",
+) {
+  if (!ordered.length) return { ordered: window, duplicates: 0, retry: false };
   const positions = new Map(ordered.map((record, index) => [record.id, index]));
   const next: Record[] = [];
   let previous = -1;
@@ -82,22 +557,65 @@ function merge(ordered: Record[], window: Record[]) {
       pending.push(record);
       continue;
     }
-    if (index <= previous || ordered[index]?.contentHash !== record.contentHash)
-      throw new CaptureStop("ordering-conflict");
+    if (index <= previous) conflict("reversed-order", index < processed);
+    let chosen = ordered[index]!;
+    if (chosen.contentHash !== record.contentHash) {
+      const diffCategory = classifyCategoryDiff(
+        chosen.categories,
+        record.categories,
+      );
+      const affectsProcessed = index < processed;
+      const decision =
+        onMismatch?.({
+          index,
+          incoming: record,
+          category: diffCategory,
+          affectsProcessed,
+        }) ?? "fail";
+      if (decision === "retry") {
+        return { ordered, duplicates: 0, retry: true };
+      }
+      if (decision === "accept-updated" && !affectsProcessed) {
+        chosen = {
+          ...record,
+          diagnostics: reconcileUpdatedRecordDiagnostics(chosen, record),
+        };
+      } else {
+        conflict("content-changed", affectsProcessed, diffCategory);
+      }
+    }
     const gap = ordered.slice(previous + 1, index);
-    if (gap.length && pending.length)
-      throw new CaptureStop("ordering-conflict");
-    if (previous >= 0 && gap.length) throw new CaptureStop("window-gap");
+    if (pending.length) {
+      const affectsProcessed = previous + 1 < processed;
+      const insertionKind: InsertionKind =
+        previous < 0 ? "prepend" : "interior";
+      if (affectsProcessed || gap.length > 0) {
+        conflict(
+          "unexpected-insertion",
+          affectsProcessed,
+          undefined,
+          insertionKind,
+        );
+      }
+    }
+    if (previous >= 0 && gap.length)
+      throw new CaptureStop("window-gap", "internal-hole");
     // Preserve already-persisted (released) record entries while advancing order.
-    next.push(...gap, ...pending, ordered[index]!);
+    next.push(...gap, ...pending, chosen);
     pending = [];
     previous = index;
     duplicates++;
   }
-  if (!duplicates) throw new CaptureStop("window-gap");
+  if (!duplicates) throw new CaptureStop("window-gap", "disjoint");
   const tail = ordered.slice(previous + 1);
-  if (tail.length && pending.length) throw new CaptureStop("ordering-conflict");
-  return { ordered: [...next, ...tail, ...pending], duplicates };
+  if (tail.length && pending.length)
+    conflict(
+      "unexpected-insertion",
+      previous + 1 < processed,
+      undefined,
+      "tail-drop",
+    );
+  return { ordered: [...next, ...tail, ...pending], duplicates, retry: false };
 }
 
 function collectInlineAssetIds(items: Inline[], target: Set<string>) {
@@ -178,11 +696,20 @@ export async function captureDynamicChatGPT(
     signal?: AbortSignal;
     limits?: Partial<Limits>;
     onProgress?: (progress: CaptureProgress) => void;
+    onHeartbeat?: (info: {
+      traversalPhase: "positioning" | "extracting";
+      capturedUnits: number;
+      chunksPersisted: number;
+      tabHidden: boolean;
+      elapsedMs: number;
+    }) => void;
     collectAssets?: boolean;
     allowDetailsExpansion?: boolean;
     persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
     documentId?: string;
     selectedMessageIndices?: ReadonlySet<number>;
+    scope?: CaptureScope;
+    trace?: boolean | TraceBounds;
     onPersistBlock?: (entry: {
       sequence: number;
       block: Block;
@@ -204,6 +731,7 @@ export async function captureDynamicChatGPT(
   const {
     signal,
     onProgress,
+    onHeartbeat,
     collectAssets,
     allowDetailsExpansion = true,
     persistAsset,
@@ -221,8 +749,30 @@ export async function captureDynamicChatGPT(
   let totalSerializedBytes = 0;
   let peakRetainedBlocks = 0;
   let peakRetainedBlobs = 0;
+  let peakRetainedRecordDiagnostics = 0;
+  let batchCount = 0;
+  let steps = 0;
+  let phaseASteps = 0;
+  let phaseBSteps = 0;
+  let gapRecoveryCount = 0;
+  let noProgressCount = 0;
+  let consecutiveNoProgress = 0;
+  let bottomEdgeReached = false;
+  let initialWindowConfirmed = false;
+  let initialConfirmationObservations = 0;
+  let confirmReason:
+    "downward-step" | "multi-batch" | "bottom-edge" | "pending" = "pending";
+  let topStableTicks = 0;
+  const TOP_STABLE_TICKS = 3;
+  const FLUSH_HOLD_BACK = 1;
+  const EDGE_TOLERANCE_PX = 2.5;
+  const MAX_CONSECUTIVE_NO_PROGRESS = 5;
+  const MAX_CONFLICT_RETRIES = 2;
+  const MAX_GAP_RECOVERY = 3;
   const persistedAssetIds = new Set<string>();
+  const acknowledgedIds = new Set<string>();
   const diagnostics = new Map<string, Diagnostic>();
+  const acknowledgedDiagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
     diagnostics.set(code + ":" + message, {
       code,
@@ -230,8 +780,48 @@ export async function captureDynamicChatGPT(
       severity: "warning",
     });
   }
+  function collectAllDiagnostics(): Diagnostic[] {
+    const combined = new Map<string, Diagnostic>();
+    for (const [key, item] of diagnostics) combined.set(key, item);
+    for (const [key, item] of acknowledgedDiagnostics) combined.set(key, item);
+    for (const rec of ordered) {
+      for (const item of rec.diagnostics ?? []) {
+        combined.set(`${item.code}:${item.message}`, item);
+      }
+    }
+    return [...combined.values()];
+  }
 
   const start = performance.now();
+  const tracer = options.trace
+    ? new CaptureTraceRecorder(
+        {
+          traceVersion: TRACE_FORMAT_VERSION,
+          buildId: TRACE_BUILD_ID,
+          tracingEnabled: true,
+          scope: options.scope ?? "unknown",
+          limits: { ...limits },
+          batchSize: incremental ? 8 : limits.messages,
+          holdBack: FLUSH_HOLD_BACK,
+          topStableTicks: TOP_STABLE_TICKS,
+          maxGapRecovery: MAX_GAP_RECOVERY,
+          maxConflictRetries: MAX_CONFLICT_RETRIES,
+          edgeTolerancePx: EDGE_TOLERANCE_PX,
+          maxConsecutiveNoProgress: MAX_CONSECUTIVE_NO_PROGRESS,
+        },
+        start,
+        typeof options.trace === "object" ? options.trace : undefined,
+      )
+    : undefined;
+  let mutationCount = 0;
+  let lastKnownTurns: readonly Element[] = [];
+  let lastValidatedIds: string[] = [];
+  let lastGapStrategy:
+    | "in-place-settle"
+    | "return-to-validated"
+    | "backward-reanchor"
+    | "small-forward" = "return-to-validated";
+  let cleanupCompleted = false;
   const deadline = start + limits.timeMs;
   const view = source.defaultView;
   const url = source.URL;
@@ -295,15 +885,93 @@ export async function captureDynamicChatGPT(
     return source.scrollingElement;
   }
 
+  function countScrollCandidates(element: Element): number {
+    let count = 0;
+    for (
+      let parent: Element | null = element;
+      parent;
+      parent = parent.parentElement
+    ) {
+      const style = view?.getComputedStyle(parent);
+      if (
+        style &&
+        /^(auto|scroll|overlay)$/u.test(style.overflowY) &&
+        parent.clientHeight > 0
+      )
+        count++;
+    }
+    if (count === 0 && source.scrollingElement) count = 1;
+    return count;
+  }
+
+  function countTurnDomReplacements(visibleIds: readonly string[]): number {
+    if (!tracer || visibleIds.length === 0) return 0;
+    if (lastKnownTurns.length !== visibleIds.length) return 0;
+    const pairs: { id: string; element: Element }[] = [];
+    for (let i = 0; i < visibleIds.length; i++) {
+      pairs.push({ id: visibleIds[i]!, element: lastKnownTurns[i]! });
+    }
+    return tracer.countDomReplacements(pairs);
+  }
+
+  function buildReconcileMetrics(
+    known: readonly Record[],
+    curr: readonly Record[],
+  ) {
+    if (!tracer) return undefined;
+    const knownPos = new Map(known.map((r, i) => [r.id, i]));
+    const currIds = curr.map((r) => r.id);
+    const currSet = new Set(currIds);
+    const overlapIds: string[] = [];
+    const newIds: string[] = [];
+    let prevPos = -1;
+    let orderChanged = false;
+    for (const id of currIds) {
+      const pos = knownPos.get(id);
+      if (pos === undefined) {
+        newIds.push(id);
+      } else {
+        overlapIds.push(id);
+        if (pos <= prevPos) orderChanged = true;
+        prevPos = pos;
+      }
+    }
+    const droppedIds = lastValidatedIds.filter((id) => !currSet.has(id));
+    return {
+      prevAliases: tracer.aliasIds(lastValidatedIds),
+      currAliases: tracer.aliasIds(currIds),
+      knownRegionAliases: tracer.aliasIds(known.slice(-24).map((r) => r.id)),
+      overlapAliases: tracer.aliasIds(overlapIds),
+      newAliases: tracer.aliasIds(newIds),
+      droppedAliases: tracer.aliasIds(droppedIds),
+      orderChanged,
+    };
+  }
+
   function progress(waiting: boolean) {
     onProgress?.({
       phase: waiting ? "waiting" : "capturing",
       capturedUnits: ordered.length,
-      chunksValidated: 0,
-      chunksPersisted: 0,
+      chunksValidated: ordered.length,
+      chunksPersisted: persistedSequence,
       estimatedTotal: null,
       elapsedMs: Math.round(performance.now() - start),
       coverage: diagnostics.size ? "incomplete" : "unknown",
+    });
+  }
+
+  let lastHeartbeatAt = start;
+  function maybeHeartbeat(force = false) {
+    if (!onHeartbeat) return;
+    const now = performance.now();
+    if (!force && now - lastHeartbeatAt < 10_000) return;
+    lastHeartbeatAt = now;
+    onHeartbeat({
+      traversalPhase: topEdgeReached ? "extracting" : "positioning",
+      capturedUnits: ordered.length,
+      chunksPersisted: persistedSequence,
+      tabHidden: source.visibilityState === "hidden",
+      elapsedMs: Math.round(now - start),
     });
   }
 
@@ -331,8 +999,38 @@ export async function captureDynamicChatGPT(
     if (!view || view !== view.top) throw new CaptureStop("invalid-source");
     let direction = -1;
     let priorEdge: string | undefined;
-    let steps = 0;
     let waitingSince: number | undefined;
+    const encoder = new TextEncoder();
+
+    let conflictRetries = 0;
+    let gapRecoveryAttempts = 0;
+    let scrollStepFactor = 0.6;
+    let lastValidatedScrollTop = 0;
+    let lastValidatedIdsKey = "";
+    let lastExtractedAt = 0;
+    let pendingCandidate: { index: number; hash: string } | undefined;
+
+    function orderingConflict(
+      category: Conflict,
+      windowSize: number,
+      affectsProcessed = false,
+      diffCategory?: DiffCategory,
+      retryOutcome?: string,
+      insertionKind?: InsertionKind,
+    ): never {
+      const detail = [
+        diffCategory ? `category ${diffCategory}` : "",
+        insertionKind ? `insertion ${insertionKind}` : "",
+        retryOutcome ? `retries ${retryOutcome}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      warn(
+        "ordering-detail",
+        `Ordering conflict (${category}) at ${direction < 0 ? "upward" : "downward"} traversal. Window ${windowSize}, known ${ordered.length}, acknowledged ${persistedSequence}, processed prefix affected ${affectsProcessed}${detail ? `, ${detail}` : ""}.`,
+      );
+      throw new CaptureStop("ordering-conflict");
+    }
 
     while (true) {
       if (signal?.aborted) throw new CaptureStop("cancelled");
@@ -345,236 +1043,384 @@ export async function captureDynamicChatGPT(
         throw new CaptureStop("time-limit");
       }
       expandedThisSample = false;
-      const result = captureChatGPTDocument(source, signal, {
-        assets: assetCollector,
-        onRegion(main, turns) {
-          if (region && region !== main) throw new CaptureStop("source-lost");
-          const candidate = turns[0]
-            ? scrollHost(turns[0])
-            : (host ?? scrollHost(main));
-          if (
-            !candidate ||
-            turns.some((turn) => scrollHost(turn) !== candidate)
-          )
-            throw new CaptureStop("invalid-source");
-          if (host && host !== candidate) throw new CaptureStop("source-lost");
-          if (!region) {
-            region = main;
-            host = candidate;
-            scrollEvents =
-              candidate === source.scrollingElement ? source : candidate;
-            scrollEvents.addEventListener("scroll", scrolled);
-            original = { top: host.scrollTop, left: host.scrollLeft };
-            observer = new MutationObserver(() => {
-              changedAt = performance.now();
-            });
-            observer.observe(main, {
-              subtree: true,
-              childList: true,
-              characterData: true,
-              attributes: true,
+      let visibleTurnCount = 0;
+      let batchStart = 0;
+      let batchSize = incremental ? 8 : Number.MAX_SAFE_INTEGER;
+      let totalVisible = Infinity;
+      let windowUnsettled = false;
+      let windowStreaming = false;
+      let windowBusy = false;
+      let windowGapRetry = false;
+      const maxJobBatches = limits.messages * 4;
+
+      const onRegion = (main: Element, turns: readonly Element[]) => {
+        visibleTurnCount = turns.length;
+        if (tracer) lastKnownTurns = turns;
+        if (region && region !== main) throw new CaptureStop("source-lost");
+        const candidate = turns[0]
+          ? scrollHost(turns[0])
+          : (host ?? scrollHost(main));
+        if (!candidate || turns.some((turn) => scrollHost(turn) !== candidate))
+          throw new CaptureStop("invalid-source");
+        if (host && host !== candidate) {
+          if (tracer) {
+            tracer.record({
+              kind: "scroll-container",
+              candidateCount: countScrollCandidates(turns[0] ?? main),
+              containerId: tracer.aliasContainer(candidate),
+              category: classifyScrollContainer(candidate, source),
+              changed: true,
+              reason: "container-changed",
+              scrollTop: Math.round(candidate.scrollTop * 10) / 10,
+              scrollHeight: Math.round(candidate.scrollHeight),
+              clientHeight: Math.round(candidate.clientHeight),
             });
           }
-        },
-        beforeMessage(message, walk) {
-          if (!allowDetailsExpansion) return;
-          const id = message.getAttribute("data-message-id");
-          if (!id?.trim()) return;
-          walk(message, (node) => {
-            if (
-              !(node instanceof Element) ||
-              node.matches(
-                mathRoot + ", form, button, [role=button], [role=toolbar]",
-              )
-            )
-              return false;
-            if (
-              node instanceof HTMLDetailsElement &&
-              !node.open &&
-              !node.hasAttribute("name") &&
-              !node.hasAttribute("ontoggle") &&
-              node.firstElementChild?.matches("summary") &&
-              !expansion.has(node)
-            ) {
-              if (expansion.size === defaults.steps) {
-                warn(
-                  "dynamic-limit",
-                  `Dynamic capture exceeded details-expansion limit (${expansion.size + 1} > ${defaults.steps}) during details-expansion.`,
-                );
-                throw new CaptureStop("data-limit");
-              }
-              expansion.set(node, { owner: message, id });
-              node.open = true;
-              expandedThisSample = true;
-            }
-            return true;
+          throw new CaptureStop("source-lost");
+        }
+        if (!region) {
+          region = main;
+          host = candidate;
+          if (tracer) {
+            tracer.record({
+              kind: "scroll-container",
+              candidateCount: countScrollCandidates(turns[0] ?? main),
+              containerId: tracer.aliasContainer(candidate),
+              category: classifyScrollContainer(candidate, source),
+              changed: false,
+              reason: "initial-selection",
+              scrollTop: Math.round(candidate.scrollTop * 10) / 10,
+              scrollHeight: Math.round(candidate.scrollHeight),
+              clientHeight: Math.round(candidate.clientHeight),
+            });
+          }
+          scrollEvents =
+            candidate === source.scrollingElement ? source : candidate;
+          scrollEvents.addEventListener("scroll", scrolled);
+          original = { top: host.scrollTop, left: host.scrollLeft };
+          lastValidatedScrollTop = host.scrollTop;
+          observer = new MutationObserver(() => {
+            changedAt = performance.now();
+            if (tracer) mutationCount++;
           });
-        },
-      });
-      if (!sameSource()) throw new CaptureStop("source-lost");
-      if (!host || !region) {
-        for (const item of result.diagnostics) warn(item.code, item.message);
-        throw new CaptureStop(
-          result.diagnostics.some(({ code }) => code === "static-limit")
-            ? "data-limit"
-            : "invalid-source",
-        );
-      }
-      const now = performance.now();
-      if (now >= deadline) {
-        warn(
-          "dynamic-limit",
-          `Dynamic capture exceeded time limit (${Math.round(now - start)} ms >= ${limits.timeMs} ms) during scroll-traversal.`,
-        );
-        throw new CaptureStop("time-limit");
-      }
-      if (result.diagnostics.some(({ code }) => code === "static-limit")) {
-        for (const item of result.diagnostics) warn(item.code, item.message);
-        throw new CaptureStop("data-limit");
-      }
-      const streaming = result.diagnostics.some(
-        ({ code }) => code === "streaming",
-      );
-      const busy =
-        region.closest('[aria-busy="true"]') ||
-        host.closest('[aria-busy="true"]');
-      const unsettled =
-        scrollPending ||
-        expandedThisSample ||
-        now - Math.max(changedAt, movedAt) < limits.sampleMs;
-      if (streaming || busy || unsettled) {
-        // Discard any pending visual entries from unsettled/streaming observations.
-        assetCollector?.clearPending();
-        waitingSince ??= now;
-        progress(true);
-        if (now - waitingSince >= limits.waitMs)
+          observer.observe(main, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            attributes: true,
+          });
+        }
+      };
+
+      // Phase A (incremental): locate conversation beginning via lightweight discovery only
+      // (no semantic extraction, asset resolution, or hash accumulation during upward scroll).
+      maybeHeartbeat();
+      if (incremental && !topEdgeReached) {
+        const obs = observeChatGPT(source, signal, () => undefined, onRegion, {
+          startMessageIndex: 0,
+          maxMessages: 1,
+        });
+        if (!sameSource()) throw new CaptureStop("source-lost");
+        if (!host || !region) {
+          for (const item of obs.diagnostics) warn(item.code, item.message);
           throw new CaptureStop(
-            streaming ? "stream-timeout" : "loading-timeout",
+            obs.diagnostics.some(({ code }) => code === "static-limit")
+              ? "data-limit"
+              : "invalid-source",
           );
-        await pause(
-          Math.max(
-            0,
-            Math.min(
-              limits.sampleMs,
-              deadline - now,
-              limits.waitMs - (now - waitingSince),
+        }
+        const now = performance.now();
+        if (now >= deadline) {
+          warn(
+            "dynamic-limit",
+            `Dynamic capture exceeded time limit (${Math.round(now - start)} ms >= ${limits.timeMs} ms) during top-positioning.`,
+          );
+          throw new CaptureStop("time-limit");
+        }
+        if (obs.diagnostics.some(({ code }) => code === "static-limit")) {
+          for (const item of obs.diagnostics) warn(item.code, item.message);
+          throw new CaptureStop("data-limit");
+        }
+        const streaming = obs.diagnostics.some(
+          ({ code }) => code === "streaming",
+        );
+        const busy =
+          region.closest('[aria-busy="true"]') ||
+          host.closest('[aria-busy="true"]');
+        const unsettled =
+          scrollPending || now - Math.max(changedAt, movedAt) < limits.sampleMs;
+        if (tracer) {
+          const visIds = obs.visibleMessageIds ?? [];
+          tracer.record({
+            kind: "observation",
+            phase: "phase-a",
+            step: steps,
+            direction: -1,
+            scrollTop: Math.round(host.scrollTop * 10) / 10,
+            scrollHeight: Math.round(host.scrollHeight),
+            clientHeight: Math.round(host.clientHeight),
+            mutationCount,
+            streaming,
+            busy: Boolean(busy),
+            unsettled,
+            atEdge: host.scrollTop <= EDGE_TOLERANCE_PX,
+            visibleTurns: obs.totalVisibleMessages ?? visibleTurnCount,
+            extractedTurns: 0,
+            batchIndex: 0,
+            batchSize: 1,
+            knownCount: ordered.length,
+            acknowledgedCount: persistedSequence,
+            retainedCount: Math.max(0, ordered.length - nextPersistIndex),
+            visibleAliases: tracer.aliasIds(visIds),
+            extractedAliases: [],
+            domReplacedCount: countTurnDomReplacements(visIds),
+            fastPathSkipped: false,
+          });
+        }
+        if (streaming || busy || unsettled) {
+          const hiddenSchedulingOnly =
+            source.visibilityState === "hidden" && !streaming && !busy;
+          if (hiddenSchedulingOnly) {
+            waitingSince = undefined;
+          } else {
+            waitingSince ??= now;
+          }
+          progress(true);
+          if (
+            !hiddenSchedulingOnly &&
+            waitingSince !== undefined &&
+            now - waitingSince >= limits.waitMs
+          )
+            throw new CaptureStop(
+              streaming ? "stream-timeout" : "loading-timeout",
+            );
+          await pause(
+            Math.max(
+              0,
+              Math.min(
+                limits.sampleMs,
+                deadline - now,
+                waitingSince !== undefined
+                  ? limits.waitMs - (now - waitingSince)
+                  : limits.sampleMs,
+              ),
             ),
-          ),
+            signal,
+          );
+          continue;
+        }
+        waitingSince = undefined;
+        for (const { code } of obs.diagnostics) {
+          if (
+            code === "ambiguous-order" ||
+            code === "duplicate-identity" ||
+            code === "ambiguous-message"
+          )
+            orderingConflict(code, visibleTurnCount);
+        }
+        if (obs.detection !== "conversation") {
+          for (const item of obs.diagnostics) warn(item.code, item.message);
+          throw new CaptureStop("invalid-source");
+        }
+        const maximum = Math.max(0, host.scrollHeight - host.clientHeight);
+        if (host.scrollTop <= EDGE_TOLERANCE_PX) {
+          consecutiveNoProgress = 0;
+          const edge = `top:${maximum}:${(obs.visibleMessageIds ?? []).join("\0")}:${obs.totalVisibleMessages ?? 0}`;
+          if (edge === priorEdge) {
+            topStableTicks++;
+            if (topStableTicks >= TOP_STABLE_TICKS - 1) {
+              topEdgeReached = true;
+              direction = 1;
+              priorEdge = undefined;
+              topStableTicks = 0;
+              lastValidatedScrollTop = host.scrollTop;
+              maybeHeartbeat(true);
+              continue;
+            }
+          } else {
+            priorEdge = edge;
+            topStableTicks = 0;
+          }
+        } else {
+          priorEdge = undefined;
+          topStableTicks = 0;
+          if (steps >= limits.steps) {
+            warn(
+              "dynamic-limit",
+              `Dynamic capture exceeded scroll-steps limit (${steps + 1} > ${limits.steps}) during top-positioning. (phaseA ${phaseASteps}, phaseB ${phaseBSteps}, gaps ${gapRecoveryCount}, noProgress ${noProgressCount}, viewport ${host.clientHeight}px, scrollH ${host.scrollHeight}px)`,
+            );
+            throw new CaptureStop("step-limit");
+          }
+          steps++;
+          phaseASteps++;
+          const jump =
+            host.scrollTop < host.clientHeight * 3
+              ? Math.max(1, Math.floor(host.clientHeight * 0.75))
+              : Math.max(
+                  Math.max(1, Math.floor(host.clientHeight * 3)),
+                  Math.floor(host.scrollTop * 0.5),
+                );
+          const top = Math.max(0, host.scrollTop - jump);
+          const beforeTop = host.scrollTop;
+          const phaseAReason =
+            beforeTop < host.clientHeight * 3
+              ? "phase-a-approach"
+              : "phase-a-fast";
+          host.scrollTo({ top, behavior: "instant" });
+          const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
+          if (tracer) {
+            tracer.record({
+              kind: "scroll",
+              phase: "phase-a",
+              step: steps,
+              direction: -1,
+              requestedTop: Math.round(top * 10) / 10,
+              beforeTop: Math.round(beforeTop * 10) / 10,
+              afterTop: Math.round(host.scrollTop * 10) / 10,
+              moved,
+              scrollHeight: Math.round(host.scrollHeight),
+              clientHeight: Math.round(host.clientHeight),
+              reason: phaseAReason,
+            });
+          }
+          if (moved) {
+            scrollPending = true;
+            consecutiveNoProgress = 0;
+          } else {
+            noProgressCount++;
+            consecutiveNoProgress++;
+            if (consecutiveNoProgress >= MAX_CONSECUTIVE_NO_PROGRESS) {
+              warn(
+                "dynamic-limit",
+                `Dynamic capture could not make scroll progress during top-positioning (${consecutiveNoProgress} no-progress attempts, phaseA ${phaseASteps}, viewport ${host.clientHeight}px, scrollH ${host.scrollHeight}px).`,
+              );
+              throw new CaptureStop("step-limit");
+            }
+          }
+          movedAt = performance.now();
+        }
+        await pause(
+          Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
           signal,
         );
         continue;
       }
-      waitingSince = undefined;
-      for (const item of result.diagnostics) warn(item.code, item.message);
-      if (!result.snapshot) {
-        const codes = result.diagnostics.map(({ code }) => code);
-        if (
-          codes.some(
-            (code) =>
-              code === "ambiguous-order" || code === "duplicate-identity",
-          )
-        )
-          throw new CaptureStop("ordering-conflict");
-        throw new CaptureStop(
-          codes.includes("static-limit") ? "data-limit" : "invalid-source",
-        );
-      }
 
-      let windowBlocks = result.snapshot.blocks;
-      if (assetCollector) {
-        // Resolve and retain assets ONLY from settled observations before scrolling away.
-        const sourceOrigin =
-          URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
-        const resolved = await assetCollector.resolvePending({
-          sourceOrigin,
+      // Phase B fast-path: skip redundant semantic re-extraction if the exact same
+      // validated message set remains rendered and untouched since last extraction.
+      let skipExtraction = false;
+      if (
+        incremental &&
+        topEdgeReached &&
+        gapRecoveryAttempts === 0 &&
+        ordered.length > 0 &&
+        lastValidatedIdsKey !== "" &&
+        changedAt <= lastExtractedAt
+      ) {
+        const probe = observeChatGPT(
+          source,
           signal,
-          issue: warn,
-          persistAsset,
-          isStillValid: sameSource,
-        });
+          () => undefined,
+          onRegion,
+          { startMessageIndex: 0, maxMessages: 1 },
+        );
         if (!sameSource()) throw new CaptureStop("source-lost");
-        capturedAssets = resolved.assets;
-        capturedBlobs = resolved.blobs;
-        windowBlocks = rewriteBlockAssetIds(
-          windowBlocks,
-          resolved.idMap,
-          resolved.failedTempIds,
+        const probeBusy =
+          region?.closest('[aria-busy="true"]') ||
+          host?.closest('[aria-busy="true"]');
+        const probeStreaming = probe.diagnostics.some(
+          ({ code }) => code === "streaming",
         );
+        const probeUnsettled =
+          scrollPending ||
+          performance.now() - Math.max(changedAt, movedAt) < limits.sampleMs;
+        if (
+          !probeBusy &&
+          !probeStreaming &&
+          !probeUnsettled &&
+          probe.detection === "conversation" &&
+          (probe.visibleMessageIds ?? []).join("\0") === lastValidatedIdsKey
+        ) {
+          waitingSince = undefined;
+          skipExtraction = true;
+          if (host) lastValidatedScrollTop = host.scrollTop;
+          if (!initialWindowConfirmed && phaseBSteps > 0) {
+            initialWindowConfirmed = true;
+            confirmReason = "downward-step";
+            initialConfirmationObservations++;
+          }
+          if (tracer && host) {
+            const visIds = probe.visibleMessageIds ?? [];
+            const visAliases = tracer.aliasIds(visIds);
+            const maxScroll = Math.max(
+              0,
+              host.scrollHeight - host.clientHeight,
+            );
+            tracer.record({
+              kind: "observation",
+              phase: "phase-b",
+              step: steps,
+              direction: direction < 0 ? -1 : 1,
+              scrollTop: Math.round(host.scrollTop * 10) / 10,
+              scrollHeight: Math.round(host.scrollHeight),
+              clientHeight: Math.round(host.clientHeight),
+              mutationCount,
+              streaming: false,
+              busy: false,
+              unsettled: false,
+              atEdge: maxScroll - host.scrollTop <= EDGE_TOLERANCE_PX,
+              visibleTurns: probe.totalVisibleMessages ?? visibleTurnCount,
+              extractedTurns: 0,
+              batchIndex: 0,
+              batchSize,
+              knownCount: ordered.length,
+              acknowledgedCount: persistedSequence,
+              retainedCount: Math.max(0, ordered.length - nextPersistIndex),
+              visibleAliases: visAliases,
+              extractedAliases: [],
+              domReplacedCount: countTurnDomReplacements(visIds),
+              fastPathSkipped: true,
+            });
+            tracer.markValidated({
+              scrollTop: host.scrollTop,
+              scrollHeight: host.scrollHeight,
+              clientHeight: host.clientHeight,
+              aliases: visAliases,
+            });
+          }
+        }
       }
 
-      const window: Record[] = [];
-      for (const block of windowBlocks) {
-        if (signal?.aborted) throw new CaptureStop("cancelled");
-        const id = block.provenance.sourceId;
-        if (!id) throw new CaptureStop("missing-identity");
-        // Hash normalized block structure with Web Crypto SHA-256 and discard the JSON string immediately.
-        const serialized = JSON.stringify(block, (key, value: unknown) =>
-          key === "id" || key === "sourceOrder" ? undefined : value,
-        );
-        const contentHash = await sha256HexFromText(serialized);
-        if (signal?.aborted) throw new CaptureStop("cancelled");
-        window.push({
-          id,
-          block,
-          contentHash,
-          serializedBytes: serialized.length,
-        });
-      }
-      const merged = merge(ordered, window);
-      if (merged.ordered.length > limits.messages) {
-        warn(
-          "dynamic-limit",
-          `Dynamic capture exceeded messages limit (${merged.ordered.length} > ${limits.messages}) during window-merge.`,
-        );
-        throw new CaptureStop("data-limit");
-      }
-      const mergedBytes = merged.ordered.reduce(
-        (size, record) => size + record.serializedBytes,
-        0,
-      );
-      if (mergedBytes > limits.characters) {
-        warn(
-          "dynamic-limit",
-          incremental
-            ? `Dynamic capture exceeded total-document byte limit (${mergedBytes} > ${limits.characters}) during window-merge.`
-            : `Dynamic capture exceeded signature-characters limit (${mergedBytes} > ${limits.characters}) during window-merge.`,
-        );
-        throw new CaptureStop("data-limit");
-      }
-      ordered = merged.ordered;
-      totalSerializedBytes = mergedBytes;
-      duplicateObservations += merged.duplicates;
-      header ??= result.snapshot.header;
-
-      const retainedBlocksNow = ordered.reduce(
-        (n, rec) => n + (rec.block ? 1 : 0),
-        0,
-      );
-      if (retainedBlocksNow > peakRetainedBlocks)
-        peakRetainedBlocks = retainedBlocksNow;
-      const retainedBlobsNow = assetCollector?.retainedBlobCount() ?? 0;
-      if (retainedBlobsNow > peakRetainedBlobs)
-        peakRetainedBlobs = retainedBlobsNow;
-
-      async function flushPersistedBlocks() {
+      async function flushPersistedBlocks(holdBack = FLUSH_HOLD_BACK) {
         if (!onPersistBlock || !topEdgeReached || !header) return;
+        if (!initialWindowConfirmed && holdBack > 0) return;
+        const ackBefore = persistedSequence;
+        const retainedBefore = Math.max(0, ordered.length - nextPersistIndex);
+        const flushedIds: string[] = [];
         const docId = requestedDocumentId ?? header.id;
-        while (nextPersistIndex < ordered.length) {
+        const flushUntil = Math.max(
+          nextPersistIndex,
+          ordered.length - holdBack,
+        );
+        while (nextPersistIndex < flushUntil) {
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const rec = ordered[nextPersistIndex];
           const messageNumber = nextPersistIndex + 1;
           nextPersistIndex++;
+          if (rec) {
+            acknowledgedIds.add(rec.id);
+            for (const d of rec.diagnostics ?? []) {
+              acknowledgedDiagnostics.set(`${d.code}:${d.message}`, d);
+            }
+            rec.diagnostics = undefined;
+            if (tracer) flushedIds.push(rec.id);
+          }
           if (!rec?.block) continue;
           if (
             selectedMessageIndices &&
             !selectedMessageIndices.has(messageNumber)
           ) {
-            // Never persist unselected messages or their binary assets.
-            for (const assetId of collectBlockAssetIds(rec.block)) {
-              if (!persistedAssetIds.has(assetId)) {
-                assetCollector?.releaseBlob(assetId);
-              }
-            }
+            // Never send unselected blocks or their assets to storage.
             rec.block = undefined;
             continue;
           }
@@ -585,13 +1431,16 @@ export async function captureDynamicChatGPT(
           const assetIds = collectBlockAssetIds(rec.block);
           const assetsToPersist: { ref: AssetReference; blob: Blob }[] = [];
           for (const assetId of assetIds) {
+            // Comparison-only placeholders must never enter persisted content.
+            if (assetId.startsWith("ack-visual:")) {
+              throw new CaptureStop("capture-failed");
+            }
             if (persistedAssetIds.has(assetId)) continue;
             const ref = assetCollector?.getAssetRef(assetId);
             const blob = assetCollector?.getBlob(assetId);
-            if (ref && blob) {
-              assetsToPersist.push({ ref, blob });
-              persistedAssetIds.add(assetId);
-            }
+            if (!ref || !blob) throw new CaptureStop("capture-failed");
+            assetsToPersist.push({ ref, blob });
+            persistedAssetIds.add(assetId);
           }
           await onPersistBlock({
             sequence: persistedSequence,
@@ -605,23 +1454,901 @@ export async function captureDynamicChatGPT(
             assetCollector?.releaseBlob(ref.id);
           }
         }
+        const retainedAssetIds = new Set<string>();
+        for (let i = nextPersistIndex; i < ordered.length; i++) {
+          const blk = ordered[i]?.block;
+          if (blk) collectBlockAssetIds(blk, retainedAssetIds);
+        }
+        for (const { id } of capturedAssets) {
+          if (!persistedAssetIds.has(id) && !retainedAssetIds.has(id)) {
+            assetCollector?.releaseBlob(id);
+          }
+        }
+        if (tracer && flushedIds.length > 0) {
+          tracer.record({
+            kind: "persist",
+            ackBefore,
+            ackAfter: persistedSequence,
+            retainedBefore,
+            retainedAfter: Math.max(0, ordered.length - nextPersistIndex),
+            acknowledgedAliases: tracer.aliasIds(flushedIds),
+            blockedByGap: gapRecoveryAttempts > 0,
+          });
+        }
       }
 
-      if (topEdgeReached) {
+      while (!skipExtraction && batchStart < totalVisible) {
+        if (signal?.aborted) throw new CaptureStop("cancelled");
+        if (!sameSource()) throw new CaptureStop("source-lost");
+        if (performance.now() >= deadline) {
+          warn(
+            "dynamic-limit",
+            `Dynamic capture exceeded time limit (${Math.round(performance.now() - start)} ms >= ${limits.timeMs} ms) during scroll-traversal.`,
+          );
+          throw new CaptureStop("time-limit");
+        }
+        if (incremental) {
+          if (batchCount >= maxJobBatches) {
+            warn(
+              "dynamic-limit",
+              `Dynamic capture exceeded extraction-batches limit (${batchCount + 1} > ${maxJobBatches}) during batch-extraction.`,
+            );
+            throw new CaptureStop("data-limit");
+          }
+          batchCount++;
+        }
+        const result = captureChatGPTDocument(source, signal, {
+          assets: assetCollector,
+          ...(incremental
+            ? {
+                batch: {
+                  startMessageIndex: batchStart,
+                  maxMessages: batchSize,
+                },
+                acknowledgedIds,
+              }
+            : {}),
+          onRegion,
+          beforeMessage(message, walk) {
+            if (!allowDetailsExpansion) return;
+            const id = message.getAttribute("data-message-id");
+            if (!id?.trim()) return;
+            walk(message, (node) => {
+              if (
+                !(node instanceof Element) ||
+                node.matches(
+                  mathRoot + ", form, button, [role=button], [role=toolbar]",
+                )
+              )
+                return false;
+              if (
+                node instanceof HTMLDetailsElement &&
+                !node.open &&
+                !node.hasAttribute("name") &&
+                !node.hasAttribute("ontoggle") &&
+                node.firstElementChild?.matches("summary") &&
+                !expansion.has(node)
+              ) {
+                if (expansion.size === defaults.steps) {
+                  warn(
+                    "dynamic-limit",
+                    `Dynamic capture exceeded details-expansion limit (${expansion.size + 1} > ${defaults.steps}) during details-expansion.`,
+                  );
+                  throw new CaptureStop("data-limit");
+                }
+                expansion.set(node, { owner: message, id });
+                node.open = true;
+                expandedThisSample = true;
+              }
+              return true;
+            });
+          },
+        });
+        if (!sameSource()) throw new CaptureStop("source-lost");
+        if (
+          incremental &&
+          batchSize > 1 &&
+          result.diagnostics.some(({ code }) => code === "static-limit")
+        ) {
+          assetCollector?.clearPending();
+          batchSize = 1;
+          continue;
+        }
+        if (!host || !region) {
+          for (const item of result.diagnostics) warn(item.code, item.message);
+          throw new CaptureStop(
+            result.diagnostics.some(({ code }) => code === "static-limit")
+              ? "data-limit"
+              : "invalid-source",
+          );
+        }
+        const now = performance.now();
+        if (now >= deadline) {
+          warn(
+            "dynamic-limit",
+            `Dynamic capture exceeded time limit (${Math.round(now - start)} ms >= ${limits.timeMs} ms) during scroll-traversal.`,
+          );
+          throw new CaptureStop("time-limit");
+        }
+        if (result.diagnostics.some(({ code }) => code === "static-limit")) {
+          for (const item of result.diagnostics) warn(item.code, item.message);
+          throw new CaptureStop("data-limit");
+        }
+        const streaming = result.diagnostics.some(
+          ({ code }) => code === "streaming",
+        );
+        const busy =
+          region.closest('[aria-busy="true"]') ||
+          host.closest('[aria-busy="true"]');
+        const unsettled =
+          scrollPending ||
+          expandedThisSample ||
+          now - Math.max(changedAt, movedAt) < limits.sampleMs;
+        const awaitingAsset =
+          assetCollector?.hasPendingImageWithoutSource() &&
+          (waitingSince === undefined || now - waitingSince < limits.waitMs);
+        if (streaming || busy || unsettled || awaitingAsset) {
+          if (tracer) {
+            const visIds = result.visibleMessageIds ?? [];
+            const maxScroll = Math.max(
+              0,
+              host.scrollHeight - host.clientHeight,
+            );
+            tracer.record({
+              kind: "observation",
+              phase: topEdgeReached ? "phase-b" : "phase-a",
+              step: steps,
+              direction: direction < 0 ? -1 : 1,
+              scrollTop: Math.round(host.scrollTop * 10) / 10,
+              scrollHeight: Math.round(host.scrollHeight),
+              clientHeight: Math.round(host.clientHeight),
+              mutationCount,
+              streaming,
+              busy: Boolean(busy),
+              unsettled: unsettled || Boolean(awaitingAsset),
+              atEdge:
+                direction < 0
+                  ? host.scrollTop <= EDGE_TOLERANCE_PX
+                  : maxScroll - host.scrollTop <= EDGE_TOLERANCE_PX,
+              visibleTurns: result.totalVisibleMessages ?? visibleTurnCount,
+              extractedTurns: 0,
+              batchIndex: batchStart,
+              batchSize,
+              knownCount: ordered.length,
+              acknowledgedCount: persistedSequence,
+              retainedCount: Math.max(0, ordered.length - nextPersistIndex),
+              visibleAliases: tracer.aliasIds(visIds),
+              extractedAliases: [],
+              domReplacedCount: countTurnDomReplacements(visIds),
+              fastPathSkipped: false,
+            });
+          }
+          assetCollector?.clearPending();
+          windowUnsettled = true;
+          windowStreaming = streaming;
+          windowBusy = Boolean(busy);
+          break;
+        }
+        waitingSince = undefined;
+        for (const { code } of result.diagnostics) {
+          if (
+            code === "ambiguous-order" ||
+            code === "duplicate-identity" ||
+            code === "ambiguous-message"
+          )
+            orderingConflict(code, visibleTurnCount);
+        }
+        if (!result.snapshot) {
+          for (const item of result.diagnostics) warn(item.code, item.message);
+          throw new CaptureStop("invalid-source");
+        }
+
+        totalVisible =
+          result.totalVisibleMessages ?? result.snapshot.blocks.length;
+        const preRewriteBlocks = result.snapshot.blocks;
+        const visualsByMessageId = result.visualsByMessageId;
+        let windowBlocks = preRewriteBlocks;
+        const sourceOrigin =
+          URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
+        const windowAssetDiags: Diagnostic[] = [];
+        const matchedAssetDiagKeys = new Set<string>();
+        const failedAssetsByMsgId = new Map<string, Diagnostic[]>();
+        if (assetCollector) {
+          // Resolve and retain assets ONLY from settled unacknowledged observations before scrolling away.
+          const resolved = await assetCollector.resolvePending({
+            sourceOrigin,
+            signal,
+            issue: (code, message) => {
+              windowAssetDiags.push({ code, message, severity: "warning" });
+            },
+            persistAsset: incremental ? undefined : persistAsset,
+            ...(incremental ? { persistedAssetIds } : {}),
+            omitOccurrenceMetadata: selectedMessageIndices !== undefined,
+            isStillValid: sameSource,
+          });
+          if (!sameSource()) throw new CaptureStop("source-lost");
+          capturedAssets = resolved.assets;
+          if (!incremental) capturedBlobs = resolved.blobs;
+          if (visualsByMessageId) {
+            for (const [msgId, descriptors] of visualsByMessageId.entries()) {
+              for (const desc of descriptors) {
+                if (!desc.tempId) continue;
+                const mappedId = resolved.idMap.get(desc.tempId);
+                if (mappedId) {
+                  desc.resolvedSha256 =
+                    assetCollector.getAssetRef(mappedId)?.sha256;
+                } else {
+                  const fail = resolved.failedTempIds.get(desc.tempId);
+                  if (fail) {
+                    desc.resolvedSha256 = `failed:${fail.code}`;
+                    matchedAssetDiagKeys.add(`${fail.code}:${fail.reason}`);
+                    const list = failedAssetsByMsgId.get(msgId) ?? [];
+                    list.push({
+                      code: fail.code,
+                      message: fail.reason,
+                      severity: "warning",
+                    });
+                    failedAssetsByMsgId.set(msgId, list);
+                  }
+                }
+              }
+            }
+          }
+          // Only rewrite unacknowledged blocks; acknowledged blocks use comparison-only placeholders.
+          windowBlocks = preRewriteBlocks.map((blk) => {
+            const msgId = blk.provenance.sourceId;
+            if (incremental && msgId && acknowledgedIds.has(msgId)) return blk;
+            return rewriteBlockAssetIds(
+              [blk],
+              resolved.idMap,
+              resolved.failedTempIds,
+            )[0]!;
+          });
+        }
+
+        const orderedById = new Map(ordered.map((r) => [r.id, r]));
+        const window: Record[] = [];
+        const windowIds = new Set<string>();
+        for (let idx = 0; idx < windowBlocks.length; idx++) {
+          if (signal?.aborted) throw new CaptureStop("cancelled");
+          const block = windowBlocks[idx]!;
+          const preBlock = preRewriteBlocks[idx]!;
+          const id = block.provenance.sourceId;
+          if (!id) throw new CaptureStop("missing-identity");
+          if (windowIds.has(id))
+            orderingConflict("duplicate-identity", windowBlocks.length);
+          windowIds.add(id);
+          const serialized = JSON.stringify(block, (key, value: unknown) =>
+            key === "id" || key === "sourceOrder" ? undefined : value,
+          );
+          const serializedBytes = encoder.encode(serialized).byteLength;
+          // Text-node boundaries from neutral wrappers are not meaningful content.
+          const signature = encoder.encode(
+            JSON.stringify(block, (key, value: unknown) => {
+              if (key === "id" || key === "sourceOrder") return undefined;
+              return Array.isArray(value) ? joinTextRuns(value) : value;
+            }),
+          );
+          let contentHash = await sha256HexFromBytes(signature.buffer);
+          const semanticContinuityHash = await computeSemanticContinuityHash(
+            preBlock,
+            encoder,
+          );
+          let categories = await computeCategoryFingerprints(block, encoder);
+          const rawDescriptors = visualsByMessageId?.get(id);
+
+          // Option 1A: For already-acknowledged messages, verify semantic continuity and
+          // visual occurrence descriptors, running bounded targeted revalidation only when
+          // meaningful source/structural changes are indicated.
+          let awaitingAckImage = false;
+          if (incremental && acknowledgedIds.has(id)) {
+            const prior = orderedById.get(id);
+            if (
+              prior &&
+              prior.semanticContinuityHash === semanticContinuityHash
+            ) {
+              const prevVis = prior.visualDescriptors ?? [];
+              const nextVis = rawDescriptors ?? [];
+              let assetMatches = prevVis.length === nextVis.length;
+              if (assetMatches) {
+                for (let k = 0; k < prevVis.length; k++) {
+                  const a = prevVis[k]!;
+                  const b = nextVis[k]!;
+                  if (a.kind !== b.kind || (a.alt ?? "") !== (b.alt ?? "")) {
+                    assetMatches = false;
+                    break;
+                  }
+                  if (
+                    a.sourceKey !== b.sourceKey ||
+                    a.structuralKey !== b.structuralKey
+                  ) {
+                    if (b.kind === "image" && b.element) {
+                      const img =
+                        b.element instanceof HTMLImageElement
+                          ? b.element
+                          : b.element.querySelector("img");
+                      const src = (
+                        img?.currentSrc ||
+                        img?.getAttribute("src") ||
+                        ""
+                      ).trim();
+                      const nowCheck = performance.now();
+                      if (
+                        (!src || Boolean(img && !img.complete)) &&
+                        (waitingSince === undefined ||
+                          nowCheck - waitingSince < limits.waitMs)
+                      ) {
+                        awaitingAckImage = true;
+                        break;
+                      }
+                    }
+                    const revalidated = await revalidateVisualElement(
+                      b,
+                      sourceOrigin,
+                      signal,
+                    );
+                    if (!a.resolvedSha256 || revalidated !== a.resolvedSha256) {
+                      assetMatches = false;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (awaitingAckImage) {
+                windowUnsettled = true;
+                break;
+              }
+              if (assetMatches) {
+                contentHash = prior.contentHash;
+                categories = prior.categories;
+              } else {
+                contentHash = "ack-asset-changed";
+                categories = {
+                  ...prior.categories,
+                  assets: "ack-asset-changed",
+                };
+              }
+            }
+          }
+
+          // Strip DOM element references before storing descriptors so detached nodes are never retained.
+          const storedDescriptors = rawDescriptors?.map(
+            ({ kind, alt, sourceKey, structuralKey, resolvedSha256 }) => ({
+              kind,
+              ...(alt ? { alt } : {}),
+              sourceKey,
+              structuralKey,
+              ...(resolvedSha256 ? { resolvedSha256 } : {}),
+            }),
+          );
+          const recDiagMap = new Map<string, Diagnostic>();
+          for (const d of result.diagnosticsByMessageId?.get(id) ?? []) {
+            if (recDiagMap.size < 32)
+              recDiagMap.set(`${d.code}:${d.message}`, d);
+          }
+          for (const d of failedAssetsByMsgId.get(id) ?? []) {
+            if (recDiagMap.size < 32)
+              recDiagMap.set(`${d.code}:${d.message}`, d);
+          }
+          if (signal?.aborted) throw new CaptureStop("cancelled");
+          window.push({
+            id,
+            block,
+            contentHash,
+            semanticContinuityHash,
+            categories,
+            serializedBytes,
+            ...(storedDescriptors?.length
+              ? { visualDescriptors: storedDescriptors }
+              : {}),
+            ...(recDiagMap.size > 0
+              ? { diagnostics: [...recDiagMap.values()] }
+              : {}),
+          });
+        }
+
+        if (windowUnsettled) {
+          assetCollector?.clearPending();
+          break;
+        }
+        const traceMultiBatch = batchStart > 0 || totalVisible > batchSize;
+        if (tracer) {
+          const visIds = result.visibleMessageIds ?? [];
+          const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight);
+          tracer.record({
+            kind: "observation",
+            phase: topEdgeReached ? "phase-b" : "phase-a",
+            step: steps,
+            direction: direction < 0 ? -1 : 1,
+            scrollTop: Math.round(host.scrollTop * 10) / 10,
+            scrollHeight: Math.round(host.scrollHeight),
+            clientHeight: Math.round(host.clientHeight),
+            mutationCount,
+            streaming: false,
+            busy: false,
+            unsettled: false,
+            atEdge:
+              direction < 0
+                ? host.scrollTop <= EDGE_TOLERANCE_PX
+                : maxScroll - host.scrollTop <= EDGE_TOLERANCE_PX,
+            visibleTurns: totalVisible,
+            extractedTurns: window.length,
+            batchIndex: batchStart,
+            batchSize,
+            knownCount: ordered.length,
+            acknowledgedCount: persistedSequence,
+            retainedCount: Math.max(0, ordered.length - nextPersistIndex),
+            visibleAliases: tracer.aliasIds(visIds),
+            extractedAliases: tracer.aliasIds(window.map((r) => r.id)),
+            domReplacedCount: countTurnDomReplacements(visIds),
+            fastPathSkipped: false,
+          });
+        }
+        const reconcileMetrics = buildReconcileMetrics(ordered, window);
+        let merged: { ordered: Record[]; duplicates: number; retry: boolean };
+        try {
+          if (
+            incremental &&
+            batchSize === 1 &&
+            batchStart > 0 &&
+            window.length === 1 &&
+            ordered.length > 0 &&
+            !ordered.some((rec) => rec.id === window[0]!.id) &&
+            result.visibleMessageIds?.[batchStart - 1] ===
+              ordered[ordered.length - 1]?.id
+          ) {
+            merged = {
+              ordered: [...ordered, window[0]!],
+              duplicates: 0,
+              retry: false,
+            };
+          } else {
+            merged = merge(
+              ordered,
+              window,
+              nextPersistIndex,
+              (category, affected, diffCategory, insertionKind) => {
+                if (tracer && reconcileMetrics) {
+                  tracer.record({
+                    kind: "reconcile",
+                    phase: topEdgeReached ? "phase-b" : "phase-a",
+                    outcome: "conflict",
+                    conflictKind: category,
+                    ...(insertionKind ? { insertionKind } : {}),
+                    ...reconcileMetrics,
+                    affectsProcessed: Boolean(affected),
+                    multiBatch: traceMultiBatch,
+                    initialConfirmed: initialWindowConfirmed,
+                    confirmReason,
+                  });
+                }
+                return orderingConflict(
+                  category,
+                  window.length,
+                  affected,
+                  diffCategory,
+                  category === "content-changed"
+                    ? `${conflictRetries}/${MAX_CONFLICT_RETRIES} exhausted`
+                    : undefined,
+                  insertionKind,
+                );
+              },
+              (mismatch) => {
+                if (!mismatch.affectsProcessed) {
+                  if (
+                    pendingCandidate &&
+                    pendingCandidate.index === mismatch.index &&
+                    pendingCandidate.hash === mismatch.incoming.contentHash
+                  ) {
+                    pendingCandidate = undefined;
+                    conflictRetries = 0;
+                    return "accept-updated";
+                  }
+                  if (conflictRetries < MAX_CONFLICT_RETRIES) {
+                    pendingCandidate = {
+                      index: mismatch.index,
+                      hash: mismatch.incoming.contentHash,
+                    };
+                    conflictRetries++;
+                    return "retry";
+                  }
+                  return "fail";
+                }
+                if (conflictRetries < MAX_CONFLICT_RETRIES) {
+                  conflictRetries++;
+                  return "retry";
+                }
+                return "fail";
+              },
+            );
+          }
+        } catch (err) {
+          if (
+            err instanceof CaptureStop &&
+            err.reason === "window-gap" &&
+            tracer &&
+            reconcileMetrics
+          ) {
+            const gapKindTrace: GapKind = err.detail ?? "disjoint";
+            const gapSeq = tracer.record({
+              kind: "reconcile",
+              phase: topEdgeReached ? "phase-b" : "phase-a",
+              outcome: "window-gap",
+              gapKind: gapKindTrace,
+              ...reconcileMetrics,
+              affectsProcessed: false,
+              multiBatch: traceMultiBatch,
+              initialConfirmed: initialWindowConfirmed,
+              confirmReason,
+            });
+            tracer.markUnresolvedGap({
+              seq: gapSeq,
+              gapKind: gapKindTrace,
+              scrollTop: host?.scrollTop ?? 0,
+              scrollHeight: host?.scrollHeight ?? 0,
+              clientHeight: host?.clientHeight ?? 0,
+              prevAliases: reconcileMetrics.prevAliases,
+              currAliases: reconcileMetrics.currAliases,
+            });
+          }
+          if (
+            incremental &&
+            topEdgeReached &&
+            err instanceof CaptureStop &&
+            err.reason === "window-gap"
+          ) {
+            const gapKind: GapKind = err.detail ?? "disjoint";
+            if (
+              gapRecoveryAttempts < MAX_GAP_RECOVERY &&
+              steps < limits.steps &&
+              performance.now() < deadline &&
+              host
+            ) {
+              gapRecoveryAttempts++;
+              gapRecoveryCount++;
+              steps++;
+              phaseBSteps++;
+              scrollStepFactor = Math.max(0.15, scrollStepFactor / 2);
+              assetCollector?.clearPending();
+              let recoveryTop = host.scrollTop;
+              let strategy:
+                | "in-place-settle"
+                | "return-to-validated"
+                | "backward-reanchor"
+                | "small-forward";
+              if (gapKind === "internal-hole") {
+                if (gapRecoveryAttempts === 1) {
+                  // Attempt 1: settle and re-observe in place for transient virtualizer hole.
+                  recoveryTop = host.scrollTop;
+                  strategy = "in-place-settle";
+                } else if (gapRecoveryAttempts === 2) {
+                  recoveryTop = lastValidatedScrollTop;
+                  strategy = "return-to-validated";
+                } else {
+                  recoveryTop = Math.max(
+                    0,
+                    lastValidatedScrollTop -
+                      Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                  );
+                  strategy = "backward-reanchor";
+                }
+              } else {
+                // Disjoint window: step back to anchor, then backward to reacquire after height shift, then small forward step.
+                if (gapRecoveryAttempts === 1) {
+                  if (Math.abs(host.scrollTop - lastValidatedScrollTop) >= 1) {
+                    recoveryTop = lastValidatedScrollTop;
+                    strategy = "return-to-validated";
+                  } else {
+                    recoveryTop = Math.max(
+                      0,
+                      lastValidatedScrollTop -
+                        Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                    );
+                    strategy = "backward-reanchor";
+                  }
+                } else if (gapRecoveryAttempts === 2) {
+                  recoveryTop = Math.max(
+                    0,
+                    lastValidatedScrollTop -
+                      Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                  );
+                  strategy = "backward-reanchor";
+                } else {
+                  recoveryTop =
+                    lastValidatedScrollTop +
+                    Math.max(1, Math.floor(host.clientHeight * 0.15));
+                  strategy = "small-forward";
+                }
+              }
+              lastGapStrategy = strategy;
+              const beforeTop = host.scrollTop;
+              if (Math.abs(recoveryTop - beforeTop) >= 0.5) {
+                host.scrollTo({ top: recoveryTop, behavior: "instant" });
+                const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
+                if (moved) scrollPending = true;
+                if (tracer) {
+                  tracer.record({
+                    kind: "scroll",
+                    phase: "phase-b",
+                    step: steps,
+                    direction: recoveryTop < beforeTop ? -1 : 1,
+                    requestedTop: Math.round(recoveryTop * 10) / 10,
+                    beforeTop: Math.round(beforeTop * 10) / 10,
+                    afterTop: Math.round(host.scrollTop * 10) / 10,
+                    moved,
+                    scrollHeight: Math.round(host.scrollHeight),
+                    clientHeight: Math.round(host.clientHeight),
+                    reason: "gap-recovery",
+                  });
+                }
+              }
+              if (tracer && reconcileMetrics) {
+                tracer.record({
+                  kind: "gap-recovery",
+                  gapKind,
+                  attempt: gapRecoveryAttempts,
+                  maxAttempts: MAX_GAP_RECOVERY,
+                  lastValidatedScrollTop:
+                    Math.round(lastValidatedScrollTop * 10) / 10,
+                  currentScrollTop: Math.round(beforeTop * 10) / 10,
+                  scrollHeight: Math.round(host.scrollHeight),
+                  clientHeight: Math.round(host.clientHeight),
+                  strategy,
+                  requestedTop: Math.round(recoveryTop * 10) / 10,
+                  actualTop: Math.round(host.scrollTop * 10) / 10,
+                  prevAliases: reconcileMetrics.prevAliases,
+                  currAliases: reconcileMetrics.currAliases,
+                  outcome: "retrying",
+                });
+              }
+              movedAt = performance.now();
+              windowGapRetry = true;
+              break;
+            }
+            if (tracer && reconcileMetrics) {
+              tracer.record({
+                kind: "gap-recovery",
+                gapKind,
+                attempt: gapRecoveryAttempts,
+                maxAttempts: MAX_GAP_RECOVERY,
+                lastValidatedScrollTop:
+                  Math.round(lastValidatedScrollTop * 10) / 10,
+                currentScrollTop: Math.round((host?.scrollTop ?? 0) * 10) / 10,
+                scrollHeight: Math.round(host?.scrollHeight ?? 0),
+                clientHeight: Math.round(host?.clientHeight ?? 0),
+                strategy: lastGapStrategy,
+                requestedTop: Math.round((host?.scrollTop ?? 0) * 10) / 10,
+                actualTop: Math.round((host?.scrollTop ?? 0) * 10) / 10,
+                prevAliases: reconcileMetrics.prevAliases,
+                currAliases: reconcileMetrics.currAliases,
+                outcome: "exhausted",
+              });
+            }
+            warn(
+              "dynamic-limit",
+              `Dynamic capture could not recover window continuity (${gapKind}) after ${gapRecoveryAttempts}/${MAX_GAP_RECOVERY} bounded retries. (known ${ordered.length}, acknowledged ${persistedSequence}, retained ${Math.max(0, ordered.length - nextPersistIndex)}, viewport ${host?.clientHeight ?? 0}px, scrollH ${host?.scrollHeight ?? 0}px)`,
+            );
+          }
+          throw err;
+        }
+
+        if (merged.retry) {
+          if (tracer && reconcileMetrics) {
+            tracer.record({
+              kind: "reconcile",
+              phase: topEdgeReached ? "phase-b" : "phase-a",
+              outcome: "retry",
+              ...reconcileMetrics,
+              affectsProcessed: false,
+              multiBatch: traceMultiBatch,
+              initialConfirmed: initialWindowConfirmed,
+              confirmReason,
+            });
+          }
+          assetCollector?.clearPending();
+          await pause(
+            Math.max(
+              0,
+              Math.min(limits.sampleMs, deadline - performance.now()),
+            ),
+            signal,
+          );
+          continue;
+        }
+        conflictRetries = 0;
+        pendingCandidate = undefined;
+        // Only reset gap recovery once continuity advances past previously known messages
+        // (prevents oscillation loops on permanent gaps when backward recovery re-observes old turns).
+        if (merged.ordered.length > ordered.length) {
+          gapRecoveryAttempts = 0;
+          scrollStepFactor = 0.6;
+        }
+        if (host) lastValidatedScrollTop = host.scrollTop;
+        if (result.visibleMessageIds) {
+          lastValidatedIdsKey = result.visibleMessageIds.join("\0");
+          if (tracer) lastValidatedIds = [...result.visibleMessageIds];
+        } else if (tracer) {
+          lastValidatedIds = window.map((r) => r.id);
+        }
+        lastExtractedAt = performance.now();
+
+        if (merged.ordered.length > limits.messages) {
+          warn(
+            "dynamic-limit",
+            `Dynamic capture exceeded messages limit (${merged.ordered.length} > ${limits.messages}) during window-merge.`,
+          );
+          throw new CaptureStop("data-limit");
+        }
+        const mergedBytes = merged.ordered.reduce(
+          (size, record) => size + record.serializedBytes,
+          0,
+        );
+        if (mergedBytes > limits.characters) {
+          warn(
+            "dynamic-limit",
+            incremental
+              ? `Dynamic capture exceeded total-document byte limit (${mergedBytes} > ${limits.characters}) during window-merge.`
+              : `Dynamic capture exceeded signature-characters limit (${mergedBytes} > ${limits.characters}) during window-merge.`,
+          );
+          throw new CaptureStop("data-limit");
+        }
+        ordered = merged.ordered;
+        for (const item of result.unscopedDiagnostics ?? []) {
+          warn(item.code, item.message);
+        }
+        for (const item of windowAssetDiags) {
+          if (!matchedAssetDiagKeys.has(`${item.code}:${item.message}`)) {
+            warn(item.code, item.message);
+          }
+        }
+        totalSerializedBytes = mergedBytes;
+        duplicateObservations += merged.duplicates;
+        header ??= result.snapshot.header;
+
+        const retainedBlocksNow = ordered.reduce(
+          (n, rec) => n + (rec.block ? 1 : 0),
+          0,
+        );
+        if (retainedBlocksNow > peakRetainedBlocks)
+          peakRetainedBlocks = retainedBlocksNow;
+        const retainedBlobsNow = assetCollector?.retainedBlobCount() ?? 0;
+        if (retainedBlobsNow > peakRetainedBlobs)
+          peakRetainedBlobs = retainedBlobsNow;
+        const retainedDiagsNow = ordered.reduce(
+          (n, rec) => n + (rec.diagnostics?.length ?? 0),
+          0,
+        );
+        if (retainedDiagsNow > peakRetainedRecordDiagnostics)
+          peakRetainedRecordDiagnostics = retainedDiagsNow;
+
+        if (topEdgeReached) {
+          if (
+            !initialWindowConfirmed &&
+            (phaseBSteps > 0 || batchStart > 0 || totalVisible > batchSize)
+          ) {
+            initialWindowConfirmed = true;
+            confirmReason = phaseBSteps > 0 ? "downward-step" : "multi-batch";
+            initialConfirmationObservations++;
+          }
+          if (tracer && reconcileMetrics) {
+            tracer.record({
+              kind: "reconcile",
+              phase: "phase-b",
+              outcome: "accepted",
+              ...reconcileMetrics,
+              affectsProcessed: false,
+              multiBatch: traceMultiBatch,
+              initialConfirmed: initialWindowConfirmed,
+              confirmReason,
+            });
+            if (host) {
+              tracer.markValidated({
+                scrollTop: host.scrollTop,
+                scrollHeight: host.scrollHeight,
+                clientHeight: host.clientHeight,
+                aliases: reconcileMetrics.currAliases,
+              });
+            }
+          }
+          await flushPersistedBlocks();
+        } else if (tracer && reconcileMetrics) {
+          tracer.record({
+            kind: "reconcile",
+            phase: "phase-a",
+            outcome: "accepted",
+            ...reconcileMetrics,
+            affectsProcessed: false,
+            multiBatch: traceMultiBatch,
+            initialConfirmed: initialWindowConfirmed,
+            confirmReason,
+          });
+          if (host) {
+            tracer.markValidated({
+              scrollTop: host.scrollTop,
+              scrollHeight: host.scrollHeight,
+              clientHeight: host.clientHeight,
+              aliases: reconcileMetrics.currAliases,
+            });
+          }
+        }
+        progress(false);
+        maybeHeartbeat();
+        if (signal?.aborted) throw new CaptureStop("cancelled");
+
+        if (!incremental) break;
+        if (!topEdgeReached && host.scrollTop <= 1) break;
+        if (batchStart + batchSize >= totalVisible) break;
+        batchStart += batchSize > 1 ? batchSize - 1 : 1;
+      }
+
+      if (windowGapRetry) {
+        await pause(
+          Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
+          signal,
+        );
+        continue;
+      }
+
+      if (windowUnsettled) {
+        const now = performance.now();
+        const hiddenSchedulingOnly =
+          source.visibilityState === "hidden" &&
+          !windowStreaming &&
+          !windowBusy;
+        if (hiddenSchedulingOnly) {
+          waitingSince = undefined;
+        } else {
+          waitingSince ??= now;
+        }
+        progress(true);
+        maybeHeartbeat();
+        if (
+          !hiddenSchedulingOnly &&
+          waitingSince !== undefined &&
+          now - waitingSince >= limits.waitMs
+        )
+          throw new CaptureStop(
+            windowStreaming ? "stream-timeout" : "loading-timeout",
+          );
+        await pause(
+          Math.max(
+            0,
+            Math.min(
+              limits.sampleMs,
+              deadline - now,
+              waitingSince !== undefined
+                ? limits.waitMs - (now - waitingSince)
+                : limits.sampleMs,
+            ),
+          ),
+          signal,
+        );
+        continue;
+      }
+
+      if (skipExtraction && topEdgeReached && initialWindowConfirmed) {
         await flushPersistedBlocks();
       }
-      progress(false);
-      if (signal?.aborted) throw new CaptureStop("cancelled");
 
       if (!sameSource()) throw new CaptureStop("source-lost");
+      if (!host || !region) throw new CaptureStop("invalid-source");
       const maximum = Math.max(0, host.scrollHeight - host.clientHeight);
       const atEdge =
-        direction < 0 ? host.scrollTop <= 1 : maximum - host.scrollTop <= 1;
+        direction < 0
+          ? host.scrollTop <= EDGE_TOLERANCE_PX
+          : maximum - host.scrollTop <= EDGE_TOLERANCE_PX;
       if (atEdge) {
+        consecutiveNoProgress = 0;
         const edge = `${direction}:${maximum}:${ordered.length}`;
         if (edge === priorEdge) {
           if (direction > 0) {
-            await flushPersistedBlocks();
+            bottomEdgeReached = true;
+            if (!initialWindowConfirmed) {
+              initialWindowConfirmed = true;
+              confirmReason = "bottom-edge";
+              initialConfirmationObservations++;
+            }
+            await flushPersistedBlocks(0);
             break;
           }
           topEdgeReached = true;
@@ -636,16 +2363,49 @@ export async function captureDynamicChatGPT(
         if (steps >= limits.steps) {
           warn(
             "dynamic-limit",
-            `Dynamic capture exceeded scroll-steps limit (${steps + 1} > ${limits.steps}) during scroll-traversal.`,
+            `Dynamic capture exceeded scroll-steps limit (${steps + 1} > ${limits.steps}) during scroll-traversal. (phaseA ${phaseASteps}, phaseB ${phaseBSteps}, gaps ${gapRecoveryCount}, noProgress ${noProgressCount}, viewport ${host.clientHeight}px, scrollH ${host.scrollHeight}px)`,
           );
           throw new CaptureStop("step-limit");
         }
         steps++;
+        if (direction < 0) phaseASteps++;
+        else phaseBSteps++;
         const top =
           host.scrollTop +
-          direction * Math.max(1, Math.floor(host.clientHeight * 0.6));
-        scrollPending = true;
+          direction *
+            Math.max(1, Math.floor(host.clientHeight * scrollStepFactor));
+        const beforeTop = host.scrollTop;
         host.scrollTo({ top, behavior: "instant" });
+        const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
+        if (tracer) {
+          tracer.record({
+            kind: "scroll",
+            phase: direction < 0 ? "phase-a" : "phase-b",
+            step: steps,
+            direction: direction < 0 ? -1 : 1,
+            requestedTop: Math.round(top * 10) / 10,
+            beforeTop: Math.round(beforeTop * 10) / 10,
+            afterTop: Math.round(host.scrollTop * 10) / 10,
+            moved,
+            scrollHeight: Math.round(host.scrollHeight),
+            clientHeight: Math.round(host.clientHeight),
+            reason: direction < 0 ? "phase-a-approach" : "phase-b-step",
+          });
+        }
+        if (moved) {
+          scrollPending = true;
+          consecutiveNoProgress = 0;
+        } else {
+          noProgressCount++;
+          consecutiveNoProgress++;
+          if (consecutiveNoProgress >= MAX_CONSECUTIVE_NO_PROGRESS) {
+            warn(
+              "dynamic-limit",
+              `Dynamic capture could not make scroll progress during scroll-traversal (${consecutiveNoProgress} no-progress attempts, phaseA ${phaseASteps}, phaseB ${phaseBSteps}, viewport ${host.clientHeight}px, scrollH ${host.scrollHeight}px).`,
+            );
+            throw new CaptureStop("step-limit");
+          }
+        }
         movedAt = performance.now();
       }
       await pause(
@@ -666,6 +2426,12 @@ export async function captureDynamicChatGPT(
     scrollEvents?.removeEventListener("scroll", scrolled);
     view?.removeEventListener("pagehide", pagehide);
     active.delete(source);
+    lastKnownTurns = [];
+    if (incremental) {
+      for (const rec of ordered) rec.block = undefined;
+      for (const { id } of capturedAssets) assetCollector?.releaseBlob(id);
+      assetCollector?.clearPending();
+    }
     const target = host;
     const position = original;
     if (target && position) {
@@ -696,6 +2462,7 @@ export async function captureDynamicChatGPT(
         }
       }
     }
+    cleanupCompleted = true;
   }
 
   if (restoration.status === "failed" || restoration.status === "unavailable")
@@ -708,7 +2475,13 @@ export async function captureDynamicChatGPT(
       reason,
       "Dynamic capture stopped before coverage could be established.",
     );
-  let coverage: CoverageStatus = diagnostics.size ? "incomplete" : "unknown";
+  const finalDiagnostics = collectAllDiagnostics();
+  let coverage: CoverageStatus = classifyDynamicCoverage({
+    stopReason: reason,
+    topEdgeReached,
+    bottomEdgeReached,
+    diagnostics: finalDiagnostics,
+  });
   let snapshot: DocumentSnapshot | null = null;
   const finalHeader: DocumentHeader | null = header
     ? {
@@ -744,7 +2517,7 @@ export async function captureDynamicChatGPT(
         header: { ...header, id: documentId, coverage, stopReason: reason },
         blocks,
         assets: capturedAssets,
-        diagnostics: [...diagnostics.values()],
+        diagnostics: finalDiagnostics,
       });
     } catch {
       reason = "document-validation";
@@ -755,20 +2528,64 @@ export async function captureDynamicChatGPT(
       );
     }
   }
+  const resolvedDiagnostics = collectAllDiagnostics();
+  if (incremental) {
+    for (const rec of ordered) rec.diagnostics = undefined;
+  }
+  const diagTraceSummary = summarizeDiagnosticsForTrace(resolvedDiagnostics);
+  const trace: CaptureTrace | undefined = tracer?.finalize({
+    stopReason: reason,
+    coverage,
+    topEdgeReached,
+    bottomEdgeReached,
+    ...diagTraceSummary,
+    totalSteps: steps,
+    phaseASteps,
+    phaseBSteps,
+    elapsedMs: Math.round(performance.now() - start),
+    knownCount: ordered.length,
+    acknowledgedCount: persistedSequence,
+    retainedCount: Math.max(0, ordered.length - nextPersistIndex),
+    totalGapRecoveries: gapRecoveryCount,
+    restoration: restoration.status,
+    cleanupCompleted,
+  });
   return {
     snapshot,
     header: finalHeader,
     blobs: incremental ? new Map<string, Blob>() : capturedBlobs,
     coverage,
     reason,
-    diagnostics: [...diagnostics.values()],
+    diagnostics: resolvedDiagnostics,
     restoration,
     duplicateObservations,
     observedCount: ordered.length,
     persistedCount: persistedSequence,
     persistedAssetCount: persistedAssetIds.size,
+    capturedAssetCount: capturedAssets.length,
     totalSerializedBytes,
     peakRetainedBlocks,
     peakRetainedBlobs,
+    batchCount,
+    trace,
+    traversalMetrics: {
+      phaseASteps,
+      phaseBSteps,
+      gapRecoveryCount,
+      noProgressCount,
+      viewportHeight: host?.clientHeight ?? 0,
+      scrollHeight: host?.scrollHeight ?? 0,
+      edgeReached: bottomEdgeReached,
+      initialConfirmationObservations,
+      retainedUnflushedCount: Math.max(0, ordered.length - nextPersistIndex),
+      peakRetainedRecordDiagnostics,
+      acknowledgedDiagnosticCount: acknowledgedDiagnostics.size,
+      finalRetainedBlobs: assetCollector?.retainedBlobCount() ?? 0,
+      finalRetainedRecordDiagnostics: ordered.reduce(
+        (n, rec) => n + (rec.diagnostics?.length ?? 0),
+        0,
+      ),
+      elapsedMs: Math.round(performance.now() - start),
+    },
   };
 }

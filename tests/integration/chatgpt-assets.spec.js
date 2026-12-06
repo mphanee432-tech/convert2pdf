@@ -189,7 +189,7 @@ test("M2-06: captures responsive/data/blob/SVG/canvas visuals, citations, dedupl
   expect(requests.some((u) => u.includes("example.org"))).toBe(false);
   // Unsafe/cross-origin/wrong-MIME diagnostics emitted explicitly.
   const diagCodes = result.snapshot.diagnostics.map((d) => d.code);
-  expect(diagCodes).toContain("asset-unsafe-svg");
+  expect(diagCodes).toContain("asset-svg-active-or-external");
   expect(diagCodes).toContain("asset-cross-origin-inaccessible");
   expect(diagCodes).toContain("asset-unsupported-mime");
   expect(diagCodes).toContain("asset-unsafe-source");
@@ -323,7 +323,8 @@ test("M2-07 hardening: rejects SVG <style>/relative refs, spoofed PNG magic byte
   });
 
   expect(result.assetCount).toBe(1); // Only the safe SVG survived!
-  expect(result.codes).toContain("asset-unsafe-svg");
+  expect(result.codes).toContain("asset-svg-unsupported-feature");
+  expect(result.codes).toContain("asset-svg-active-or-external");
   expect(result.codes).toContain("asset-invalid-binary");
   expect(result.codes).toContain("asset-size-limit");
   expect(result.exportedSvgText).toContain("<circle");

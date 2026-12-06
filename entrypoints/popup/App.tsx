@@ -28,6 +28,13 @@ type SwStatusResponse =
       documentId: string;
       captureState: string;
       scope?: CaptureScope;
+      progress?: {
+        traversalPhase?: "positioning" | "extracting";
+        capturedUnits: number;
+        chunksPersisted: number;
+        tabHidden?: boolean;
+        elapsedMs: number;
+      };
     }
   | {
       ok: true;
@@ -37,6 +44,9 @@ type SwStatusResponse =
       documentId: string;
       captureState: string;
       scope?: CaptureScope;
+      stopReason?: string;
+      coverage?: string;
+      diagnostics?: { code: string; message: string; severity: string }[];
     }
   | {
       ok: true;
@@ -52,6 +62,8 @@ type ActiveJobRef = {
   sessionId: string;
   jobId: string;
   documentId: string;
+  incomplete?: boolean;
+  stopReason?: string;
 };
 
 async function sendSw<T>(message: Record<string, unknown>): Promise<T> {
@@ -119,11 +131,22 @@ export default function App() {
       ];
       if (!mounted.current) return;
       setWarnings(notes);
-      setStatus(
-        reader.header.coverage === "incomplete" || notes.length > 0
-          ? `${hasLocalAssets ? "ZIP" : "Markdown"} download requested (${dl.filename}) with warnings (${reader.header.coverage}).`
-          : `${hasLocalAssets ? "ZIP" : "Markdown"} download requested (${dl.filename}).`,
-      );
+      const kind = hasLocalAssets ? "ZIP" : "Markdown";
+      if (reader.header.coverage === "incomplete") {
+        setStatus(
+          `${kind} download requested (${dl.filename}) with omitted content or warnings (incomplete).`,
+        );
+      } else if (notes.length > 0) {
+        setStatus(
+          `${kind} download requested (${dl.filename}) with warnings (${reader.header.coverage}).`,
+        );
+      } else if (reader.header.coverage === "unknown") {
+        setStatus(
+          `${kind} download requested (${dl.filename}). Full conversation coverage could not be independently verified.`,
+        );
+      } else {
+        setStatus(`${kind} download requested (${dl.filename}).`);
+      }
     } finally {
       store.close();
     }
@@ -145,7 +168,19 @@ export default function App() {
         });
         setReadyJob(null);
         setRunning(true);
-        setStatus("Capturing ChatGPT conversation…");
+        const prog = res.progress;
+        const hiddenNote = prog?.tabHidden
+          ? " (background tab — throttled)"
+          : "";
+        if (prog?.traversalPhase === "positioning") {
+          setStatus(`Locating conversation start…${hiddenNote}`);
+        } else if (prog && prog.chunksPersisted > 0) {
+          setStatus(
+            `Capturing ChatGPT conversation… (${prog.chunksPersisted} saved)${hiddenNote}`,
+          );
+        } else {
+          setStatus(`Capturing ChatGPT conversation…${hiddenNote}`);
+        }
         stopPolling();
         pollTimer.current = window.setTimeout(() => {
           void refreshStatus(res.sessionId);
@@ -159,15 +194,44 @@ export default function App() {
       busy.current = false;
 
       if (res.status === "finalized") {
+        const isIncomplete = res.captureState === "incomplete";
         const finalized: ActiveJobRef = {
           sessionId: res.sessionId,
           jobId: res.jobId,
           documentId: res.documentId,
+          incomplete: isIncomplete,
+          ...(res.stopReason ? { stopReason: res.stopReason } : {}),
         };
+        const captureNotes = [
+          ...new Set((res.diagnostics ?? []).map(({ message }) => message)),
+        ];
+        setWarnings(captureNotes);
         setReadyJob(finalized);
+        if (isIncomplete) {
+          // Never auto-download an incomplete capture without explicit user acknowledgment.
+          autoDownloadSession.current = null;
+          if (res.stopReason && res.stopReason !== "unproven-edge") {
+            setStatus(
+              `Partial capture — stopped early: ${res.stopReason}. Review and confirm to download partial export.`,
+            );
+          } else {
+            setStatus(
+              "Capture finished with omitted content. Review before downloading.",
+            );
+          }
+          return;
+        }
         if (autoDownloadSession.current === res.sessionId) {
           autoDownloadSession.current = null;
           await downloadFromIndexedDb(finalized);
+        } else if (captureNotes.length > 0) {
+          setStatus(
+            "Capture ready with warnings. Download Markdown from local session.",
+          );
+        } else if (res.coverage === "unknown") {
+          setStatus(
+            "Capture ready. Full conversation coverage could not be independently verified. Download Markdown from local session.",
+          );
         } else {
           setStatus(
             `Capture ready (${res.captureState}). Download Markdown from local session.`,
@@ -398,7 +462,9 @@ export default function App() {
               type="button"
               onClick={() => void downloadFromIndexedDb(readyJob)}
             >
-              Download Markdown
+              {readyJob.incomplete
+                ? "Download partial export anyway"
+                : "Download Markdown"}
             </button>
             <button type="button" onClick={() => void clearSession()}>
               Clear session

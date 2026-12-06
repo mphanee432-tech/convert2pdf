@@ -39,5 +39,16 @@ For subsequent tasks, classify the change before implementation based on its act
 
 Record failed required checks and never retrospectively exclude them to claim success. Existing security, privacy, fidelity, and release gates continue to apply (ADR 043).
 
+## Native toolbar timing cases
+
+The hidden- and visible-source cases exercise the installed action and genuine Chromium document visibility with normal timer scheduling. A successful `Extensions.triggerAction` response can precede popup materialization. Check actual popup target readiness, and verify renderer visibility independently of target focus and tab-strip selection. The M2-08D2 resize probe loaded the same pending popup target, but both documents then reported visible even though only one was active. A native minimize request did not recover the expected document states. Preserve both visibility assertions and record the failed focused cases. The combined D1/D2 verification requires three consecutive focused passes, followed by the ADR 043 suite. Keep the 1,024 MiB browser RAM preflight and run build and browser commands sequentially.
+
+
 ## Commands and evidence
 Configure `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm test:e2e`, `pnpm build` in foundation. Later add manifest/privacy/license checks. CI if repository hosting approved, synthetic data only. Log exact commands, exit status, counts, fixture versions, manual checks and unexecuted checks in status/experiment report. No skipping failing tests to claim completion.
+
+M2-08D-FIX regression additions cover acknowledged semantic continuity vs. visual occurrence descriptors (SVG attribute/ID drift, responsive `srcset`, genuine post-acknowledgment image/`alt`/text replacement, zero extra asset-budget consumption), `capture:progress` heartbeat validation (active vs. unauthorized/stale/terminal), and tab-switch/popup-close lifecycle with action badge state (`...`, `OK`, `!`, cleared) and cross-tab popup rehydration.
+
+M2-08D-ST-FIX regression additions verify `63,144 px` tall 9-message bottom-start completion within the original `300`-step budget (`phaseASteps <= 12`), fractional `1.6 px` bottom-clamp edge convergence (`noProgressCount === 0`), mid-page obstruction rejection (`5` consecutive no-progress attempts → `step-limit`, `edgeReached === false`), >300-step workload completion under the expanded `3,000`-step / `900 s` ceilings (ADR 048), and explicit `time-limit` termination without deadline reset.
+
+M2-08D-ST-FIX3 regression additions cover `FIX3-AC-01–FIX3-AC-14`: 4-to-7 delayed prepend (`P2`) and 4-to-7 interior materialization (`P3`) with `0` pre-materialization acknowledgments, 6-message initial window confirmation, ambiguous unacknowledged order-reversal rejection, event-driven genuine post-acknowledgment conflict rejection, short 1/2/4-message finalization, retained-tail SVG + KaTeX fidelity, cancellation during deferred acknowledgment and during gap recovery with SW/IndexedDB cleanup, incomplete `window-gap` with retained asset exclusion, and installed-extension E2E explicit partial-export confirmation (`Download partial export anyway`).

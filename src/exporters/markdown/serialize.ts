@@ -227,6 +227,29 @@ export async function serializeDocumentToMarkdown(
     });
   }
 
+  const docLang = reader.header.metadata.lang?.toLowerCase();
+  const docDir = reader.header.metadata.dir?.toLowerCase();
+  function warnOmittedLangDir(
+    lang: string | undefined,
+    dir: string | undefined,
+    blockId: string,
+  ) {
+    if (lang && (!docLang || lang.toLowerCase() !== docLang)) {
+      warn(
+        "markdown-language-omitted",
+        "Explicit language metadata cannot be represented in Markdown; original Unicode text was preserved.",
+        blockId,
+      );
+    }
+    if (dir && (dir.toLowerCase() !== "ltr" || (docDir && docDir !== "ltr"))) {
+      warn(
+        "markdown-direction-omitted",
+        "Explicit text directionality metadata cannot be represented in Markdown; reading order may require a bidi-aware viewer while original Unicode text was preserved.",
+        blockId,
+      );
+    }
+  }
+
   const assetRefsById = new Map(reader.assets.map((ref) => [ref.id, ref]));
   const localAssetPaths = new Map<string, string>();
   const exportedAssets: ExportedMarkdownAsset[] = [];
@@ -496,6 +519,7 @@ export async function serializeDocumentToMarkdown(
       .map((item): string => {
         switch (item.type) {
           case "text":
+            warnOmittedLangDir(item.lang, item.dir, blockId);
             return wrapMarks(escapeText(item.value), item.marks);
           case "inline-code":
             return wrapMarks(renderInlineCode(item.value, inTable), item.marks);
@@ -576,6 +600,7 @@ export async function serializeDocumentToMarkdown(
 
   function renderBlock(block: Readonly<Block>): string {
     signal?.throwIfAborted();
+    warnOmittedLangDir(block.lang, block.dir, block.id);
     switch (block.type) {
       case "heading": {
         const text = renderInline(block.children, block.id)

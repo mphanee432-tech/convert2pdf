@@ -147,47 +147,132 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         : undefined;
     let swRejected = false;
     const ac = new AbortController();
+    let heartbeatSequence = 0;
+    let lastHeartbeatInfo: {
+      traversalPhase: "positioning" | "extracting";
+      capturedUnits: number;
+      chunksPersisted: number;
+      tabHidden: boolean;
+      elapsedMs: number;
+    } = {
+      traversalPhase: "positioning",
+      capturedUnits: 0,
+      chunksPersisted: 0,
+      tabHidden: document.visibilityState === "hidden",
+      elapsedMs: 0,
+    };
+    const startedAt = performance.now();
 
-    const res = await captureDynamicChatGPT(document, {
-      signal: ac.signal,
-      documentId: job.documentId,
-      collectAssets: true,
-      // Native <details> expansion disabled during live integration until verified non-destructive.
-      allowDetailsExpansion: false,
-      ...(selectedSet ? { selectedMessageIndices: selectedSet } : {}),
-      async onPersistBlock(entry: {
-        sequence: number;
-        block: Block;
-        assets: { ref: AssetReference; blob: Blob }[];
-      }) {
-        for (const { ref, blob } of entry.assets) {
-          const assetAck = await sendAssetToSw(job, ref, blob);
-          if (!assetAck.ok) {
+    async function sendHeartbeat(info: typeof lastHeartbeatInfo) {
+      if (ac.signal.aborted || swRejected) return;
+      lastHeartbeatInfo = info;
+      const ack = await sendToSw({
+        type: "capture:progress",
+        sessionId: job.sessionId,
+        jobId: job.jobId,
+        documentId: job.documentId,
+        sequence: heartbeatSequence++,
+        progress: {
+          phase: "capturing",
+          capturedUnits: info.capturedUnits,
+          chunksValidated: info.capturedUnits,
+          chunksPersisted: info.chunksPersisted,
+          estimatedTotal: null,
+          elapsedMs: info.elapsedMs,
+          coverage: "unknown",
+        },
+        traversalPhase: info.traversalPhase,
+        tabHidden: info.tabHidden,
+      });
+      if (!ack.ok && !ac.signal.aborted) {
+        swRejected = true;
+        ac.abort();
+      }
+    }
+
+    const heartbeatTimer = window.setInterval(() => {
+      if (ac.signal.aborted || swRejected) {
+        window.clearInterval(heartbeatTimer);
+        return;
+      }
+      void sendHeartbeat({
+        ...lastHeartbeatInfo,
+        tabHidden: document.visibilityState === "hidden",
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
+    }, 10_000);
+
+    let res;
+    try {
+      res = await captureDynamicChatGPT(document, {
+        signal: ac.signal,
+        documentId: job.documentId,
+        scope: job.scope,
+        trace: true,
+        collectAssets: true,
+        // Native <details> expansion disabled during live integration until verified non-destructive.
+        allowDetailsExpansion: false,
+        ...(selectedSet ? { selectedMessageIndices: selectedSet } : {}),
+        onHeartbeat(info) {
+          void sendHeartbeat(info);
+        },
+        async onPersistBlock(entry: {
+          sequence: number;
+          block: Block;
+          assets: { ref: AssetReference; blob: Blob }[];
+        }) {
+          for (const { ref, blob } of entry.assets) {
+            const assetAck = await sendAssetToSw(job, ref, blob);
+            if (!assetAck.ok) {
+              swRejected = true;
+              ac.abort();
+              throw new Error(assetAck.code ?? "asset-rejected");
+            }
+          }
+          const chunkAck = await sendToSw({
+            type: "capture:chunk",
+            sessionId: job.sessionId,
+            jobId: job.jobId,
+            documentId: job.documentId,
+            sequence: entry.sequence,
+            chunk: {
+              chunkIndex: entry.sequence,
+              blocks: [entry.block],
+            },
+          });
+          if (!chunkAck.ok) {
             swRejected = true;
             ac.abort();
-            throw new Error(assetAck.code ?? "asset-rejected");
+            throw new Error(chunkAck.code ?? "chunk-rejected");
           }
-        }
-        const chunkAck = await sendToSw({
-          type: "capture:chunk",
-          sessionId: job.sessionId,
-          jobId: job.jobId,
-          documentId: job.documentId,
-          sequence: entry.sequence,
-          chunk: {
-            chunkIndex: entry.sequence,
-            blocks: [entry.block],
-          },
-        });
-        if (!chunkAck.ok) {
-          swRejected = true;
-          ac.abort();
-          throw new Error(chunkAck.code ?? "chunk-rejected");
-        }
-      },
-    });
+          lastHeartbeatInfo = {
+            ...lastHeartbeatInfo,
+            traversalPhase: "extracting",
+            chunksPersisted: entry.sequence + 1,
+            capturedUnits: Math.max(
+              lastHeartbeatInfo.capturedUnits,
+              entry.sequence + 1,
+            ),
+            tabHidden: document.visibilityState === "hidden",
+            elapsedMs: Math.round(performance.now() - startedAt),
+          };
+        },
+      });
+    } finally {
+      window.clearInterval(heartbeatTimer);
+    }
 
     if (swRejected || res.reason === "cancelled") return;
+
+    if (res.trace) {
+      await sendToSw({
+        type: "capture:trace-store",
+        sessionId: job.sessionId,
+        jobId: job.jobId,
+        documentId: job.documentId,
+        traceJson: JSON.stringify(res.trace),
+      });
+    }
 
     const fatalReasons = new Set([
       "cancelled",
@@ -228,7 +313,9 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         "ordering-conflict": {
           code: "ordering-conflict",
           message:
-            "Capture stopped: message ordering conflict detected during scrolling.",
+            res.diagnostics.find(({ code }) => code === "ordering-detail")
+              ?.message ??
+            "Capture stopped due to a message ordering conflict.",
         },
         "window-gap": {
           code: "window-gap",

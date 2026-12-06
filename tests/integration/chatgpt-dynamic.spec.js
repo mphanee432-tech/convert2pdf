@@ -35,7 +35,7 @@ async function setup(page, scenario = "complete") {
       contentType: "text/html; charset=utf-8",
       headers: {
         "content-security-policy":
-          "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'",
+          "default-src 'none'; script-src 'self'; img-src data:; style-src 'unsafe-inline'",
       },
       body: `<!doctype html><title>Dynamic oracle</title><main>
       <div id="viewport" style="height:180px;overflow:auto;overflow-anchor:none">
@@ -84,6 +84,7 @@ async function setup(page, scenario = "complete") {
       true,
     );
 
+    window.__ackReady = false;
     function render() {
       let first = Math.min(Math.floor(viewport.scrollTop / 60), count - 3);
       if (mode === "gap" && first > 0) first = 5;
@@ -91,7 +92,23 @@ async function setup(page, scenario = "complete") {
         { length: Math.min(4, count - first) },
         (_, i) => first + i,
       );
-      if (mode === "order" && first > 0)
+      const postAckModes = [
+        "mutation",
+        "duplicate",
+        "insert",
+        "prepend",
+        "persisted-order",
+      ];
+      const revisiting = postAckModes.includes(mode)
+        ? Boolean(window.__ackReady)
+        : first > 0;
+      if (revisiting && mode === "insert") {
+        // Insert m99 between two already-acknowledged messages (m0 and m1) so unexpected-insertion affects processed prefix.
+        values.splice(0, values.length, 0, 99, 1, 2);
+      }
+      if (revisiting && mode === "prepend")
+        values.splice(0, values.length, 99, 0, 1, 2);
+      if ((mode === "order" || mode === "persisted-order") && revisiting)
         [values[0], values[1]] = [values[1], values[0]];
       const nodes = values.map((index, slot) => {
         const turn = slots[slot];
@@ -105,18 +122,34 @@ async function setup(page, scenario = "complete") {
         const id =
           mode === "missing" && index === 5
             ? ""
-            : `data-message-id="m${index}"`;
+            : `data-message-id="m${mode === "duplicate" && revisiting && slot === 1 ? values[0] : index}"`;
         const text = index === 0 || index === 6 ? "Repeat" : "Message " + index;
         const markup =
-          index === 3
-            ? '<p><strong>Café</strong><br><code>  x\t </code><math><mi>x</mi></math></p><details><summary>More</summary><p>Expanded payload</p></details><button>Never click</button><div data-testid="thought-summary"><details><summary>Thinking</summary>Ignored</details></div>'
-            : `<p>${index === 1 && !final ? "Draft" : text}</p>`;
+          index === 2 && mode === "representation"
+            ? revisiting
+              ? "<p>తెలు<span>గు हिंदी 中文 👩‍💻</span></p>"
+              : "<p>తెలుగు हिंदी 中文 👩‍💻</p>"
+            : index === values[0] && mode === "mutation" && revisiting
+              ? "<p>Different source text</p>"
+              : (index === 2 && mode === "asset") ||
+                  ([0, 6].includes(index) && mode === "asset-selected")
+                ? '<p>Picture <img alt="Fixture pixel"></p>'
+                : index === 3
+                  ? '<p><strong>Café</strong><br><code>  x\t </code><math><mi>x</mi></math></p><details><summary>More</summary><p>Expanded payload</p></details><button>Never click</button><div data-testid="thought-summary"><details><summary>Thinking</summary>Ignored</details></div>'
+                  : `<p>${index === 1 && !final ? "Draft" : text}</p>`;
         turn.innerHTML = `<div data-message-author-role="${role}" ${id}>${markup}</div>`;
         if (index === 1 && !final) turn.setAttribute("aria-busy", "true");
         else turn.removeAttribute("aria-busy");
         return turn;
       });
       track.replaceChildren(...nodes);
+      const image = track.querySelector("img");
+      if (image) {
+        setTimeout(() => {
+          image.src =
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        }, 140);
+      }
     }
 
     viewport.scrollTop = top;
@@ -163,7 +196,35 @@ async function capture(page, scenario, limits = {}) {
       let changed = false;
       let streamingObserved = false;
       const original = window.observeFixture().top;
+      const persisted = [];
       const result = await captureDynamicChatGPT(document, {
+        ...(scenario.startsWith("asset") ? { collectAssets: true } : {}),
+        ...(scenario === "asset-selected"
+          ? { selectedMessageIndices: new Set([7]) }
+          : {}),
+        ...([
+          "asset",
+          "asset-selected",
+          "mutation",
+          "insert",
+          "prepend",
+          "duplicate",
+          "persisted-order",
+        ].includes(scenario) && {
+          async onPersistBlock({ block, assets, sequence }) {
+            persisted.push({
+              id: block.provenance.sourceId,
+              sequence,
+              assets: await Promise.all(
+                assets.map(async ({ blob, ref }) => ({
+                  bytes: Array.from(new Uint8Array(await blob.arrayBuffer())),
+                  mime: ref.mime,
+                })),
+              ),
+            });
+            if (persisted.length >= 3) window.__ackReady = true;
+          },
+        }),
         signal: controller.signal,
         limits: { sampleMs: 35, waitMs: 900, timeMs: 6500, ...limits },
         onProgress(event) {
@@ -194,6 +255,7 @@ async function capture(page, scenario, limits = {}) {
       });
       return {
         ...result,
+        persisted,
         progress,
         fixture: window.observeFixture(),
         original,
@@ -407,3 +469,114 @@ test("cancellation restores scroll and source changes invalidate the result", as
     if (scenario === "cancel") expect(result.fixture.top).toBe(result.original);
   }
 });
+
+test("compares equivalent rendering and measures exact Unicode UTF-8 bytes", async ({
+  page,
+}) => {
+  await setup(page, "representation");
+  const result = await capture(page, "representation");
+  expect(result.reason).toBe("unproven-edge");
+  const blocks = result.snapshot.blocks;
+  expect(blocks.map((block) => block.provenance.sourceId)).toEqual(
+    Array.from({ length: 9 }, (_, index) => "m" + index),
+  );
+  expect(blocks[2].children[0].children).toEqual([
+    { type: "text", value: "తెలుగు हिंदी 中文 👩‍💻" },
+  ]);
+  expect(result.totalSerializedBytes).toBe(
+    blocks.reduce(
+      (sum, block) =>
+        sum +
+        Buffer.byteLength(
+          JSON.stringify(block, (key, value) =>
+            key === "id" || key === "sourceOrder" ? undefined : value,
+          ),
+          "utf8",
+        ),
+      0,
+    ),
+  );
+});
+
+test("resolves delayed assets across recycled windows before acknowledging blocks", async ({
+  page,
+}) => {
+  await setup(page, "asset");
+  const result = await capture(page, "asset");
+  expect(result.reason).toBe("unproven-edge");
+  expect(result.fixture.recycled).toBeGreaterThan(0);
+  expect(result.persisted.map(({ id, sequence }) => [id, sequence])).toEqual(
+    Array.from({ length: 9 }, (_, index) => ["m" + index, index]),
+  );
+  expect(result.persisted.flatMap(({ assets }) => assets)).toEqual([
+    {
+      mime: "image/png",
+      bytes: Array.from(
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+          "base64",
+        ),
+      ),
+    },
+  ]);
+});
+
+test("does not persist unselected assets and can reacquire a shared asset for a later selection", async ({
+  page,
+}) => {
+  await setup(page, "asset-selected");
+  const result = await capture(page, "asset-selected");
+  expect(result.reason).toBe("unproven-edge");
+  expect(result.persisted).toEqual([
+    {
+      id: "m6",
+      sequence: 0,
+      assets: [
+        {
+          mime: "image/png",
+          bytes: Array.from(
+            Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+              "base64",
+            ),
+          ),
+        },
+      ],
+    },
+  ]);
+});
+
+for (const [scenario, category] of [
+  ["mutation", "content-changed"],
+  ["duplicate", "duplicate-identity"],
+  ["insert", "unexpected-insertion"],
+  ["prepend", "unexpected-insertion"],
+  ["persisted-order", "reversed-order"],
+]) {
+  test(`rejects ${scenario} after acknowledging the initial window`, async ({
+    page,
+  }) => {
+    await setup(page, scenario);
+    const result = await capture(page, scenario);
+    expect(result).toMatchObject({
+      reason: "ordering-conflict",
+      snapshot: null,
+    });
+    expect(result.persistedCount).toBeGreaterThanOrEqual(3);
+    expect(
+      result.persisted.slice(0, 3).map(({ id, sequence }) => [id, sequence]),
+    ).toEqual([
+      ["m0", 0],
+      ["m1", 1],
+      ["m2", 2],
+    ]);
+    const detail = result.diagnostics.find(
+      ({ code }) => code === "ordering-detail",
+    );
+    expect(detail.message).toContain(`(${category}) at downward traversal`);
+    expect(detail.message).toContain(`acknowledged ${result.persistedCount}`);
+    expect(detail.message).not.toMatch(/m[0-9]|Different source text/u);
+    if (["prepend", "mutation", "persisted-order"].includes(scenario))
+      expect(detail.message).toContain("processed prefix affected true");
+  });
+}

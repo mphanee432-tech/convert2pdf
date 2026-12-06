@@ -27,24 +27,50 @@ const ALLOWED_IMAGE_MIMES = new Set([
   "image/svg+xml",
 ]);
 
-const UNSAFE_SVG_TAGS = new Set([
+const ACTIVE_OR_EXTERNAL_SVG_TAGS = new Set([
   "script",
-  "style",
-  "foreignobject",
   "iframe",
   "object",
   "embed",
   "image",
   "feimage",
+  "handler",
+  "audio",
+  "video",
+]);
+
+const UNSUPPORTED_SVG_FEATURE_TAGS = new Set(["style", "foreignobject", "a"]);
+
+const SVG_ANIMATION_TAGS = new Set([
   "animate",
   "animatemotion",
   "animatetransform",
   "set",
-  "handler",
-  "audio",
-  "video",
-  "a",
 ]);
+
+const STATIC_SVG_CONTENT_TAGS = new Set([
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "use",
+]);
+
+type SvgSanitizeResult =
+  | { ok: true; xml: string; animationStripped: boolean }
+  | {
+      ok: false;
+      code:
+        | "asset-svg-active-or-external"
+        | "asset-svg-unsupported-feature"
+        | "asset-svg-over-budget";
+      reason: string;
+    };
 
 const LOCAL_FRAGMENT_REF = /^#[a-zA-Z0-9_-]+$/u;
 const LOCAL_URL_FUNC = /^url\(\s*['"]?#[a-zA-Z0-9_-]+['"]?\s*\)$/u;
@@ -192,69 +218,305 @@ export type ResolvedAssetResult = {
   failedTempIds: Map<string, { code: string; reason: string }>;
 };
 
-function sanitizeSvgTree(root: Element, signal?: AbortSignal): string | null {
-  let nodes = 0;
+function sanitizeSvgTree(
+  root: Element,
+  signal?: AbortSignal,
+): SvgSanitizeResult {
+  const MATERIAL_ANIMATION_ATTRS = new Set([
+    "display",
+    "visibility",
+    "opacity",
+    "fill-opacity",
+    "stroke-opacity",
+    "d",
+    "points",
+    "width",
+    "height",
+    "r",
+    "rx",
+    "ry",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+  ]);
 
-  function check(el: Element, depth: number): boolean {
-    signal?.throwIfAborted();
-    if (
-      ++nodes > ASSET_LIMITS.maxSvgNodes ||
-      depth > ASSET_LIMITS.maxSvgDepth
-    ) {
-      return false;
+  function isElementStaticallyHidden(el: Element): boolean {
+    const display = el.getAttribute("display")?.trim().toLowerCase();
+    if (display === "none") return true;
+    const visibility = el.getAttribute("visibility")?.trim().toLowerCase();
+    if (visibility === "hidden" || visibility === "collapse") return true;
+    const opacity = el.getAttribute("opacity")?.trim();
+    if (opacity !== undefined && opacity !== "") {
+      const parsed = Number.parseFloat(opacity);
+      if (Number.isFinite(parsed) && parsed <= 0) return true;
     }
-    const tag = el.localName.toLowerCase();
-    if (UNSAFE_SVG_TAGS.has(tag)) return false;
-    if (el.namespaceURI && el.namespaceURI !== "http://www.w3.org/2000/svg") {
-      return false;
-    }
-
-    for (const attr of el.attributes) {
-      const name = attr.localName.toLowerCase();
-      const val = attr.value.trim();
-      if (name.startsWith("on")) return false;
+    const style = el.getAttribute("style");
+    if (style) {
       if (
-        name === "href" ||
-        name === "xlink:href" ||
-        name === "src" ||
-        name === "data" ||
-        name === "poster" ||
-        name === "action" ||
-        name === "formaction"
+        /(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)/iu.test(style)
       ) {
-        // Only local fragment IDs (#id) permitted; reject relative and external URLs.
-        if (!LOCAL_FRAGMENT_REF.test(val)) return false;
+        return true;
       }
-      if (name === "style") {
-        // Conservative rejection of unsafe CSS functions/imports/external URLs in inline styles.
-        if (
-          /@import|expression\s*\(|behavior\s*:|-moz-binding|javascript:|vbscript:|data\s*:/iu.test(
-            val,
-          )
-        ) {
-          return false;
-        }
-        for (const match of val.matchAll(/url\s*\([^)]*\)/giu)) {
-          if (!LOCAL_URL_FUNC.test(match[0].trim())) return false;
-        }
-      } else if (/url\s*\(/iu.test(val)) {
-        if (!LOCAL_URL_FUNC.test(val)) return false;
+      if (
+        /(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)(?:\s*!important)?\s*(?:;|$)/iu.test(
+          style,
+        )
+      ) {
+        return true;
       }
-      if (/javascript:|vbscript:|data\s*:\s*text\/html/iu.test(val)) {
-        return false;
+      const styleOpacity =
+        /(?:^|;)\s*opacity\s*:\s*([0-9.+-]+)(?:\s*!important)?\s*(?:;|$)/iu.exec(
+          style,
+        );
+      if (styleOpacity) {
+        const parsed = Number.parseFloat(styleOpacity[1]!);
+        if (Number.isFinite(parsed) && parsed <= 0) return true;
       }
     }
-
-    for (const child of el.children) {
-      if (!check(child, depth + 1)) return false;
-    }
-    return true;
+    return false;
   }
 
-  if (!check(root, 0)) return null;
-  const serialized = new XMLSerializer().serializeToString(root);
-  if (serialized.length > ASSET_LIMITS.maxSvgChars) return null;
-  return serialized;
+  function isZeroSizeStaticShape(el: Element, tag: string): boolean {
+    const isZero = (attr: string) => {
+      const raw = el.getAttribute(attr)?.trim();
+      if (!raw) return false;
+      const parsed = Number.parseFloat(raw);
+      return Number.isFinite(parsed) && parsed <= 0;
+    };
+    if (tag === "rect") return isZero("width") || isZero("height");
+    if (tag === "circle") return isZero("r");
+    if (tag === "ellipse") return isZero("rx") || isZero("ry");
+    return false;
+  }
+
+  function inspectTree(
+    target: Element,
+    allowAnimationTags: boolean,
+  ):
+    | {
+        ok: true;
+        hasAnimation: boolean;
+        hasStaticContent: boolean;
+        hasMaterialAnimation: boolean;
+      }
+    | {
+        ok: false;
+        code:
+          | "asset-svg-active-or-external"
+          | "asset-svg-unsupported-feature"
+          | "asset-svg-over-budget";
+        reason: string;
+      } {
+    let nodes = 0;
+    let hasAnimation = false;
+    let hasStaticContent = false;
+    let hasMaterialAnimation = false;
+    let unsupportedFeature = false;
+
+    function walkCheck(
+      el: Element,
+      depth: number,
+      hiddenAncestor: boolean,
+    ): {
+      code: "asset-svg-active-or-external" | "asset-svg-over-budget";
+      reason: string;
+    } | null {
+      signal?.throwIfAborted();
+      if (
+        ++nodes > ASSET_LIMITS.maxSvgNodes ||
+        depth > ASSET_LIMITS.maxSvgDepth
+      ) {
+        return {
+          code: "asset-svg-over-budget",
+          reason:
+            "Inline SVG exceeded provisional size or node budget and was omitted.",
+        };
+      }
+      const tag = el.localName.toLowerCase();
+      const hidden = hiddenAncestor || isElementStaticallyHidden(el);
+      if (ACTIVE_OR_EXTERNAL_SVG_TAGS.has(tag)) {
+        return {
+          code: "asset-svg-active-or-external",
+          reason:
+            "Inline SVG with active script or external reference was omitted.",
+        };
+      }
+      if (el.namespaceURI && el.namespaceURI !== "http://www.w3.org/2000/svg") {
+        unsupportedFeature = true;
+      } else if (UNSUPPORTED_SVG_FEATURE_TAGS.has(tag)) {
+        unsupportedFeature = true;
+      } else if (SVG_ANIMATION_TAGS.has(tag)) {
+        if (!allowAnimationTags) {
+          unsupportedFeature = true;
+        } else {
+          hasAnimation = true;
+          const attrName = el
+            .getAttribute("attributeName")
+            ?.trim()
+            .toLowerCase();
+          const parentTag = el.parentElement?.localName.toLowerCase();
+          if (
+            hidden ||
+            (attrName && MATERIAL_ANIMATION_ATTRS.has(attrName)) ||
+            parentTag === "text" ||
+            parentTag === "tspan"
+          ) {
+            hasMaterialAnimation = true;
+          }
+        }
+      } else if (
+        STATIC_SVG_CONTENT_TAGS.has(tag) &&
+        !hidden &&
+        !isZeroSizeStaticShape(el, tag)
+      ) {
+        hasStaticContent = true;
+      }
+
+      // Inspect ALL attributes (including on animation elements) for active/external threats first.
+      for (const attr of el.attributes) {
+        const name = attr.localName.toLowerCase();
+        const val = attr.value.trim();
+        if (name.startsWith("on")) {
+          return {
+            code: "asset-svg-active-or-external",
+            reason:
+              "Inline SVG with active script or event handler was omitted.",
+          };
+        }
+        if (
+          name === "href" ||
+          name === "xlink:href" ||
+          name === "src" ||
+          name === "data" ||
+          name === "poster" ||
+          name === "action" ||
+          name === "formaction"
+        ) {
+          if (!LOCAL_FRAGMENT_REF.test(val)) {
+            return {
+              code: "asset-svg-active-or-external",
+              reason:
+                "Inline SVG with external or relative reference was omitted.",
+            };
+          }
+        }
+        if (name === "style") {
+          if (
+            /@import|expression\s*\(|behavior\s*:|-moz-binding|javascript:|vbscript:|data\s*:/iu.test(
+              val,
+            )
+          ) {
+            return {
+              code: "asset-svg-active-or-external",
+              reason: "Inline SVG with unsafe inline style was omitted.",
+            };
+          }
+          for (const match of val.matchAll(/url\s*\([^)]*\)/giu)) {
+            if (!LOCAL_URL_FUNC.test(match[0].trim())) {
+              return {
+                code: "asset-svg-active-or-external",
+                reason: "Inline SVG with external style reference was omitted.",
+              };
+            }
+          }
+        } else if (/url\s*\(/iu.test(val)) {
+          if (!LOCAL_URL_FUNC.test(val)) {
+            return {
+              code: "asset-svg-active-or-external",
+              reason: "Inline SVG with external URL reference was omitted.",
+            };
+          }
+        }
+        if (/javascript:|vbscript:|data\s*:\s*text\/html/iu.test(val)) {
+          return {
+            code: "asset-svg-active-or-external",
+            reason: "Inline SVG with active URL scheme was omitted.",
+          };
+        }
+      }
+
+      for (const child of el.children) {
+        const err = walkCheck(child, depth + 1, hidden);
+        if (err) return err;
+      }
+      return null;
+    }
+
+    const fatal = walkCheck(target, 0, false);
+    if (fatal) return { ok: false, ...fatal };
+    if (unsupportedFeature) {
+      return {
+        ok: false,
+        code: "asset-svg-unsupported-feature",
+        reason:
+          "Inline SVG uses unsupported markup (such as style or foreignObject) and was omitted.",
+      };
+    }
+    return { ok: true, hasAnimation, hasStaticContent, hasMaterialAnimation };
+  }
+
+  const first = inspectTree(root, true);
+  if (!first.ok) return first;
+
+  const originalSerialized = new XMLSerializer().serializeToString(root);
+  if (originalSerialized.length > ASSET_LIMITS.maxSvgChars) {
+    return {
+      ok: false,
+      code: "asset-svg-over-budget",
+      reason:
+        "Inline SVG exceeded provisional size or node budget and was omitted.",
+    };
+  }
+
+  let serialized = originalSerialized;
+  let animationStripped = false;
+  if (first.hasAnimation) {
+    if (!first.hasStaticContent || first.hasMaterialAnimation) {
+      return {
+        ok: false,
+        code: "asset-svg-unsupported-feature",
+        reason:
+          "Animated inline SVG depends on animation for meaningful static content and was omitted.",
+      };
+    }
+    // IMG-13 safe static animation fallback: clone inertly (never mutate live DOM), strip animation tags, and re-verify.
+    const clone = root.cloneNode(true) as Element;
+    for (const anim of [
+      ...clone.querySelectorAll(
+        "animate, animateMotion, animateTransform, set",
+      ),
+    ]) {
+      anim.remove();
+    }
+    const recheck = inspectTree(clone, false);
+    if (!recheck.ok || !recheck.hasStaticContent) {
+      return recheck.ok
+        ? {
+            ok: false,
+            code: "asset-svg-unsupported-feature",
+            reason:
+              "Animated inline SVG has no meaningful static representation and was omitted.",
+          }
+        : recheck;
+    }
+    serialized = new XMLSerializer().serializeToString(clone);
+    if (serialized.length > ASSET_LIMITS.maxSvgChars) {
+      return {
+        ok: false,
+        code: "asset-svg-over-budget",
+        reason:
+          "Inline SVG exceeded provisional size or node budget and was omitted.",
+      };
+    }
+    animationStripped = true;
+  }
+
+  return { ok: true, xml: serialized, animationStripped };
 }
 
 function decodeDataUrl(
@@ -300,15 +562,15 @@ function decodeDataUrl(
             error: "Malformed SVG data URL omitted.",
           };
         }
-        const safeXml = sanitizeSvgTree(doc.documentElement, signal);
-        if (!safeXml) {
+        const safeSvg = sanitizeSvgTree(doc.documentElement, signal);
+        if (!safeSvg.ok) {
           return {
-            code: "asset-unsafe-svg",
-            error: "Unsafe SVG data URL omitted.",
+            code: safeSvg.code,
+            error: safeSvg.reason,
           };
         }
         return {
-          blob: new Blob([safeXml], { type: "image/svg+xml" }),
+          blob: new Blob([safeSvg.xml], { type: "image/svg+xml" }),
           mime: "image/svg+xml",
         };
       }
@@ -347,15 +609,15 @@ function decodeDataUrl(
           error: "Malformed SVG data URL omitted.",
         };
       }
-      const safeXml = sanitizeSvgTree(doc.documentElement, signal);
-      if (!safeXml) {
+      const safeSvg = sanitizeSvgTree(doc.documentElement, signal);
+      if (!safeSvg.ok) {
         return {
-          code: "asset-unsafe-svg",
-          error: "Unsafe SVG data URL omitted.",
+          code: safeSvg.code,
+          error: safeSvg.reason,
         };
       }
       return {
-        blob: new Blob([safeXml], { type: "image/svg+xml" }),
+        blob: new Blob([safeSvg.xml], { type: "image/svg+xml" }),
         mime: "image/svg+xml",
       };
     } catch {
@@ -405,19 +667,36 @@ function readDimensions(el: Element): { width?: number; height?: number } {
   return {};
 }
 
+function pendingImage(element: Element): HTMLImageElement | null {
+  return element instanceof HTMLImageElement
+    ? element
+    : element.querySelector("img");
+}
+
+function imageSource(img: HTMLImageElement | null): string {
+  return img?.currentSrc || img?.getAttribute("src") || "";
+}
+
 export class AssetCollector {
   private readonly pending: PendingVisual[] = [];
   private readonly bySha256 = new Map<string, AssetReference>();
   private readonly assets: AssetReference[] = [];
   private readonly blobs = new Map<string, Blob>();
-  private readonly idMap = new Map<string, string>();
-  private readonly failed = new Map<string, { code: string; reason: string }>();
   private totalBytes = 0;
   private tempCounter = 0;
   private assetCounter = 0;
 
   clearPending(): void {
     this.pending.length = 0;
+  }
+
+  hasPendingImageWithoutSource(): boolean {
+    return this.pending.some(({ kind, element }) => {
+      if (kind !== "image") return false;
+      const img = pendingImage(element);
+      const src = imageSource(img).trim();
+      return !src || Boolean(img && !img.complete);
+    });
   }
 
   registerVisual(
@@ -443,9 +722,13 @@ export class AssetCollector {
     issue: (code: string, message: string) => void;
     persistAsset?: (ref: AssetReference, blob: Blob) => Promise<void>;
     isStillValid?: () => boolean;
+    persistedAssetIds?: ReadonlySet<string>;
+    omitOccurrenceMetadata?: boolean;
   }): Promise<ResolvedAssetResult> {
     const { sourceOrigin, signal, issue, persistAsset, isStillValid } = options;
 
+    const idMap = new Map<string, string>();
+    const failed = new Map<string, { code: string; reason: string }>();
     while (this.pending.length > 0) {
       signal?.throwIfAborted();
       if (isStillValid && !isStillValid()) {
@@ -456,17 +739,7 @@ export class AssetCollector {
       if (!item.element.isConnected) {
         const msg = "Visual element detached before asset resolution.";
         issue("asset-detached", msg);
-        this.failed.set(item.tempId, { code: "asset-detached", reason: msg });
-        continue;
-      }
-
-      if (this.assets.length >= ASSET_LIMITS.maxAssets) {
-        const msg = "Document asset count exceeded provisional limit.";
-        issue("asset-count-limit", msg);
-        this.failed.set(item.tempId, {
-          code: "asset-count-limit",
-          reason: msg,
-        });
+        failed.set(item.tempId, { code: "asset-detached", reason: msg });
         continue;
       }
 
@@ -478,26 +751,30 @@ export class AssetCollector {
 
       if (item.kind === "svg") {
         assetKind = "svg";
-        const safeXml = sanitizeSvgTree(item.element, signal);
-        if (!safeXml) {
-          const msg =
-            "Inline SVG with unsafe or over-budget markup was omitted.";
-          issue("asset-unsafe-svg", msg);
-          this.failed.set(item.tempId, {
-            code: "asset-unsafe-svg",
-            reason: msg,
+        const safeSvg = sanitizeSvgTree(item.element, signal);
+        if (!safeSvg.ok) {
+          issue(safeSvg.code, safeSvg.reason);
+          failed.set(item.tempId, {
+            code: safeSvg.code,
+            reason: safeSvg.reason,
           });
           continue;
         }
+        if (safeSvg.animationStripped) {
+          issue(
+            "asset-svg-animation-stripped",
+            "Inline SVG animation elements were removed to preserve a static representation.",
+          );
+        }
         mime = "image/svg+xml";
-        blob = new Blob([safeXml], { type: mime });
+        blob = new Blob([safeSvg.xml], { type: mime });
         provenanceNote ??= "inline-svg";
       } else if (item.kind === "canvas") {
         assetKind = "canvas-snapshot";
         if (!(item.element instanceof HTMLCanvasElement)) {
           const msg = "Canvas element could not be snapshotted.";
           issue("asset-canvas-inaccessible", msg);
-          this.failed.set(item.tempId, {
+          failed.set(item.tempId, {
             code: "asset-canvas-inaccessible",
             reason: msg,
           });
@@ -515,7 +792,7 @@ export class AssetCollector {
           ) {
             const msg = "Canvas dimensions exceed provisional snapshot limits.";
             issue("asset-size-limit", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-size-limit",
               reason: msg,
             });
@@ -531,7 +808,7 @@ export class AssetCollector {
           const msg =
             "Canvas snapshot unavailable or tainted by cross-origin content.";
           issue("asset-canvas-inaccessible", msg);
-          this.failed.set(item.tempId, {
+          failed.set(item.tempId, {
             code: "asset-canvas-inaccessible",
             reason: msg,
           });
@@ -539,10 +816,7 @@ export class AssetCollector {
         }
       } else {
         // <img> or <picture> -> <img>
-        const img =
-          item.element instanceof HTMLImageElement
-            ? item.element
-            : item.element.querySelector("img");
+        const img = pendingImage(item.element);
         if (
           img &&
           (img.naturalWidth > ASSET_LIMITS.maxImageDimension ||
@@ -552,17 +826,17 @@ export class AssetCollector {
           const msg =
             "Image decoded dimensions exceed provisional pixel limit.";
           issue("asset-size-limit", msg);
-          this.failed.set(item.tempId, {
+          failed.set(item.tempId, {
             code: "asset-size-limit",
             reason: msg,
           });
           continue;
         }
-        const rawSrc = img?.currentSrc || img?.getAttribute("src") || "";
+        const rawSrc = imageSource(img);
         if (!rawSrc.trim()) {
           const msg = "Image has no accessible source URL.";
           issue("asset-source-missing", msg);
-          this.failed.set(item.tempId, {
+          failed.set(item.tempId, {
             code: "asset-source-missing",
             reason: msg,
           });
@@ -573,7 +847,7 @@ export class AssetCollector {
           const decoded = decodeDataUrl(rawSrc, signal);
           if ("error" in decoded) {
             issue(decoded.code, decoded.error);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: decoded.code,
               reason: decoded.error,
             });
@@ -588,7 +862,7 @@ export class AssetCollector {
           if (!parsedBlob || parsedBlob.origin !== sourceOrigin) {
             const msg = "Blob image origin does not match source document.";
             issue("asset-cross-origin-inaccessible", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-cross-origin-inaccessible",
               reason: msg,
             });
@@ -605,7 +879,7 @@ export class AssetCollector {
             if (bytes === "too-large") {
               const msg = "Blob image exceeds maximum per-asset byte limit.";
               issue("asset-size-limit", msg);
-              this.failed.set(item.tempId, {
+              failed.set(item.tempId, {
                 code: "asset-size-limit",
                 reason: msg,
               });
@@ -618,7 +892,7 @@ export class AssetCollector {
             if (!ALLOWED_IMAGE_MIMES.has(mime)) {
               const msg = "Blob image has unsupported MIME type.";
               issue("asset-unsupported-mime", msg);
-              this.failed.set(item.tempId, {
+              failed.set(item.tempId, {
                 code: "asset-unsupported-mime",
                 reason: msg,
               });
@@ -630,28 +904,39 @@ export class AssetCollector {
                 svgText,
                 "image/svg+xml",
               );
-              const safeXml =
+              const safeSvg =
                 !doc.querySelector("parsererror") &&
                 doc.documentElement?.localName.toLowerCase() === "svg"
                   ? sanitizeSvgTree(doc.documentElement, signal)
                   : null;
-              if (!safeXml) {
-                const msg = "Unsafe SVG blob image omitted.";
-                issue("asset-unsafe-svg", msg);
-                this.failed.set(item.tempId, {
-                  code: "asset-unsafe-svg",
+              if (!safeSvg || !safeSvg.ok) {
+                const code = safeSvg
+                  ? safeSvg.code
+                  : "asset-svg-unsupported-feature";
+                const msg = safeSvg
+                  ? safeSvg.reason
+                  : "Malformed SVG blob image omitted.";
+                issue(code, msg);
+                failed.set(item.tempId, {
+                  code,
                   reason: msg,
                 });
                 continue;
               }
-              blob = new Blob([safeXml], { type: "image/svg+xml" });
+              if (safeSvg.animationStripped) {
+                issue(
+                  "asset-svg-animation-stripped",
+                  "Inline SVG animation elements were removed to preserve a static representation.",
+                );
+              }
+              blob = new Blob([safeSvg.xml], { type: "image/svg+xml" });
               assetKind = "svg";
             } else {
               if (!verifyRasterMagicBytes(bytes, mime)) {
                 const msg =
                   "Blob image binary bytes do not match declared MIME type.";
                 issue("asset-invalid-binary", msg);
-                this.failed.set(item.tempId, {
+                failed.set(item.tempId, {
                   code: "asset-invalid-binary",
                   reason: msg,
                 });
@@ -663,7 +948,7 @@ export class AssetCollector {
           } catch {
             const msg = "Blob image could not be read locally.";
             issue("asset-inaccessible", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-inaccessible",
               reason: msg,
             });
@@ -674,7 +959,7 @@ export class AssetCollector {
           if (!resolved || !safeHttpUrl(resolved.href)) {
             const msg = "Image uses an unsafe or invalid URL scheme.";
             issue("asset-unsafe-source", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-unsafe-source",
               reason: msg,
             });
@@ -685,7 +970,7 @@ export class AssetCollector {
             const msg =
               "Cross-origin image cannot be fetched without authorized origin access.";
             issue("asset-cross-origin-inaccessible", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-cross-origin-inaccessible",
               reason: msg,
             });
@@ -702,7 +987,7 @@ export class AssetCollector {
               await resp.body?.cancel().catch(() => undefined);
               const msg = "Image response has unsupported MIME type.";
               issue("asset-unsupported-mime", msg);
-              this.failed.set(item.tempId, {
+              failed.set(item.tempId, {
                 code: "asset-unsupported-mime",
                 reason: msg,
               });
@@ -716,7 +1001,7 @@ export class AssetCollector {
             if (bytes === "too-large") {
               const msg = "Image exceeds maximum per-asset byte limit.";
               issue("asset-size-limit", msg);
-              this.failed.set(item.tempId, {
+              failed.set(item.tempId, {
                 code: "asset-size-limit",
                 reason: msg,
               });
@@ -728,28 +1013,39 @@ export class AssetCollector {
                 svgText,
                 "image/svg+xml",
               );
-              const safeXml =
+              const safeSvg =
                 !doc.querySelector("parsererror") &&
                 doc.documentElement?.localName.toLowerCase() === "svg"
                   ? sanitizeSvgTree(doc.documentElement, signal)
                   : null;
-              if (!safeXml) {
-                const msg = "Unsafe external SVG image omitted.";
-                issue("asset-unsafe-svg", msg);
-                this.failed.set(item.tempId, {
-                  code: "asset-unsafe-svg",
+              if (!safeSvg || !safeSvg.ok) {
+                const code = safeSvg
+                  ? safeSvg.code
+                  : "asset-svg-unsupported-feature";
+                const msg = safeSvg
+                  ? safeSvg.reason
+                  : "Malformed external SVG image omitted.";
+                issue(code, msg);
+                failed.set(item.tempId, {
+                  code,
                   reason: msg,
                 });
                 continue;
               }
-              blob = new Blob([safeXml], { type: "image/svg+xml" });
+              if (safeSvg.animationStripped) {
+                issue(
+                  "asset-svg-animation-stripped",
+                  "Inline SVG animation elements were removed to preserve a static representation.",
+                );
+              }
+              blob = new Blob([safeSvg.xml], { type: "image/svg+xml" });
               assetKind = "svg";
             } else {
               if (!verifyRasterMagicBytes(bytes, mime)) {
                 const msg =
                   "Image binary bytes do not match declared MIME type.";
                 issue("asset-invalid-binary", msg);
-                this.failed.set(item.tempId, {
+                failed.set(item.tempId, {
                   code: "asset-invalid-binary",
                   reason: msg,
                 });
@@ -760,7 +1056,7 @@ export class AssetCollector {
           } catch {
             const msg = "Same-origin image could not be retrieved safely.";
             issue("asset-inaccessible", msg);
-            this.failed.set(item.tempId, {
+            failed.set(item.tempId, {
               code: "asset-inaccessible",
               reason: msg,
             });
@@ -772,7 +1068,7 @@ export class AssetCollector {
       if (!blob || blob.size === 0) {
         const msg = "Captured asset payload is empty.";
         issue("asset-inaccessible", msg);
-        this.failed.set(item.tempId, {
+        failed.set(item.tempId, {
           code: "asset-inaccessible",
           reason: msg,
         });
@@ -781,7 +1077,7 @@ export class AssetCollector {
       if (blob.size > ASSET_LIMITS.maxAssetBytes) {
         const msg = "Captured asset exceeds maximum per-asset byte limit.";
         issue("asset-size-limit", msg);
-        this.failed.set(item.tempId, { code: "asset-size-limit", reason: msg });
+        failed.set(item.tempId, { code: "asset-size-limit", reason: msg });
         continue;
       }
 
@@ -792,7 +1088,23 @@ export class AssetCollector {
       const dedupeKey = `${sha256}:${mime}:${blob.size}`;
       const existing = this.bySha256.get(dedupeKey);
       if (existing) {
-        this.idMap.set(item.tempId, existing.id);
+        idMap.set(item.tempId, existing.id);
+        if (
+          options.persistedAssetIds &&
+          !options.persistedAssetIds.has(existing.id) &&
+          !this.blobs.has(existing.id)
+        )
+          this.blobs.set(existing.id, blob);
+        continue;
+      }
+
+      if (this.assets.length >= ASSET_LIMITS.maxAssets) {
+        const msg = "Document asset count exceeded provisional limit.";
+        issue("asset-count-limit", msg);
+        failed.set(item.tempId, {
+          code: "asset-count-limit",
+          reason: msg,
+        });
         continue;
       }
 
@@ -800,7 +1112,7 @@ export class AssetCollector {
         const msg =
           "Total captured asset bytes exceeded provisional document limit.";
         issue("asset-total-limit", msg);
-        this.failed.set(item.tempId, {
+        failed.set(item.tempId, {
           code: "asset-total-limit",
           reason: msg,
         });
@@ -816,15 +1128,21 @@ export class AssetCollector {
         bytes: blob.size,
         sha256,
         ...dims,
-        ...(item.alt ? { alt: item.alt } : {}),
-        ...(safeSourceUrl ? { safeSourceUrl } : {}),
+        // Selected images carry their own alt text in their blocks. A shared
+        // binary may have been first encountered in an unselected message.
+        ...(!options.omitOccurrenceMetadata && item.alt
+          ? { alt: item.alt }
+          : {}),
+        ...(!options.omitOccurrenceMetadata && safeSourceUrl
+          ? { safeSourceUrl }
+          : {}),
         ...(provenanceNote ? { provenanceNote } : {}),
       };
       const parsed = assetReferenceSchema.safeParse(candidate);
       if (!parsed.success) {
         const msg = "Asset metadata failed strict UDM validation.";
         issue("asset-validation-failed", msg);
-        this.failed.set(item.tempId, {
+        failed.set(item.tempId, {
           code: "asset-validation-failed",
           reason: msg,
         });
@@ -835,7 +1153,7 @@ export class AssetCollector {
       this.bySha256.set(dedupeKey, parsed.data);
       this.assets.push(parsed.data);
       this.blobs.set(assetId, blob);
-      this.idMap.set(item.tempId, assetId);
+      idMap.set(item.tempId, assetId);
       if (persistAsset) {
         await persistAsset(parsed.data, blob);
       }
@@ -844,8 +1162,8 @@ export class AssetCollector {
     return {
       assets: [...this.assets],
       blobs: new Map(this.blobs),
-      idMap: new Map(this.idMap),
-      failedTempIds: new Map(this.failed),
+      idMap,
+      failedTempIds: failed,
     };
   }
 
@@ -880,8 +1198,18 @@ export function rewriteBlockAssetIds(
         const resolved = idMap.get(item.assetId);
         if (resolved) {
           out.push({ ...item, assetId: resolved });
+        } else {
+          const fail = failed.get(item.assetId);
+          const altText = item.alt?.trim();
+          const reasonText =
+            fail?.reason ?? "Image asset could not be captured.";
+          out.push({
+            type: "text",
+            value: altText
+              ? `[Unavailable image: ${altText} (${reasonText})]`
+              : `[Unavailable image (${reasonText})]`,
+          });
         }
-        // Failed inline images are already diagnosed by AssetCollector.
       } else if (item.type === "link") {
         out.push({ ...item, children: rewriteInlineList(item.children) });
       } else {
@@ -905,6 +1233,15 @@ export function rewriteBlockAssetIds(
           };
         }
         const fail = failed.get(block.assetId);
+        const inertParts: string[] = [];
+        if (block.alt?.trim()) inertParts.push(`Alt: ${block.alt.trim()}`);
+        if (block.caption?.length) {
+          const captionText = block.caption
+            .map((c) => ("value" in c ? c.value : "label" in c ? c.label : ""))
+            .join("")
+            .trim();
+          if (captionText) inertParts.push(`Caption: ${captionText}`);
+        }
         return {
           id: block.id,
           provenance: { ...block.provenance, generated: true },
@@ -913,6 +1250,7 @@ export function rewriteBlockAssetIds(
           type: "unsupported",
           reason: fail?.reason ?? "Image asset could not be captured.",
           ...(fail?.code ? { diagnostic: fail.code } : {}),
+          ...(inertParts.length ? { inertText: inertParts.join("\n") } : {}),
         };
       }
       case "paragraph":

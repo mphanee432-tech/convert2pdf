@@ -309,6 +309,21 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   expect(entireMd).toContain("E = mc^2");
   expect(entireMd).toContain("const x = 42;");
   expect(entireMd).toContain("Third closing message.");
+  expect(
+    entireMd.slice(entireMd.indexOf("<!-- Generated speaker label -->")),
+  ).toBe(
+    [
+      "<!-- Generated speaker label -->\n## User",
+      "First user prompt with selected snippet text.",
+      "<!-- Generated speaker label -->\n## Assistant",
+      "Second assistant answer with inline math $E = mc^2$.",
+      "```ts\nconst x = 42;\n```",
+      `![Sample diagram](<${pngEntryName}>)\n\n*Figure 1: Sample diagram*`,
+      "<!-- Generated speaker label -->\n## User",
+      "Third closing message.",
+      `![Repeated sample diagram](<${pngEntryName}>)\n`,
+    ].join("\n\n"),
+  );
   // Both repeated occurrences reference the exact deduplicated relative asset path.
   expect(entireMd).toContain(`![Sample diagram](<${pngEntryName}>)`);
   expect(entireMd).toContain(`![Repeated sample diagram](<${pngEntryName}>)`);
@@ -697,6 +712,63 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
   expect(md).toContain("e^{i\\pi} + 1 = 0");
   expect(md).toContain('print("hello")');
 
+  await page.evaluate(() => {
+    const main = document.querySelector("main");
+    const scroller = document.createElement("div");
+    scroller.style.cssText = "height: 200px; overflow-y: auto";
+    const track = document.createElement("div");
+    track.style.height = "800px";
+    track.append(main.firstElementChild);
+    scroller.append(track);
+    main.append(scroller);
+    scroller.addEventListener("scroll", () => {
+      // Mutate message 1 after the first downward step confirms and acknowledges it (scrollTop > 180).
+      if (scroller.scrollTop > 180)
+        track.querySelector("p").textContent = "Mutated fixture prompt";
+    });
+  });
+
+  const retry = await helper.openPopup();
+  await expect
+    .poll(() =>
+      retry.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
+  await retry.evaluate(`[...document.querySelectorAll('button')]
+    .find(b => b.textContent === 'Export ChatGPT to Markdown').click()`);
+  const status = () =>
+    retry.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })");
+  await expect.poll(status).toMatchObject({
+    status: "failed",
+    code: "ordering-conflict",
+    message: expect.stringContaining("acknowledged 1"),
+  });
+  const failure = await status();
+  expect(failure.message).toContain("content-changed");
+  expect(failure.message).not.toContain("Mutated fixture prompt");
+  expect(helper.downloads).toHaveLength(1);
+  const counts = await retry.evaluate(`
+    new Promise((resolve, reject) => {
+      const request = indexedDB.open('gpt-to-pdf-storage');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const stores = ['chunks', 'assets', 'documents'];
+        const tx = db.transaction(stores);
+        const counts = stores.map(store => tx.objectStore(store).index('bySession')
+          .count(${JSON.stringify(failure.sessionId)}));
+        tx.oncomplete = () => {
+          db.close();
+          resolve(counts.map(request => request.result));
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+    })
+  `);
+  expect(counts).toEqual([0, 0, 0]);
+
   const unexpected = requests.filter(
     (url) =>
       !url.startsWith("https://chatgpt.com/c/m2-bug-001-live") &&
@@ -704,4 +776,755 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
       !url.startsWith(`blob:chrome-extension://${helper.id}/`),
   );
   expect(unexpected).toEqual([]);
+});
+
+test("M2-08D3 E2E: installed extension exports Markdown from a ChatGPT Project conversation and rejects Project landing pages", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const projectChatHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Project Route Chat</title></head>
+<body>
+  <main>
+    <div data-virtualized-turn="" data-turn-key="proj-tk-1" data-talvt-turn-state="idle">
+      <div data-accepted-prompt-id="proj-u1">
+        <div data-user-message-bubble="" data-user-message-has-prompt="true">
+          <div data-thread-reading-passage=""><p>Summarize project milestone goals.</p></div>
+        </div>
+      </div>
+      <div data-final-response="">
+        <div data-response-body="">
+          <div data-dil-response="" data-dil-message-id="proj-a1">
+            <p>Project milestone summary with <strong>verified</strong> route support.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>`;
+
+  const projectUrl =
+    "https://chatgpt.com/g/g-p-67ab12cd-demo_project/c/m2-08d3-project-chat";
+  const landingUrl = "https://chatgpt.com/g/g-p-67ab12cd-demo_project/project";
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (
+      url.pathname === "/g/g-p-67ab12cd-demo_project/c/m2-08d3-project-chat"
+    ) {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: projectChatHtml,
+      });
+    }
+    if (url.pathname === "/g/g-p-67ab12cd-demo_project/project") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: UNSUPPORTED_HTML,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+  const requests = [];
+  context.on("request", (request) => requests.push(request.url()));
+
+  await page.goto(projectUrl);
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+  expect(helper.downloads[0].suggestedFilename).toBe("Project-Route-Chat.md");
+  const md = await readFile(path.join(profile, helper.completed[0]), "utf8");
+  expect(md).toContain(projectUrl);
+  expect(md).toContain("Summarize project milestone goals.");
+  expect(md).toContain(
+    "Project milestone summary with <strong>verified</strong> route support.",
+  );
+
+  // Clear session, navigate to Project landing page, and confirm safe rejection without download.
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await page.goto(landingUrl);
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate("document.querySelector('[role=status]')?.textContent"),
+      { timeout: 15_000 },
+    )
+    .toBe("No supported ChatGPT conversation found on this page.");
+  expect(helper.completed.length).toBe(1);
+
+  const unexpected = requests.filter(
+    (url) =>
+      !url.startsWith("https://chatgpt.com/g/g-p-67ab12cd-demo_project/") &&
+      !url.startsWith(`chrome-extension://${helper.id}/`) &&
+      !url.startsWith(`blob:chrome-extension://${helper.id}/`),
+  );
+  expect(unexpected).toEqual([]);
+});
+
+test("M2-08D-FIX E2E: capture survives tab switch and popup closure, shows ready state from another tab, updates badge, and downloads without recapturing", async ({
+  page,
+  context,
+  profile,
+}) => {
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/m2-08d-fix-tab") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: CHAT_HTML,
+      });
+    }
+    if (url.pathname === "/sample.png") {
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: LARGE_PNG,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  await page.goto("https://chatgpt.com/c/m2-08d-fix-tab");
+  const otherTab = await context.newPage();
+  await otherTab.setContent("<h1>Unrelated Tab</h1>");
+  await page.bringToFront();
+
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  // Wait for capture:start to be accepted by the SW before closing popup and switching tabs.
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "chrome.runtime.sendMessage({ type: 'capture:status' }).then(r => r?.status)",
+        ),
+      { timeout: 10_000 },
+    )
+    .toMatch(/^(active|finalized)$/);
+  await helper.closePopup();
+  await otherTab.bringToFront();
+
+  // Reopen popup while on the other tab: must show existing finalized capture without starting a new job or mixing tabs.
+  const otherHelper = await createPopupHelper(context, otherTab, profile);
+  popup = await otherHelper.openPopup();
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "chrome.runtime.sendMessage({ type: 'capture:status' }).then(r => r?.status)",
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe("finalized");
+
+  // Reopen cleanly so UI mounts in finalized state and badge is "OK".
+  popup = await otherHelper.openPopup();
+  const badgeReady = await popup.evaluate("chrome.action.getBadgeText({})");
+  expect(badgeReady).toBe("OK");
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Download Markdown'))",
+      ),
+    )
+    .toBe(true);
+
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() => otherHelper.completed.length, { timeout: 15_000 })
+    .toBe(1);
+  expect(otherHelper.downloads[0].suggestedFilename).toBe(
+    "M2-07-Integrated-Test-Chat.zip",
+  );
+  const zip = unzipSync(
+    new Uint8Array(
+      await readFile(path.join(profile, otherHelper.completed[0])),
+    ),
+  );
+  expect(strFromU8(zip["M2-07-Integrated-Test-Chat.md"])).toContain(
+    "First user prompt",
+  );
+
+  // Clear session and verify badge clears.
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() => popup.evaluate("chrome.action.getBadgeText({})"))
+    .toBe("");
+});
+
+test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requires explicit partial confirmation, and cancellation during recovery cleans SW/IndexedDB for subsequent capture", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const gapHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Partial Gap Chat</title></head>
+  <body><main><div id="scroller" style="height: 360px; overflow-y: auto;">
+    <div id="list">
+      <article data-testid="conversation-turn-1" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-1"><p>First verified prompt</p></div></article>
+      <article data-testid="conversation-turn-2" style="min-height: 220px;"><div data-message-author-role="assistant" data-message-id="g-2"><p>First verified reply</p></div></article>
+      <article data-testid="conversation-turn-3" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-3"><p>Second verified prompt</p></div></article>
+      <article data-testid="conversation-turn-4" style="min-height: 220px;"><div data-message-author-role="assistant" data-message-id="g-4"><p>Second verified reply</p></div></article>
+      <article data-testid="conversation-turn-5" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-5"><p>Held back tail</p></div></article>
+    </div>
+    <div style="height: 1400px;"></div>
+  </div></main>
+  <script>
+    const sc = document.getElementById('scroller');
+    const list = document.getElementById('list');
+    let ticks = 0;
+    sc.addEventListener('scroll', () => {
+      if (sc.scrollTop > 0) {
+        ticks++;
+        if (ticks >= 2) {
+          list.innerHTML = '<article data-testid="conversation-turn-9" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-9"><p>Unverified post-gap message</p></div></article>';
+        }
+      }
+    });
+  </script></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/fix3-gap") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: gapHtml,
+      });
+    }
+    if (url.pathname === "/c/fix3-clean") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: CHAT_HTML,
+      });
+    }
+    if (url.pathname === "/sample.png") {
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: LARGE_PNG,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. FIX3-AC-12: Permanent window-gap finalizes incomplete, blocks auto-download, shows badge "!", requires explicit click.
+  await page.goto("https://chatgpt.com/c/fix3-gap");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 25_000 },
+    )
+    .toContain("Partial capture — stopped early: window-gap.");
+
+  // COV-10: Relevant omission diagnostics must be visible BEFORE partial-download confirmation.
+  const preConfirmWarnings = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(preConfirmWarnings.length).toBeGreaterThan(0);
+  expect(preConfirmWarnings.join(" ")).toContain("window continuity");
+
+  // Reopen popup before confirmation and confirm status + warnings remain visible.
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Partial capture — stopped early: window-gap.");
+  const reopenedWarnings = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(reopenedWarnings.length).toBeGreaterThan(0);
+
+  // Must NOT auto-download partial export.
+  expect(helper.completed.length).toBe(0);
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("!");
+  expect(
+    await popup.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Download partial export anyway'))",
+    ),
+  ).toBe(true);
+
+  // DIAG-LIVE-04 & DIAG-LIVE-06 E2E: Volatile diagnostic trace is retrievable after incomplete window-gap with zero source leakage.
+  const e2eTraceRes = await popup.evaluate(
+    "chrome.runtime.sendMessage({ type: 'capture:trace' })",
+  );
+  expect(e2eTraceRes?.ok).toBe(true);
+  expect(e2eTraceRes?.trace?.header?.buildId).toBe("M2-08D-LIVE-DIAG");
+  expect(e2eTraceRes?.trace?.summary?.stopReason).toBe("window-gap");
+  expect(e2eTraceRes?.trace?.summary?.firstUnresolvedGap?.gapKind).toBe(
+    "disjoint",
+  );
+  expect(e2eTraceRes?.trace?.summary?.finalRecovery?.outcome).toBe("exhausted");
+  const e2eTraceJson = JSON.stringify(e2eTraceRes.trace);
+  for (const forbidden of [
+    "Partial Gap Chat",
+    "First verified prompt",
+    "Unverified post-gap message",
+    "g-1",
+    "fix3-gap",
+  ]) {
+    expect(e2eTraceJson).not.toContain(forbidden);
+  }
+
+  // Explicit user confirmation downloads permitted partial snapshot without post-gap content.
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download partial export anyway');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 15_000 }).toBe(1);
+  const partialMd = await readFile(
+    path.join(profile, helper.completed[0]),
+    "utf8",
+  );
+  expect(partialMd).toContain("First verified prompt");
+  expect(partialMd).not.toContain("Unverified post-gap message");
+
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() => popup.evaluate("chrome.action.getBadgeText({})"))
+    .toBe("");
+  // Session end clears volatile diagnostic trace.
+  expect(
+    await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:trace' }).then(r => r?.trace)",
+    ),
+  ).toBeNull();
+
+  // 2. FIX3-AC-10: Cancel during active capture/recovery cleans SW + IndexedDB + tab lock so a subsequent capture succeeds.
+  await page.goto("https://chatgpt.com/c/fix3-gap");
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toBe("Capture cancelled.");
+  expect(
+    await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:status' }).then(r => r?.status)",
+    ),
+  ).toBe("idle");
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("");
+
+  // Subsequent capture on clean page succeeds immediately (proves tab lock & SW state released).
+  await page.goto("https://chatgpt.com/c/fix3-clean");
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(2);
+});
+
+test("M2-08D-COV-FIX E2E (COV-10): distinguishes ready-with-warnings, ready-with-unknown-coverage, and completed-with-omissions in popup and on reopen", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const readyWithWarningsHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Copy And Wrapper Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="cw-1"><p>Show Python snippet</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="cw-2"><p>Press <kbd>Ctrl+C</kbd> after running:</p><div class="code-header"><button type="button" aria-label="Copy code">Copy code</button></div><pre><code class="language-python">print("ok")\n</code></pre></div></article>
+  </div></main></body></html>`;
+
+  const cleanHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Clean Unknown Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="cl-1"><p>Hello clean world</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="cl-2"><p>Clean reply with zero warnings</p></div></article>
+  </div></main></body></html>`;
+
+  const omittedAssetHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Omitted Asset Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="oa-1"><p>Render unsafe SVG</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="oa-2"><p>Text kept</p><svg width="16" height="16"><style>.x{fill:red}</style><circle cx="8" cy="8" r="6"/></svg></div></article>
+  </div></main></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/cov-ready-warn") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: readyWithWarningsHtml,
+      });
+    }
+    if (url.pathname === "/c/cov-clean") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: cleanHtml,
+      });
+    }
+    if (url.pathname === "/c/cov-omitted") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: omittedAssetHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. Ready with accepted non-omission warning + Copy-code exclusion -> auto-downloads, badge OK, warnings visible on reopen.
+  await page.goto("https://chatgpt.com/c/cov-ready-warn");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("OK");
+  expect(
+    await popup.evaluate(
+      "document.querySelector('[role=status]')?.textContent ?? ''",
+    ),
+  ).toContain("with warnings (unknown)");
+  const warnMd = await readFile(
+    path.join(profile, helper.completed[0]),
+    "utf8",
+  );
+  expect(warnMd).toContain("Ctrl+C");
+  expect(warnMd).toContain('print("ok")');
+  expect(warnMd).toContain("Capture coverage is `unknown` (`unproven-edge`)");
+
+  // Reopen popup -> retains "Capture ready with warnings." and warning list.
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Capture ready with warnings.");
+  const reopenedWarnList = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(reopenedWarnList.join(" ")).toContain("reduced to its supported text");
+
+  // 2. Clean capture with 0 diagnostics -> auto-downloads and still discloses unknown coverage in popup & on reopen.
+  await page.goto("https://chatgpt.com/c/cov-clean");
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(2);
+  expect(
+    await popup.evaluate(
+      "document.querySelector('[role=status]')?.textContent ?? ''",
+    ),
+  ).toContain(
+    "Full conversation coverage could not be independently verified.",
+  );
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain(
+      "Capture ready. Full conversation coverage could not be independently verified.",
+    );
+
+  // 3. Reached physical boundaries but omitted unsafe SVG -> blocks auto-download, shows omission warning before confirmation.
+  await page.goto("https://chatgpt.com/c/cov-omitted");
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 20_000 },
+    )
+    .toContain(
+      "Capture finished with omitted content. Review before downloading.",
+    );
+  expect(helper.completed.length).toBe(2);
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("!");
+  const omissionWarnings = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(omissionWarnings.join(" ")).toContain("Inline SVG");
+
+  // Reopen popup -> retains incomplete status and omission warning, explicit download still works.
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain(
+      "Capture finished with omitted content. Review before downloading.",
+    );
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download partial export anyway');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 15_000 }).toBe(3);
+  const partialOmitMd = await readFile(
+    path.join(profile, helper.completed[2]),
+    "utf8",
+  );
+  expect(partialOmitMd).toContain("Text kept");
+  expect(partialOmitMd).toContain("Unsupported content");
+});
+
+test("M2-08D-OMISSION-FIX E2E (OMF-AC-15): verifies semantic recovery, nested copy-toolbar exclusion, thinking-only sibling skip, alt preservation, typed SVG rejection, partial confirmation, and session cleanup", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const omfCleanHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>OMF Clean Recovery Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="omf-u1"><p>Explain Agentic AI cleanly</p></div></article>
+    <article data-testid="conversation-turn-2">
+      <div data-dil-response="true" data-message-id="omf-think"><div data-testid="thought-summary">Thinking for 2s</div></div>
+      <div data-message-author-role="assistant" data-message-id="omf-a1">
+        <p>Agentic systems plan and act <button type="button" data-testid="citation-pill">Source [1]</button> (<span lang="te">తెలుగు</span> / <bdi>مرحبا</bdi>).</p>
+        <div class="code-card"><div class="code-bar"><div role="toolbar" aria-label="Code actions"><button type="button" aria-label="Copy">Copy</button></div></div><pre><code class="language-python">x = "  kept  "\n</code></pre></div>
+        <dl><dt>Agentic AI</dt><dd>Goal-directed autonomous systems</dd></dl>
+        <svg width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="12"><animateTransform attributeName="transform" type="rotate" from="0 20 20" to="360 20 20" dur="2s"/></circle></svg>
+      </div>
+    </article>
+  </div></main></body></html>`;
+
+  const omfPartialHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>OMF Partial Truthfulness Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="omf-u2"><p>Show diagram</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="omf-a2">
+      <p>Architecture: <img src="https://cdn.example.org/arch.png" alt="Agentic Loop Diagram"></p>
+      <svg width="24" height="24"><style>.n{fill:blue}</style><rect width="12" height="12"/></svg>
+    </div></article>
+  </div></main></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/omf-clean") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: omfCleanHtml,
+      });
+    }
+    if (url.pathname === "/c/omf-partial") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: omfPartialHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. Clean semantic recovery + safe static SVG animation stripping -> auto-downloads ZIP with badge OK & non-omission disclosure
+  await page.goto("https://chatgpt.com/c/omf-clean");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("OK");
+  expect(
+    await popup.evaluate(
+      "document.querySelector('[role=status]')?.textContent ?? ''",
+    ),
+  ).toContain("with warnings (unknown)");
+
+  const zipBytes = new Uint8Array(
+    await readFile(path.join(profile, helper.completed[0])),
+  );
+  const files = unzipSync(zipBytes);
+  const mdName = Object.keys(files).find((k) => k.endsWith(".md"));
+  const svgName = Object.keys(files).find((k) => k.endsWith(".svg"));
+  expect(mdName).toBeTruthy();
+  expect(svgName).toBeTruthy();
+  const cleanMd = strFromU8(files[mdName]);
+  const cleanSvg = strFromU8(files[svgName]);
+  expect(cleanMd).toContain("Source \\[1\\]");
+  expect(cleanMd).toContain("తెలుగు");
+  expect(cleanMd).toContain("مرحبا");
+  expect(cleanMd).toContain('x = "  kept  "');
+  expect(cleanMd).toContain("- Agentic AI");
+  expect(cleanMd).toContain("Goal-directed autonomous systems");
+  expect(cleanMd).not.toContain("Thinking for 2s");
+  expect(cleanSvg).toContain("<circle");
+  expect(cleanSvg).not.toContain("animateTransform");
+  const cleanWarnings = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(cleanWarnings.join(" ")).toContain("Explicit language metadata");
+  expect(cleanWarnings.join(" ")).toContain(
+    "Explicit text directionality metadata",
+  );
+
+  // 2. Genuine visual omissions -> auto-download blocked, specific warnings visible before confirmation, alt text preserved on explicit download, Clear session cleans up
+  await page.goto("https://chatgpt.com/c/omf-partial");
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 20_000 },
+    )
+    .toContain(
+      "Capture finished with omitted content. Review before downloading.",
+    );
+  expect(helper.completed.length).toBe(1);
+  expect(await popup.evaluate("chrome.action.getBadgeText({})")).toBe("!");
+  const warnings = await popup.evaluate(
+    "[...document.querySelectorAll('ul[aria-label=\"Export warnings\"] li')].map(li => li.textContent)",
+  );
+  expect(warnings.join(" ")).toContain("unsupported markup");
+  expect(warnings.join(" ")).toContain("Cross-origin");
+
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download partial export anyway');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 15_000 }).toBe(2);
+  const partialMd = await readFile(
+    path.join(profile, helper.completed[1]),
+    "utf8",
+  );
+  expect(partialMd).toContain("Agentic Loop Diagram");
+  expect(partialMd).toContain("Inline SVG uses unsupported markup");
+
+  // Clear session cleanup
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Local capture session cleared.");
 });

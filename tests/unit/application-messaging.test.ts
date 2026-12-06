@@ -482,3 +482,116 @@ test("rejects stale completion after cancellation and enforces truthful PDF prin
     expect(dishonestPdfOutcome.code).toBe("invalid-export-outcome");
   }
 });
+
+test("M2-08D-FIX: validates active capture:progress heartbeats and rejects stale, unauthorized, or terminal heartbeats", () => {
+  const heartbeat = {
+    type: "capture:progress" as const,
+    sessionId: "sess-001",
+    jobId: "job-001",
+    documentId: DOC_ID,
+    sequence: 0,
+    progress: {
+      phase: "capturing" as const,
+      capturedUnits: 4,
+      chunksValidated: 4,
+      chunksPersisted: 2,
+      estimatedTotal: null,
+      elapsedMs: 10_000,
+      coverage: "unknown" as const,
+    },
+    traversalPhase: "positioning" as const,
+    tabHidden: true,
+  };
+
+  const valid = validateExtensionMessage(
+    heartbeat,
+    contentSender,
+    baseExpected,
+  );
+  expect(valid.ok).toBe(true);
+
+  const wrongRole = validateExtensionMessage(heartbeat, uiSender, baseExpected);
+  expect(wrongRole.ok).toBe(false);
+  if (!wrongRole.ok) expect(wrongRole.code).toBe("unauthorized-sender-role");
+
+  const wrongTab = validateExtensionMessage(
+    heartbeat,
+    { ...contentSender, tabId: 999 },
+    baseExpected,
+  );
+  expect(wrongTab.ok).toBe(false);
+  if (!wrongTab.ok) expect(wrongTab.code).toBe("tab-mismatch");
+
+  for (const terminalState of [
+    "ready",
+    "incomplete",
+    "failed",
+    "cancelled",
+  ] as const) {
+    const terminal = validateExtensionMessage(heartbeat, contentSender, {
+      ...baseExpected,
+      captureState: terminalState,
+    });
+    expect(terminal.ok).toBe(false);
+    if (!terminal.ok)
+      expect(terminal.code).toBe("capture-not-accepting-chunks");
+  }
+});
+
+test("M2-08D-LIVE-DIAG: validates bounded capture:trace-store and capture:trace role, state, and size rules", () => {
+  const storeMsg = {
+    type: "capture:trace-store" as const,
+    sessionId: "sess-001",
+    jobId: "job-001",
+    documentId: DOC_ID,
+    traceJson: JSON.stringify({
+      header: { buildId: "M2-08D-LIVE-DIAG" },
+      events: [],
+      summary: { stopReason: "window-gap" },
+    }),
+  };
+  expect(
+    validateExtensionMessage(storeMsg, contentSender, baseExpected).ok,
+  ).toBe(true);
+
+  const storeWrongRole = validateExtensionMessage(
+    storeMsg,
+    uiSender,
+    baseExpected,
+  );
+  expect(storeWrongRole.ok).toBe(false);
+  if (!storeWrongRole.ok)
+    expect(storeWrongRole.code).toBe("unauthorized-sender-role");
+
+  const storeOversized = validateExtensionMessage(
+    { ...storeMsg, traceJson: "x".repeat(72 * 1024 + 1) },
+    contentSender,
+    baseExpected,
+  );
+  expect(storeOversized.ok).toBe(false);
+  if (!storeOversized.ok) expect(storeOversized.code).toBe("malformed-message");
+
+  for (const terminalState of ["ready", "failed", "cancelled"] as const) {
+    const terminal = validateExtensionMessage(storeMsg, contentSender, {
+      ...baseExpected,
+      captureState: terminalState,
+    });
+    expect(terminal.ok).toBe(false);
+    if (!terminal.ok)
+      expect(terminal.code).toBe("capture-not-accepting-chunks");
+  }
+
+  const readMsg = { type: "capture:trace" as const, clear: true };
+  expect(validateExtensionMessage(readMsg, uiSender, baseExpected).ok).toBe(
+    true,
+  );
+
+  const readWrongRole = validateExtensionMessage(
+    readMsg,
+    contentSender,
+    baseExpected,
+  );
+  expect(readWrongRole.ok).toBe(false);
+  if (!readWrongRole.ok)
+    expect(readWrongRole.code).toBe("unauthorized-sender-role");
+});

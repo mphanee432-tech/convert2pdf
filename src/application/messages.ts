@@ -120,6 +120,21 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
     sessionId: idToken.optional(),
   }),
   z.strictObject({
+    type: z.literal("capture:trace"),
+    sessionId: idToken.optional(),
+    clear: z.boolean().optional(),
+  }),
+  z.strictObject({
+    type: z.literal("capture:trace-store"),
+    sessionId: idToken,
+    jobId: idToken,
+    documentId: z.uuid(),
+    traceJson: z
+      .string()
+      .min(2)
+      .max(72 * 1024),
+  }),
+  z.strictObject({
     type: z.literal("capture:chunk"),
     sessionId: idToken,
     jobId: idToken,
@@ -165,6 +180,8 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
     documentId: z.uuid(),
     sequence: z.number().int().min(0).max(1_000_000),
     progress: captureProgressSchema,
+    traversalPhase: z.enum(["positioning", "extracting"]).optional(),
+    tabHidden: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal("capture:cancel"),
@@ -228,6 +245,8 @@ export type ExtensionMessageType = ExtensionMessage["type"];
 const ALLOWED_ROLES: Record<ExtensionMessageType, ReadonlySet<SenderRole>> = {
   "capture:start": new Set(["extension-ui"]),
   "capture:status": new Set(["extension-ui"]),
+  "capture:trace": new Set(["extension-ui"]),
+  "capture:trace-store": new Set(["content-script"]),
   "capture:cancel": new Set(["extension-ui"]),
   "export:request": new Set(["extension-ui"]),
   "session:end": new Set(["extension-ui"]),
@@ -408,7 +427,7 @@ export function validateExtensionMessage(
     };
   }
 
-  if (msg.type === "capture:status") {
+  if (msg.type === "capture:status" || msg.type === "capture:trace") {
     if (msg.sessionId !== undefined && msg.sessionId !== expected.sessionId) {
       return {
         ok: false,
@@ -555,6 +574,37 @@ export function validateExtensionMessage(
       };
     }
     return { ok: true, message: msg, sequenceStatus: seqStatus };
+  }
+
+  if (msg.type === "capture:progress") {
+    if (
+      expected.captureState !== undefined &&
+      expected.captureState !== "capturing" &&
+      expected.captureState !== "waiting"
+    ) {
+      return {
+        ok: false,
+        code: "capture-not-accepting-chunks",
+        message: `Capture in state ${String(expected.captureState)} cannot accept progress heartbeats.`,
+      };
+    }
+    return { ok: true, message: msg };
+  }
+
+  if (msg.type === "capture:trace-store") {
+    if (
+      expected.captureState !== undefined &&
+      expected.captureState !== "capturing" &&
+      expected.captureState !== "waiting" &&
+      expected.captureState !== "validating"
+    ) {
+      return {
+        ok: false,
+        code: "capture-not-accepting-chunks",
+        message: `Capture in state ${String(expected.captureState)} cannot accept diagnostic trace.`,
+      };
+    }
+    return { ok: true, message: msg };
   }
 
   if (msg.type === "capture:complete") {

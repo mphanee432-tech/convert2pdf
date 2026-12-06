@@ -75,8 +75,42 @@ export function registerFoundation(): void {
   const ownerId = browser.runtime.id;
   let active:
     { sessionId: string; tabId: number; documentId: string } | undefined;
+  let activeProgress:
+    | {
+        traversalPhase?: "positioning" | "extracting";
+        capturedUnits: number;
+        chunksPersisted: number;
+        tabHidden?: boolean;
+        elapsedMs: number;
+      }
+    | undefined;
   let lastFailure:
     { sessionId: string; code: string; message: string } | undefined;
+  let lastDiagnosticTrace: { sessionId: string; trace: unknown } | undefined;
+
+  function setLastDiagnosticTrace(
+    entry: { sessionId: string; trace: unknown } | undefined,
+  ) {
+    lastDiagnosticTrace = entry;
+    (globalThis as Record<string, unknown>).__gptToPdfLastTrace =
+      entry?.trace ?? null;
+  }
+
+  function setBadge(state: "active" | "ready" | "attention" | "clear") {
+    try {
+      const text =
+        state === "active"
+          ? "..."
+          : state === "ready"
+            ? "OK"
+            : state === "attention"
+              ? "!"
+              : "";
+      void browser.action.setBadgeText({ text }).catch(() => undefined);
+    } catch {
+      // Best-effort badge update.
+    }
+  }
   let recovery: Promise<void> | undefined;
   let queue = Promise.resolve();
   let pendingMessages = 0;
@@ -102,21 +136,37 @@ export function registerFoundation(): void {
     for (const sweptId of outcome.sweptSessionIds) {
       clearSessionTransfers(sweptId);
     }
-    if (active && outcome.sweptSessionIds.includes(active.sessionId))
+    if (
+      lastDiagnosticTrace &&
+      outcome.sweptSessionIds.includes(lastDiagnosticTrace.sessionId)
+    ) {
+      setLastDiagnosticTrace(undefined);
+    }
+    if (active && outcome.sweptSessionIds.includes(active.sessionId)) {
       active = undefined;
+      activeProgress = undefined;
+      setBadge("clear");
+    } else if (outcome.sweptSessionIds.length > 0 && !active) {
+      setBadge("clear");
+    }
   }
 
   async function recover() {
     await store.open();
     await sweep();
+    let hasReady = false;
+    let hasIncomplete = false;
     for await (const session of store.ownedSessions(ownerId)) {
       const record = await store.getSessionJob(session.sessionId, ownerId);
       if (
         session.state === "active" &&
         (record?.job.captureState === "ready" ||
           record?.job.captureState === "incomplete")
-      )
+      ) {
+        if (record.job.captureState === "ready") hasReady = true;
+        else hasIncomplete = true;
         continue;
+      }
       const outcome = await lifecycle.cancelSession({
         sessionId: session.sessionId,
         ownerId,
@@ -124,6 +174,7 @@ export function registerFoundation(): void {
       });
       if (!outcome.ok) throw new Error("Recovery cleanup requires retry.");
     }
+    setBadge(hasReady ? "ready" : hasIncomplete ? "attention" : "clear");
   }
 
   function enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -189,6 +240,8 @@ export function registerFoundation(): void {
             : "Source tab navigated away during capture.",
       };
       active = undefined;
+      activeProgress = undefined;
+      setBadge("attention");
     }
   }
 
@@ -246,6 +299,8 @@ export function registerFoundation(): void {
             message: "Active tab cannot be captured.",
           };
           active = undefined;
+          activeProgress = undefined;
+          setBadge("attention");
         }
       });
     }
@@ -271,6 +326,7 @@ export function registerFoundation(): void {
             documentId: current.job.documentId,
             captureState: current.job.captureState,
             scope: current.job.source?.scope,
+            ...(activeProgress ? { progress: activeProgress } : {}),
           };
         }
       }
@@ -312,6 +368,41 @@ export function registerFoundation(): void {
         }
       }
       if (finalized) {
+        let stopReason: string | undefined;
+        let coverage: string | undefined;
+        let diagnosticsSummary:
+          { code: string; message: string; severity: string }[] | undefined;
+        try {
+          const reader = await openPersistentDocumentReader(store, {
+            sessionId: finalized.session.sessionId,
+            ownerId,
+            documentId: finalized.job.documentId,
+          });
+          stopReason = reader.header.stopReason;
+          coverage = reader.header.coverage;
+          if (reader.diagnostics.length > 0) {
+            const seen = new Set<string>();
+            const bounded: {
+              code: string;
+              message: string;
+              severity: string;
+            }[] = [];
+            for (const diag of reader.diagnostics) {
+              const key = `${diag.code}:${diag.message}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              bounded.push({
+                code: diag.code,
+                message: diag.message,
+                severity: diag.severity,
+              });
+              if (bounded.length >= 32) break;
+            }
+            diagnosticsSummary = bounded;
+          }
+        } catch {
+          // Header lookup is best-effort for UI status display.
+        }
         return {
           ...accepted,
           status: "finalized" as const,
@@ -320,6 +411,9 @@ export function registerFoundation(): void {
           documentId: finalized.job.documentId,
           captureState: finalized.job.captureState,
           scope: finalized.job.source?.scope,
+          ...(stopReason ? { stopReason } : {}),
+          ...(coverage ? { coverage } : {}),
+          ...(diagnosticsSummary ? { diagnostics: diagnosticsSummary } : {}),
         };
       }
       if (lastFailure && (!targetId || lastFailure.sessionId === targetId)) {
@@ -332,6 +426,22 @@ export function registerFoundation(): void {
         };
       }
       return { ...accepted, status: "idle" as const };
+    }
+    if (request.type === "capture:trace") {
+      await sweep();
+      const matched =
+        lastDiagnosticTrace &&
+        (!request.sessionId ||
+          lastDiagnosticTrace.sessionId === request.sessionId)
+          ? lastDiagnosticTrace.trace
+          : null;
+      if (request.clear) {
+        setLastDiagnosticTrace(undefined);
+      }
+      return {
+        ...accepted,
+        trace: matched,
+      };
     }
     const { sessionId } = request;
     if (
@@ -409,6 +519,14 @@ export function registerFoundation(): void {
         tabId: message.targetTabId,
         documentId: source.documentId,
       };
+      activeProgress = {
+        traversalPhase: "positioning",
+        capturedUnits: 0,
+        chunksPersisted: 0,
+        tabHidden: false,
+        elapsedMs: 0,
+      };
+      setBadge("active");
       lifecycle.registerSession({
         sessionId,
         ownerId,
@@ -416,6 +534,7 @@ export function registerFoundation(): void {
         tabId: active.tabId,
       });
       lastFailure = undefined;
+      setLastDiagnosticTrace(undefined);
       if (message.adapter === "chatgpt") {
         void launchChatGPTCapture({
           tabId: active.tabId,
@@ -436,11 +555,67 @@ export function registerFoundation(): void {
     lifecycle.beginWork(sessionId);
     try {
       switch (message.type) {
-        case "capture:chunk":
+        case "capture:chunk": {
+          const ack = await store.appendChunkAtomic({ ...message, ...context });
+          if (active?.sessionId === sessionId) {
+            const persisted = message.sequence + 1;
+            activeProgress = {
+              traversalPhase: "extracting",
+              capturedUnits: Math.max(
+                activeProgress?.capturedUnits ?? 0,
+                persisted,
+              ),
+              chunksPersisted: persisted,
+              ...(activeProgress?.tabHidden !== undefined
+                ? { tabHidden: activeProgress.tabHidden }
+                : {}),
+              elapsedMs: activeProgress?.elapsedMs ?? 0,
+            };
+          }
           return {
             ...accepted,
-            ack: await store.appendChunkAtomic({ ...message, ...context }),
+            ack,
           };
+        }
+        case "capture:progress": {
+          if (active?.sessionId !== sessionId) {
+            return rejected("capture-not-active");
+          }
+          activeProgress = {
+            ...(message.traversalPhase
+              ? { traversalPhase: message.traversalPhase }
+              : activeProgress?.traversalPhase
+                ? { traversalPhase: activeProgress.traversalPhase }
+                : {}),
+            capturedUnits: message.progress.capturedUnits,
+            chunksPersisted: message.progress.chunksPersisted,
+            ...(message.tabHidden !== undefined
+              ? { tabHidden: message.tabHidden }
+              : {}),
+            elapsedMs: message.progress.elapsedMs,
+          };
+          await store.touchSessionActivity(context);
+          return accepted;
+        }
+        case "capture:trace-store": {
+          if (active?.sessionId !== sessionId) {
+            return rejected("capture-not-active");
+          }
+          try {
+            const parsedTrace: unknown = JSON.parse(message.traceJson);
+            if (
+              typeof parsedTrace !== "object" ||
+              parsedTrace === null ||
+              Array.isArray(parsedTrace)
+            ) {
+              return rejected("malformed-message");
+            }
+            setLastDiagnosticTrace({ sessionId, trace: parsedTrace });
+            return accepted;
+          } catch {
+            return rejected("malformed-message");
+          }
+        }
         case "capture:asset": {
           if (message.ref.bytes > MAX_ASSET_BYTES) {
             return rejected("asset-size-limit");
@@ -573,6 +748,10 @@ export function registerFoundation(): void {
           lifecycle.releaseCaptureLock(tabId, sessionId);
           clearSessionTransfers(sessionId);
           active = undefined;
+          activeProgress = undefined;
+          setBadge(
+            message.header.coverage === "incomplete" ? "attention" : "ready",
+          );
           return { ...accepted, header, restoration: message.restoration };
         }
         case "capture:cancel":
@@ -598,10 +777,20 @@ export function registerFoundation(): void {
               code: message.code,
               message: message.message,
             };
-          } else if (lastFailure?.sessionId === sessionId) {
-            lastFailure = undefined;
+            setBadge("attention");
+          } else {
+            if (lastFailure?.sessionId === sessionId) {
+              lastFailure = undefined;
+            }
+            if (lastDiagnosticTrace?.sessionId === sessionId) {
+              setLastDiagnosticTrace(undefined);
+            }
+            setBadge("clear");
           }
-          if (active?.sessionId === sessionId) active = undefined;
+          if (active?.sessionId === sessionId) {
+            active = undefined;
+            activeProgress = undefined;
+          }
           return accepted;
         }
         case "document:read": {

@@ -21,6 +21,13 @@ export type ChatGPTObservation = {
   messages: MessageObservation[];
   coverage: CoverageStatus;
   diagnostics: Diagnostic[];
+  totalVisibleMessages?: number;
+  visibleMessageIds?: string[];
+};
+
+export type ExtractionBatch = {
+  startMessageIndex: number;
+  maxMessages: number;
 };
 
 type MessageReader = (
@@ -41,6 +48,7 @@ export function observeChatGPT(
   signal?: AbortSignal,
   readMessage?: MessageReader,
   onRegion?: (main: Element, turns: readonly Element[]) => void,
+  batch?: ExtractionBatch,
 ): ChatGPTObservation {
   const result: ChatGPTObservation = {
     detection: "unsupported-source",
@@ -66,7 +74,10 @@ export function observeChatGPT(
   )
     return result;
 
-  if (!/^\/c\/[a-z0-9-]+\/?$/iu.test(url.pathname)) {
+  // Accept standalone (/c/<id>) and Project (/g/<project-id-or-slug>/c/<id>) conversations only.
+  if (
+    !/^(?:\/g\/[a-z0-9][a-z0-9_-]*)?\/c\/[a-z0-9-]+\/?$/iu.test(url.pathname)
+  ) {
     result.detection = "non-conversation";
     return result;
   }
@@ -95,6 +106,99 @@ export function observeChatGPT(
     '[data-testid="bad-response-turn-action-button"]',
     streamSelector,
   ].join(",");
+
+  const messageBoundarySelector =
+    "[data-message-author-role], [data-user-message-bubble], [data-response-body], [data-final-response], [data-dil-response], article, main";
+
+  function isNearCodeContainer(element: Element): boolean {
+    if (element.closest("pre")) return true;
+    let cur: Element | null = element.parentElement;
+    for (let depth = 0; depth < 3 && cur; depth++) {
+      if (cur.matches(messageBoundarySelector)) break;
+      const next = cur.nextElementSibling;
+      if (next?.matches("pre") || next?.querySelector("pre")) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isCodeCopyButton(element: Element): boolean {
+    if (!element.matches("button, [role=button]")) return false;
+    if (
+      element.matches('[data-testid*="citation"], [data-citation], a[href]') ||
+      element.querySelector(
+        'a, img, picture, canvas, math, .katex, table, input, select, textarea, [data-citation], [data-testid*="citation"]',
+      )
+    ) {
+      return false;
+    }
+    if (!isNearCodeContainer(element)) return false;
+    if (
+      element.matches(
+        '[data-testid="copy-code-button"], [data-testid="code-block-copy-button"]',
+      )
+    ) {
+      return true;
+    }
+    const label = (
+      element.getAttribute("aria-label") ??
+      element.textContent ??
+      ""
+    ).trim();
+    const textLen = (element.textContent ?? "").trim().length;
+    return textLen <= 24 && /^copy(?:\s+code)?$/iu.test(label);
+  }
+
+  function isRecognizedInterfaceControl(element: Element): boolean {
+    if (element.matches("button, [role=button]")) {
+      if (element.matches(turnActions)) return true;
+      return isCodeCopyButton(element);
+    }
+    if (element.matches("[role=toolbar]")) {
+      if (
+        element.querySelector(
+          'a, img, picture, canvas, math, .katex, table, input, select, textarea, [data-citation], [data-testid*="citation"]',
+        )
+      ) {
+        return false;
+      }
+      const items = [...element.querySelectorAll("button, [role=button]")];
+      if (items.length === 0 || !items.every(isCodeCopyButton)) return false;
+      const totalText = (element.textContent ?? "").replace(/\s+/gu, "");
+      const buttonText = items
+        .map((btn) => (btn.textContent ?? "").replace(/\s+/gu, ""))
+        .join("");
+      return totalText === buttonText;
+    }
+    return false;
+  }
+
+  function isExcludedThinkingOnlyContainer(element: Element): boolean {
+    if (!element.querySelector('[data-testid="thought-summary"]')) return false;
+    let hasVisibleContent = false;
+    walk(element, (node) => {
+      if (hasVisibleContent) return false;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (/[^\t\r\n\f ]/u.test(node.nodeValue ?? "")) {
+          hasVisibleContent = true;
+          return false;
+        }
+        return false;
+      }
+      if (!(node instanceof Element)) return false;
+      if (
+        node.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+        node.matches(
+          "img, picture, canvas, svg, math, .katex, mjx-container, [data-math], pre, table, ul, ol, blockquote, iframe, object, embed, button, [role=button], [role=toolbar], form, input, select, textarea, a[href], details",
+        )
+      ) {
+        hasVisibleContent = true;
+        return false;
+      }
+      return true;
+    });
+    return !hasVisibleContent;
+  }
   class LimitExceededError extends Error {
     constructor(
       readonly metric: "nodes" | "depth" | "characters" | "turns",
@@ -283,6 +387,7 @@ export function observeChatGPT(
 
     const seenIds = new Set<string>();
     const seenTurns = new Set<string>();
+    const discovered: { element: Element; metadata: MessageMetadata }[] = [];
     for (const turn of turns) {
       stage = "turn-inspection";
       const isLegacyTurn = turn.matches(legacyTurnSelector);
@@ -361,6 +466,7 @@ export function observeChatGPT(
             return false;
           }
           if (node.matches("[data-dil-response]")) {
+            if (isExcludedThinkingOnlyContainer(node)) return false;
             const sourceId = resolveAncestorId(node, turn, [
               "data-message-id",
               "data-dil-message-id",
@@ -377,6 +483,7 @@ export function observeChatGPT(
           }
           if (node.matches("[data-response-body]")) {
             if (hasVisibleDescendant(node, "[data-dil-response]")) return true;
+            if (isExcludedThinkingOnlyContainer(node)) return false;
             const sourceId = resolveAncestorId(node, turn, [
               "data-message-id",
               "data-dil-message-id",
@@ -399,6 +506,7 @@ export function observeChatGPT(
               )
             )
               return true;
+            if (isExcludedThinkingOnlyContainer(node)) return false;
             const sourceId = resolveAncestorId(node, turn, [
               "data-message-id",
               "data-dil-message-id",
@@ -462,97 +570,110 @@ export function observeChatGPT(
             ? { sourceTimestamp: timestamps[0] }
             : {}),
         };
-        stage = "message-read";
-        if (readMessage) {
-          readMessage(message, metadata, {
-            walk,
-            count,
-            issue,
-            isControl: (element) => element.matches(controls),
-            isTurnAction: (element) =>
-              element.matches("button, [role=button]") &&
-              element.matches(turnActions),
-          });
-          result.messages.push({ ...metadata, parts: [] });
-          continue;
-        }
+        discovered.push({ element: message, metadata });
+      }
+    }
 
-        const parts: MessageObservation["parts"] = [];
-        let rich = false;
-        let text = "";
-        let hasExplicitBreak = false;
-        function flush() {
-          if (hasExplicitBreak || /[^\t\r\n\f ]/u.test(text))
-            parts.push({ kind: "text", value: text });
-          text = "";
-          hasExplicitBreak = false;
+    if (batch) {
+      result.totalVisibleMessages = discovered.length;
+      result.visibleMessageIds = discovered.map(
+        ({ metadata }) => metadata.sourceId ?? "",
+      );
+    }
+
+    const startIdx = batch ? Math.max(0, batch.startMessageIndex) : 0;
+    const endIdx = batch
+      ? Math.min(discovered.length, startIdx + Math.max(1, batch.maxMessages))
+      : discovered.length;
+
+    for (let i = startIdx; i < endIdx; i++) {
+      const entry = discovered[i];
+      if (!entry) continue;
+      const { element: message, metadata } = entry;
+      stage = "message-read";
+      if (readMessage) {
+        readMessage(message, metadata, {
+          walk,
+          count,
+          issue,
+          isControl: (element) => element.matches(controls),
+          isTurnAction: isRecognizedInterfaceControl,
+        });
+        result.messages.push({ ...metadata, parts: [] });
+        continue;
+      }
+
+      const parts: MessageObservation["parts"] = [];
+      let rich = false;
+      let text = "";
+      let hasExplicitBreak = false;
+      function flush() {
+        if (hasExplicitBreak || /[^\t\r\n\f ]/u.test(text))
+          parts.push({ kind: "text", value: text });
+        text = "";
+        hasExplicitBreak = false;
+      }
+      function read(node: Node): boolean {
+        if (node.nodeType === Node.TEXT_NODE)
+          text += count(node.nodeValue) ?? "";
+        if (!(node instanceof Element)) return false;
+        if (node.matches(controls)) {
+          if (!isRecognizedInterfaceControl(node)) rich = true;
+          return false;
         }
-        function read(node: Node): boolean {
-          if (node.nodeType === Node.TEXT_NODE)
-            text += count(node.nodeValue) ?? "";
-          if (!(node instanceof Element)) return false;
-          if (node.matches(controls)) {
-            if (
-              !node.matches("button, [role=button]") ||
-              !node.matches(turnActions)
-            )
-              rich = true;
-            return false;
-          }
-          if (node.matches(".katex, mjx-container, [data-math]")) {
-            rich = true;
-            return false;
-          }
-          if (node.matches("br")) {
-            text += "\n";
-            hasExplicitBreak = true;
-          }
-          if (node.matches("pre")) {
-            flush();
-            let value = "";
-            walk(node, (child) => {
-              if (child.nodeType === Node.TEXT_NODE)
-                value += count(child.nodeValue) ?? "";
-              if (!(child instanceof Element)) return false;
-              if (child.matches("br")) value += "\n";
-              if (child.matches("code,span,br,time")) return true;
-              rich = true;
-              return false;
-            });
-            parts.push({ kind: "preformatted", value });
-            return false;
-          }
-          if (node.matches("p")) {
-            flush();
-            walk(node, read);
-            flush();
-            return false;
-          }
-          if (node.matches("div,span,br,time")) {
-            if (!node.matches("div")) return true;
-            flush();
-            walk(node, read);
-            flush();
-            return false;
-          }
+        if (node.matches(".katex, mjx-container, [data-math]")) {
           rich = true;
           return false;
         }
-        walk(message, read);
-        flush();
-        if (rich)
-          issue(
-            "unsupported-content",
-            "A message contains omitted structured content.",
-          );
-        if (!parts.some((part) => /\S/u.test(part.value))) {
-          issue(
-            "missing-content",
-            "A message has no supported accessible content.",
-          );
+        if (node.matches("br")) {
+          text += "\n";
+          hasExplicitBreak = true;
         }
-        result.messages.push({ ...metadata, parts });
+        if (node.matches("pre")) {
+          flush();
+          let value = "";
+          walk(node, (child) => {
+            if (child.nodeType === Node.TEXT_NODE)
+              value += count(child.nodeValue) ?? "";
+            if (!(child instanceof Element)) return false;
+            if (child.matches("br")) value += "\n";
+            if (child.matches("code,span,br,time")) return true;
+            rich = true;
+            return false;
+          });
+          parts.push({ kind: "preformatted", value });
+          return false;
+        }
+        if (node.matches("p")) {
+          flush();
+          walk(node, read);
+          flush();
+          return false;
+        }
+        if (node.matches("div,span,br,time")) {
+          if (!node.matches("div")) return true;
+          flush();
+          walk(node, read);
+          flush();
+          return false;
+        }
+        rich = true;
+        return false;
       }
+      walk(message, read);
+      flush();
+      if (rich)
+        issue(
+          "unsupported-content",
+          "A message contains omitted structured content.",
+        );
+      if (!parts.some((part) => /\S/u.test(part.value))) {
+        issue(
+          "missing-content",
+          "A message has no supported accessible content.",
+        );
+      }
+      result.messages.push({ ...metadata, parts });
     }
     return result;
   } catch (error) {
