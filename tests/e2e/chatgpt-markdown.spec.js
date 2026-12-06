@@ -1528,3 +1528,221 @@ test("M2-08D-OMISSION-FIX E2E (OMF-AC-15): verifies semantic recovery, nested co
     )
     .toContain("Local capture session cleared.");
 });
+
+test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Preview from same stored session, enforces incomplete confirmation, rejects invalid/cleared sessions, and invokes native print truthfully", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const pdfChatHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>M4 PDF Preview Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="pdf-u1"><p>Explain PDF export</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="pdf-a1">
+      <p>Supports <span lang="te">తెలుగు</span> and <bdi>مرحبا</bdi> with <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span></span>.</p>
+      <pre><code class="language-ts">  const keep = "  exact  ";\n</code></pre>
+      <figure><img src="/pdf-chart.png" alt="Local PDF Chart" width="1" height="1" /><figcaption>Chart caption</figcaption></figure>
+    </div></article>
+  </div></main></body></html>`;
+
+  const pdfIncompleteHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>M4 Partial PDF Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="assistant" data-message-id="pdf-inc-1">
+      <p>Kept partial text</p>
+      <svg width="20" height="20"><style>.x{fill:red}</style><rect width="10" height="10"/></svg>
+    </div></article>
+  </div></main></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/m4-pdf-chat") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: pdfChatHtml,
+      });
+    }
+    if (url.pathname === "/pdf-chart.png") {
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: LARGE_PNG,
+      });
+    }
+    if (url.pathname === "/c/m4-pdf-partial") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: pdfIncompleteHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. Capture once -> auto-downloads ZIP, then open PDF Print Preview from the SAME session without recapturing
+  await page.goto("https://chatgpt.com/c/m4-pdf-chat");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+
+  const previewPagePromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const previewPage = await previewPagePromise;
+  await previewPage.waitForLoadState("load");
+
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+
+  const previewInfo = await previewPage.evaluate(() => {
+    const img = document.querySelector("img.pdf-image");
+    const styleText =
+      document.querySelector("style[data-pdf-print-style]")?.textContent ?? "";
+    return {
+      text: document.body.innerText,
+      imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      imgIsBlob: Boolean(img && img.src.startsWith("blob:")),
+      hasA4: styleText.includes("size: A4;"),
+    };
+  });
+  expect(previewInfo.text).toContain("తెలుగు");
+  expect(previewInfo.text).toContain("مرحبا");
+  expect(previewInfo.text).toContain('  const keep = "  exact  ";');
+  expect(previewInfo.text).toContain("Chart caption");
+  expect(previewInfo.imgLoaded).toBe(true);
+  expect(previewInfo.imgIsBlob).toBe(true);
+  expect(previewInfo.hasA4).toBe(true);
+
+  // Change paper/orientation controls -> print CSS updates dynamically
+  await previewPage.selectOption('select[aria-label="Paper size"]', "Letter");
+  await previewPage.selectOption(
+    'select[aria-label="Orientation"]',
+    "landscape",
+  );
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("size: Letter landscape;");
+
+  // Stub window.print() -> verify native print invoked and status does NOT claim PDF was saved
+  await previewPage.evaluate(() => {
+    window.__printCalls = 0;
+    window.print = () => {
+      window.__printCalls += 1;
+    };
+  });
+  await previewPage.click('button:has-text("Print / Save as PDF")');
+  await expect
+    .poll(() => previewPage.evaluate(() => window.__printCalls))
+    .toBe(1);
+  expect(
+    await previewPage.evaluate(
+      "document.querySelector('[role=status]')?.textContent ?? ''",
+    ),
+  ).toContain("Complete Save as PDF in Chrome");
+
+  // 2. Reopen popup (opening preview tab closes transient popup in Chrome) and Clear session -> preview detects cleared session on print & clears rendered content
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Local capture session cleared.");
+
+  await previewPage.click('button:has-text("Print / Save as PDF")');
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("no longer active");
+  expect(
+    await previewPage.evaluate(
+      "document.querySelector('.preview-sheet')?.childElementCount ?? -1",
+    ),
+  ).toBe(0);
+  const parsedPreviewUrl = new URL(previewPage.url());
+  const extOrigin = `${parsedPreviewUrl.protocol}//${parsedPreviewUrl.host}`;
+  await previewPage.close();
+
+  // 3. Invalid session URL fails safely with alert
+  const badPreview = await context.newPage();
+  await badPreview.goto(
+    `${extOrigin}/print-preview.html?sessionId=invalid-s&documentId=invalid-d&jobId=invalid-j`,
+  );
+  await expect
+    .poll(() =>
+      badPreview.evaluate(
+        "document.querySelector('[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("no longer active");
+  await badPreview.close();
+
+  // 4. Incomplete capture requires explicit user confirmation before partial PDF preview
+  await page.goto("https://chatgpt.com/c/m4-pdf-partial");
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 20_000 },
+    )
+    .toContain("Capture finished with omitted content");
+  expect(helper.completed.length).toBe(1);
+
+  const partialPreviewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Preview partial PDF anyway');
+      btn.click();
+    })()
+  `);
+  const partialPreview = await partialPreviewPromise;
+  await partialPreview.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      partialPreview.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Partial capture preview ready (incomplete)");
+  await partialPreview.close();
+});

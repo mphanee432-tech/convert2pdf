@@ -44,3 +44,7 @@ These are delivery checkpoints, not scope reductions. Milestones **M3** and **M5
 ### Approved M2 scalability sequencing update (2026-12-05, ADR 045)
 
 The owner approved bringing forward scalable incremental capture into **M2** (`M2-08C` diagnosis and `M2-08D` incremental window persistence) reusing the existing validated messaging, `NativeDocumentStore` (IndexedDB), and `DocumentReader` architecture. This sequencing change resolves rich-conversation resource-budget bottlenecks early for Markdown, PDF, and DOCX while retaining the final 100/500/1,000 actual PDF-page benchmarks, `AC-19`, all subsequent milestones (`M3–M8`), and all V1 release gates.
+
+### Approved M4-01 sequencing update (2026-12-06, ADR 053)
+
+The owner approved beginning **M4-01** (Integrated Production PDF Export Foundation under ADR 035 native Chrome print) on `feature/m4-pdf-export` (from M2 checkpoint `cafbf9f`) ahead of **M3** (generic adapter) and formal **M2** live-acceptance closure. M2 engineering implementation is retained; M2 live acceptance (`OBS-01`–`OBS-05`, `M2-BUG-001/002`), M3, M5–M8, native Chrome print acceptance gates, `AC-19` / 100–1,000-page benchmarks, and all V1 release criteria remain retained in full without merging M2 into `main`.

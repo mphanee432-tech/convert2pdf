@@ -595,3 +595,40 @@ test("M2-08D-LIVE-DIAG: validates bounded capture:trace-store and capture:trace 
   if (!readWrongRole.ok)
     expect(readWrongRole.code).toBe("unauthorized-sender-role");
 });
+
+test("M4-01: restricts extension-preview sender role strictly to read-only capture:status", () => {
+  const previewSender = {
+    extensionId: EXT_ID,
+    role: "extension-preview" as const,
+  };
+  expect(
+    validateExtensionMessage(
+      { type: "capture:status", sessionId: "sess-001" },
+      previewSender,
+      baseExpected,
+    ).ok,
+  ).toBe(true);
+
+  for (const forbidden of [
+    {
+      type: "session:end" as const,
+      sessionId: "sess-001",
+      reason: "user-close" as const,
+    },
+    {
+      type: "capture:cancel" as const,
+      sessionId: "sess-001",
+      jobId: "job-001",
+      reason: "user-cancelled" as const,
+    },
+    { type: "capture:trace" as const, clear: true },
+  ]) {
+    const res = validateExtensionMessage(
+      forbidden,
+      previewSender,
+      baseExpected,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).toBe("unauthorized-sender-role");
+  }
+});

@@ -1,0 +1,352 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { browser } from "wxt/browser";
+import {
+  NativeDocumentStore,
+  openPersistentDocumentReader,
+} from "../../src/infrastructure/storage";
+import {
+  reconstructDocumentToPrintHtml,
+  type PdfOrientation,
+  type PdfPaperSize,
+} from "../../src/exporters/pdf";
+import type { CoverageStatus } from "../../src/document";
+
+const ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/u;
+
+type SwStatusResponse =
+  | { ok: false; code: string }
+  | {
+      ok: true;
+      status: "finalized";
+      sessionId: string;
+      jobId: string;
+      documentId: string;
+      captureState: string;
+      coverage: CoverageStatus;
+      stopReason?: string;
+    }
+  | { ok: true; status: "idle" | "active" | "failed" };
+
+function parseQuery(): {
+  sessionId: string;
+  documentId: string;
+  jobId: string;
+} | null {
+  const params = new URLSearchParams(window.location.search);
+  const sessionId = params.get("sessionId") ?? "";
+  const documentId = params.get("documentId") ?? "";
+  const jobId = params.get("jobId") ?? "";
+  if (!ID_RE.test(sessionId) || !ID_RE.test(documentId) || !ID_RE.test(jobId)) {
+    return null;
+  }
+  return { sessionId, documentId, jobId };
+}
+
+export default function App() {
+  const [paperSize, setPaperSize] = useState<PdfPaperSize>("A4");
+  const [orientation, setOrientation] = useState<PdfOrientation>("portrait");
+  const [marginMm, setMarginMm] = useState<number>(15);
+  const [status, setStatus] = useState("Loading local capture session…");
+  const [error, setError] = useState<string | null>(null);
+  const [coverage, setCoverage] = useState<CoverageStatus | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [ready, setReady] = useState(false);
+
+  const previewHostRef = useRef<HTMLDivElement | null>(null);
+  const styleElRef = useRef<HTMLStyleElement | null>(null);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeAllObjectUrls = useCallback(() => {
+    for (const url of objectUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    objectUrlsRef.current.clear();
+  }, []);
+
+  const clearRenderedPreview = useCallback(() => {
+    revokeAllObjectUrls();
+    if (previewHostRef.current) {
+      previewHostRef.current.replaceChildren();
+    }
+    if (styleElRef.current) {
+      styleElRef.current.textContent = "";
+    }
+    setReady(false);
+  }, [revokeAllObjectUrls]);
+
+  const verifyFinalizedSession = useCallback(
+    async (query: { sessionId: string; documentId: string; jobId: string }) => {
+      const res = (await browser.runtime.sendMessage({
+        type: "capture:status",
+        sessionId: query.sessionId,
+      })) as SwStatusResponse | undefined;
+      if (
+        !res ||
+        !res.ok ||
+        res.status !== "finalized" ||
+        res.sessionId !== query.sessionId ||
+        res.documentId !== query.documentId ||
+        res.jobId !== query.jobId
+      ) {
+        return null;
+      }
+      return res;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadPreview() {
+      const query = parseQuery();
+      if (!query) {
+        clearRenderedPreview();
+        setError(
+          "Invalid or missing capture session parameters. Open print preview from the extension popup.",
+        );
+        setStatus("Print preview unavailable.");
+        return;
+      }
+
+      setError(null);
+      setStatus("Verifying active capture session…");
+
+      const swStatus = await verifyFinalizedSession(query).catch(() => null);
+      if (cancelled) return;
+      if (!swStatus) {
+        clearRenderedPreview();
+        setError(
+          "This capture session is no longer active, has expired, or was cleared.",
+        );
+        setStatus("Capture session unavailable.");
+        return;
+      }
+
+      const store = new NativeDocumentStore();
+      await store.open();
+      try {
+        const reader = await openPersistentDocumentReader(store, {
+          sessionId: query.sessionId,
+          ownerId: browser.runtime.id,
+          documentId: query.documentId,
+        });
+        if (cancelled) return;
+
+        // Resolve local binary assets into trusted extension-owned blob: URLs.
+        const assetUrlMap = new Map<string, string>();
+        const createdUrls: string[] = [];
+        for (const ref of reader.assets) {
+          const blob = await reader.getAsset(ref.id);
+          if (blob && blob.size === ref.bytes) {
+            const url = URL.createObjectURL(blob);
+            createdUrls.push(url);
+            assetUrlMap.set(ref.id, url);
+          }
+        }
+        if (cancelled) {
+          for (const url of createdUrls) URL.revokeObjectURL(url);
+          return;
+        }
+
+        const reconstructed = await reconstructDocumentToPrintHtml(reader, {
+          paperSize,
+          orientation,
+          marginMm,
+          includeMetadataHeader: true,
+          resolveAssetSrc: (assetId) => assetUrlMap.get(assetId),
+        });
+        if (cancelled) {
+          for (const url of createdUrls) URL.revokeObjectURL(url);
+          return;
+        }
+
+        // Swap object URLs cleanly so previously created blobs are always revoked.
+        revokeAllObjectUrls();
+        for (const url of createdUrls) objectUrlsRef.current.add(url);
+
+        if (!styleElRef.current) {
+          const styleEl = document.createElement("style");
+          styleEl.setAttribute("data-pdf-print-style", "true");
+          document.head.appendChild(styleEl);
+          styleElRef.current = styleEl;
+        }
+        styleElRef.current.textContent = reconstructed.css;
+
+        if (previewHostRef.current) {
+          const parsed = new DOMParser().parseFromString(
+            reconstructed.bodyHtml,
+            "text/html",
+          );
+          const rootEl = parsed.body.firstElementChild;
+          previewHostRef.current.replaceChildren();
+          if (rootEl) {
+            previewHostRef.current.appendChild(
+              document.importNode(rootEl, true),
+            );
+          }
+        }
+
+        const uniqueWarnings = [
+          ...new Set(reconstructed.diagnostics.map((d) => d.message)),
+        ];
+        setCoverage(reconstructed.coverage);
+        setWarnings(uniqueWarnings);
+        setReady(true);
+
+        if (reconstructed.coverage === "incomplete") {
+          setStatus(
+            "Partial capture preview ready (incomplete). Review warnings before saving via Chrome Print.",
+          );
+        } else if (uniqueWarnings.length > 0) {
+          setStatus(
+            `Preview ready with warnings (${reconstructed.coverage}). Use Print / Save as PDF to save via Chrome.`,
+          );
+        } else if (reconstructed.coverage === "unknown") {
+          setStatus(
+            "Preview ready. Full conversation coverage could not be independently verified. Use Print / Save as PDF to save via Chrome.",
+          );
+        } else {
+          setStatus(
+            "Preview ready. Use Print / Save as PDF to save via Chrome.",
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          clearRenderedPreview();
+          setError(
+            "Could not load the finalized capture from local extension storage.",
+          );
+          setStatus("Print preview failed.");
+        }
+      } finally {
+        store.close();
+      }
+    }
+
+    void loadPreview();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    paperSize,
+    orientation,
+    marginMm,
+    clearRenderedPreview,
+    revokeAllObjectUrls,
+    verifyFinalizedSession,
+  ]);
+
+  useEffect(() => {
+    const onUnload = () => revokeAllObjectUrls();
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+    return () => {
+      window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("beforeunload", onUnload);
+      revokeAllObjectUrls();
+      styleElRef.current?.remove();
+      styleElRef.current = null;
+    };
+  }, [revokeAllObjectUrls]);
+
+  async function handlePrint() {
+    const query = parseQuery();
+    if (!query) return;
+    const stillActive = await verifyFinalizedSession(query).catch(() => null);
+    if (!stillActive) {
+      clearRenderedPreview();
+      setError(
+        "This capture session is no longer active, has expired, or was cleared.",
+      );
+      setStatus("Capture session unavailable.");
+      return;
+    }
+    setStatus(
+      "Print dialog opened. Complete Save as PDF in Chrome to save the file.",
+    );
+    window.print();
+  }
+
+  return (
+    <div className="preview-shell">
+      <header className="preview-toolbar pdf-no-print">
+        <h1>GPT to PDF · Print Preview</h1>
+        <label>
+          Paper
+          <select
+            aria-label="Paper size"
+            value={paperSize}
+            onChange={(e) => setPaperSize(e.target.value as PdfPaperSize)}
+            disabled={!ready}
+          >
+            <option value="A4">A4</option>
+            <option value="Letter">Letter</option>
+          </select>
+        </label>
+        <label>
+          Orientation
+          <select
+            aria-label="Orientation"
+            value={orientation}
+            onChange={(e) => setOrientation(e.target.value as PdfOrientation)}
+            disabled={!ready}
+          >
+            <option value="portrait">Portrait</option>
+            <option value="landscape">Landscape</option>
+          </select>
+        </label>
+        <label>
+          Margins
+          <select
+            aria-label="Margins"
+            value={marginMm}
+            onChange={(e) => setMarginMm(Number(e.target.value))}
+            disabled={!ready}
+          >
+            <option value={10}>10 mm</option>
+            <option value={15}>15 mm</option>
+            <option value={20}>20 mm</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => void handlePrint()}
+          disabled={!ready}
+        >
+          Print / Save as PDF
+        </button>
+        <span role="status">{status}</span>
+      </header>
+
+      {error && (
+        <section className="preview-error pdf-no-print" role="alert">
+          <strong>Print preview unavailable</strong>
+          <p>{error}</p>
+        </section>
+      )}
+
+      {!error && (warnings.length > 0 || coverage !== "known-complete") && (
+        <aside className="preview-banner pdf-no-print">
+          {coverage && (
+            <p>
+              <strong>Coverage:</strong> {coverage}
+              {coverage === "unknown"
+                ? " — Full conversation coverage could not be independently verified."
+                : ""}
+            </p>
+          )}
+          {warnings.length > 0 && (
+            <ul aria-label="PDF export warnings">
+              {warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </aside>
+      )}
+
+      <div className="preview-sheet" ref={previewHostRef} />
+    </div>
+  );
+}

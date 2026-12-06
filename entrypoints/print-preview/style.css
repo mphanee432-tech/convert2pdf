@@ -1,0 +1,105 @@
+body {
+  margin: 0;
+  background: #e2e8f0;
+  color: #0f172a;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+}
+
+.preview-shell {
+  min-height: 100vh;
+}
+
+.preview-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  background: #0f172a;
+  color: #f8fafc;
+  border-bottom: 1px solid #334155;
+}
+
+.preview-toolbar h1 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.preview-toolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.875rem;
+}
+
+.preview-toolbar select,
+.preview-toolbar button {
+  padding: 5px 10px;
+  font: inherit;
+  border-radius: 4px;
+  border: 1px solid #475569;
+}
+
+.preview-toolbar button {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #1d4ed8;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.preview-toolbar button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.preview-banner {
+  max-width: 220mm;
+  margin: 12px auto 0 auto;
+  padding: 10px 14px;
+  background: #fffbeb;
+  border: 1px solid #d97706;
+  border-radius: 6px;
+  color: #78350f;
+  font-size: 0.9rem;
+}
+
+.preview-error {
+  max-width: 680px;
+  margin: 32px auto;
+  padding: 16px 20px;
+  background: #fef2f2;
+  border: 1px solid #dc2626;
+  border-radius: 6px;
+  color: #7f1d1d;
+}
+
+.preview-sheet {
+  max-width: 220mm;
+  margin: 16px auto 32px auto;
+  padding: 16mm;
+  background: #ffffff;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14);
+}
+
+@media print {
+  body {
+    background: #ffffff;
+  }
+
+  .preview-sheet {
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    box-shadow: none;
+  }
+}

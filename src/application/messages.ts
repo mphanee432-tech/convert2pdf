@@ -27,7 +27,8 @@ export type MessageBounds = {
   maxEstimatedBytes?: number;
 };
 
-export type SenderRole = "extension-ui" | "content-script" | "processor";
+export type SenderRole =
+  "extension-ui" | "extension-preview" | "content-script" | "processor";
 
 // Trusted runtime metadata supplied by Chrome's MessageSender — never taken from message payload.
 export type TrustedSenderContext = {
@@ -244,7 +245,7 @@ export type ExtensionMessageType = ExtensionMessage["type"];
 
 const ALLOWED_ROLES: Record<ExtensionMessageType, ReadonlySet<SenderRole>> = {
   "capture:start": new Set(["extension-ui"]),
-  "capture:status": new Set(["extension-ui"]),
+  "capture:status": new Set(["extension-ui", "extension-preview"]),
   "capture:trace": new Set(["extension-ui"]),
   "capture:trace-store": new Set(["content-script"]),
   "capture:cancel": new Set(["extension-ui"]),

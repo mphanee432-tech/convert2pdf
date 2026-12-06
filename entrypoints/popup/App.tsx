@@ -390,6 +390,25 @@ export default function App() {
     setStatus("Capture cancelled.");
   }
 
+  async function openPdfPrintPreview(job: ActiveJobRef) {
+    const params = new URLSearchParams({
+      sessionId: job.sessionId,
+      documentId: job.documentId,
+      jobId: job.jobId,
+    });
+    const url = browser.runtime.getURL(
+      `/print-preview.html?${params.toString()}`,
+    );
+    await browser.tabs.create({ url });
+    if (mounted.current) {
+      setStatus(
+        job.incomplete
+          ? "Partial PDF print preview opened. Review omitted content before saving via Chrome Print."
+          : "PDF print preview opened. Complete Save as PDF in Chrome to save the file.",
+      );
+    }
+  }
+
   async function clearSession() {
     if (!readyJob) return;
     await sendSw({
@@ -465,6 +484,14 @@ export default function App() {
               {readyJob.incomplete
                 ? "Download partial export anyway"
                 : "Download Markdown"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void openPdfPrintPreview(readyJob)}
+            >
+              {readyJob.incomplete
+                ? "Preview partial PDF anyway"
+                : "Export PDF (Print Preview)"}
             </button>
             <button type="button" onClick={() => void clearSession()}>
               Clear session
