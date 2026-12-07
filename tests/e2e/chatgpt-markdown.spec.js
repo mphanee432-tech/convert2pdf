@@ -1746,3 +1746,212 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
     .toContain("Partial capture preview ready (incomplete)");
   await partialPreview.close();
 });
+
+test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download preserves session for repeated PDF previews, rejects mismatched IDs and cancelled sessions", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const minimalChatHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Minimal Three Sentence Chat</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="min-u1"><p>Summarize photosynthesis in three sentences.</p></div></article>
+    <article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="min-a1"><p>Plants convert sunlight into chemical energy. Chlorophyll absorbs light inside leaf chloroplasts. Oxygen is released as a vital byproduct.</p></div></article>
+  </div></main></body></html>`;
+
+  const slowCancelHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Cancel PDF Chat</title></head>
+  <body><main><div id="scroller" style="height: 300px; overflow-y: auto;">
+    <div style="height: 2400px;">
+      <article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="can-u1"><p>Long loading chat</p></div></article>
+    </div>
+    <div role="progressbar" aria-busy="true">Loading...</div>
+  </div></main></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/m4-01a-minimal") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: minimalChatHtml,
+      });
+    }
+    if (url.pathname === "/c/m4-01a-cancel") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: slowCancelHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. Minimal capture (R01/R02) -> auto-downloads Markdown with unknown coverage disclosure
+  await page.goto("https://chatgpt.com/c/m4-01a-minimal");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+
+  // 2. Close and reopen popup (R03) -> verify ready-with-unknown-coverage state
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain(
+      "Capture ready. Full conversation coverage could not be independently verified.",
+    );
+
+  // 3. Download Markdown explicitly from reopened popup (R06) -> session must remain active
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 15_000 }).toBe(2);
+
+  // 4. Open PDF Print Preview from the same reopened popup without recapture (R01/R02/R03/R06)
+  const firstPreviewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const firstPreview = await firstPreviewPromise;
+  await firstPreview.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      firstPreview.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  const firstState = await firstPreview.evaluate(() => ({
+    text: document.body.innerText,
+    printDisabled: Boolean(
+      [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Print / Save as PDF"),
+      )?.disabled,
+    ),
+    alert: document.querySelector("[role=alert]")?.textContent ?? "",
+  }));
+  expect(firstState.text).toContain(
+    "Plants convert sunlight into chemical energy.",
+  );
+  expect(firstState.text).toContain("Oxygen is released as a vital byproduct.");
+  expect(firstState.printDisabled).toBe(false);
+  expect(firstState.alert).toBe("");
+
+  const previewUrl = new URL(firstPreview.url());
+  const activeSessionId = previewUrl.searchParams.get("sessionId");
+  const activeJobId = previewUrl.searchParams.get("jobId");
+  const extOrigin = `${previewUrl.protocol}//${previewUrl.host}`;
+  await firstPreview.close();
+
+  // 5. Reopen popup and open PDF Print Preview a second time from the same active session (R12)
+  popup = await helper.openPopup();
+  const secondPreviewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const secondPreview = await secondPreviewPromise;
+  await secondPreview.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      secondPreview.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  expect(
+    await secondPreview.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('Print / Save as PDF'))?.disabled)",
+    ),
+  ).toBe(false);
+  await secondPreview.close();
+
+  // 6. Mismatched documentId with otherwise valid active sessionId/jobId is rejected safely (R10)
+  const mismatchedPreview = await context.newPage();
+  await mismatchedPreview.goto(
+    `${extOrigin}/print-preview.html?sessionId=${encodeURIComponent(activeSessionId ?? "")}&documentId=mismatched-doc-id&jobId=${encodeURIComponent(activeJobId ?? "")}`,
+  );
+  await expect
+    .poll(() =>
+      mismatchedPreview.evaluate(
+        "document.querySelector('[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("no longer active");
+  expect(
+    await mismatchedPreview.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('Print / Save as PDF'))?.disabled)",
+    ),
+  ).toBe(true);
+  await mismatchedPreview.close();
+
+  // 7. Cancelled capture clears session and cannot be opened in preview (R09)
+  await page.goto("https://chatgpt.com/c/m4-01a-cancel");
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toBe("Capture cancelled.");
+  expect(
+    await popup.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('PDF')))",
+    ),
+  ).toBe(false);
+
+  const cancelledPreview = await context.newPage();
+  await cancelledPreview.goto(previewUrl.toString());
+  await expect
+    .poll(() =>
+      cancelledPreview.evaluate(
+        "document.querySelector('[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("no longer active");
+  expect(
+    await cancelledPreview.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('Print / Save as PDF'))?.disabled)",
+    ),
+  ).toBe(true);
+  await cancelledPreview.close();
+});

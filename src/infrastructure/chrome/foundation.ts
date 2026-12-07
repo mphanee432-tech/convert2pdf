@@ -49,11 +49,16 @@ export function senderContext(
   ) {
     return { extensionId: sender.id, role: "extension-ui" };
   }
-  if (sender.origin === origin && sender.url && sender.frameId === 0) {
+  if (
+    sender.url &&
+    (sender.origin === origin || sender.origin === undefined) &&
+    (sender.frameId === 0 || sender.frameId === undefined)
+  ) {
     try {
       const parsed = new URL(sender.url);
       if (
-        parsed.origin === origin &&
+        parsed.protocol === "chrome-extension:" &&
+        parsed.host === extensionId &&
         parsed.pathname === "/print-preview.html"
       ) {
         return { extensionId: sender.id, role: "extension-preview" };

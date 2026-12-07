@@ -632,3 +632,50 @@ test("M4-01: restricts extension-preview sender role strictly to read-only captu
     if (!res.ok) expect(res.code).toBe("unauthorized-sender-role");
   }
 });
+
+test("M4-01A (R11): senderContext authorizes top-level print-preview.html with frameId 0 or undefined and rejects subframes, sandboxed origins, and other pages", () => {
+  const origin = `chrome-extension://${EXT_ID}`;
+  const previewUrl = `${origin}/print-preview.html?sessionId=s1&documentId=${DOC_ID}&jobId=j1`;
+
+  // Top-level extension tab with frameId: 0
+  expect(
+    senderContext({ id: EXT_ID, url: previewUrl, origin, frameId: 0 }, EXT_ID),
+  ).toEqual({ extensionId: EXT_ID, role: "extension-preview" });
+
+  // Extension view where Chrome omits frameId (undefined)
+  expect(
+    senderContext({ id: EXT_ID, url: previewUrl, origin }, EXT_ID),
+  ).toEqual({ extensionId: EXT_ID, role: "extension-preview" });
+
+  // Extension view where Chrome omits sender.origin but provides trusted id and extension URL
+  expect(
+    senderContext({ id: EXT_ID, url: previewUrl, frameId: 0 }, EXT_ID),
+  ).toEqual({ extensionId: EXT_ID, role: "extension-preview" });
+
+  // Subframe (frameId > 0) MUST be rejected
+  expect(
+    senderContext({ id: EXT_ID, url: previewUrl, origin, frameId: 2 }, EXT_ID),
+  ).toBeUndefined();
+
+  // Sandboxed / opaque origin MUST be rejected
+  expect(
+    senderContext(
+      { id: EXT_ID, url: previewUrl, origin: "null", frameId: 0 },
+      EXT_ID,
+    ),
+  ).toBeUndefined();
+
+  // Other extension page or foreign extension ID MUST be rejected
+  expect(
+    senderContext(
+      { id: EXT_ID, url: `${origin}/other.html`, origin, frameId: 0 },
+      EXT_ID,
+    ),
+  ).toBeUndefined();
+  expect(
+    senderContext(
+      { id: "other-ext", url: previewUrl, origin, frameId: 0 },
+      EXT_ID,
+    ),
+  ).toBeUndefined();
+});

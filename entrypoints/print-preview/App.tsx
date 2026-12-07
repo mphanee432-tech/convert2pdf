@@ -42,6 +42,30 @@ function parseQuery(): {
   return { sessionId, documentId, jobId };
 }
 
+type SessionVerificationResult =
+  | {
+      ok: true;
+      status: Extract<SwStatusResponse, { ok: true; status: "finalized" }>;
+    }
+  | {
+      ok: false;
+      category:
+        "session-unavailable" | "authorization-failed" | "runtime-error";
+      code: string;
+    };
+
+function formatVerificationError(
+  result: Extract<SessionVerificationResult, { ok: false }>,
+): string {
+  if (result.category === "authorization-failed") {
+    return `Print preview authorization failed (${result.code}). Reload the extension and reopen Print Preview from the popup.`;
+  }
+  if (result.category === "runtime-error") {
+    return `Print preview could not reach the extension background worker (${result.code}). Reopen Print Preview from the popup.`;
+  }
+  return "This capture session is no longer active, has expired, or was cleared.";
+}
+
 export default function App() {
   const [paperSize, setPaperSize] = useState<PdfPaperSize>("A4");
   const [orientation, setOrientation] = useState<PdfOrientation>("portrait");
@@ -75,22 +99,59 @@ export default function App() {
   }, [revokeAllObjectUrls]);
 
   const verifyFinalizedSession = useCallback(
-    async (query: { sessionId: string; documentId: string; jobId: string }) => {
-      const res = (await browser.runtime.sendMessage({
-        type: "capture:status",
-        sessionId: query.sessionId,
-      })) as SwStatusResponse | undefined;
+    async (query: {
+      sessionId: string;
+      documentId: string;
+      jobId: string;
+    }): Promise<SessionVerificationResult> => {
+      let res: SwStatusResponse | undefined;
+      try {
+        res = (await browser.runtime.sendMessage({
+          type: "capture:status",
+          sessionId: query.sessionId,
+        })) as SwStatusResponse | undefined;
+      } catch {
+        // One bounded retry in case the MV3 service worker was waking up.
+        await new Promise((r) => setTimeout(r, 150));
+        try {
+          res = (await browser.runtime.sendMessage({
+            type: "capture:status",
+            sessionId: query.sessionId,
+          })) as SwStatusResponse | undefined;
+        } catch {
+          return {
+            ok: false,
+            category: "runtime-error",
+            code: "sw-unreachable",
+          };
+        }
+      }
+      if (!res) {
+        return { ok: false, category: "runtime-error", code: "empty-response" };
+      }
+      if (!res.ok) {
+        const isAuth =
+          res.code === "unauthorized-sender" ||
+          res.code === "unauthorized-sender-role";
+        return {
+          ok: false,
+          category: isAuth ? "authorization-failed" : "runtime-error",
+          code: res.code,
+        };
+      }
       if (
-        !res ||
-        !res.ok ||
         res.status !== "finalized" ||
         res.sessionId !== query.sessionId ||
         res.documentId !== query.documentId ||
         res.jobId !== query.jobId
       ) {
-        return null;
+        return {
+          ok: false,
+          category: "session-unavailable",
+          code: res.status !== "finalized" ? res.status : "id-mismatch",
+        };
       }
-      return res;
+      return { ok: true, status: res };
     },
     [],
   );
@@ -112,13 +173,11 @@ export default function App() {
       setError(null);
       setStatus("Verifying active capture session…");
 
-      const swStatus = await verifyFinalizedSession(query).catch(() => null);
+      const swStatus = await verifyFinalizedSession(query);
       if (cancelled) return;
-      if (!swStatus) {
+      if (!swStatus.ok) {
         clearRenderedPreview();
-        setError(
-          "This capture session is no longer active, has expired, or was cleared.",
-        );
+        setError(formatVerificationError(swStatus));
         setStatus("Capture session unavailable.");
         return;
       }
@@ -253,12 +312,10 @@ export default function App() {
   async function handlePrint() {
     const query = parseQuery();
     if (!query) return;
-    const stillActive = await verifyFinalizedSession(query).catch(() => null);
-    if (!stillActive) {
+    const stillActive = await verifyFinalizedSession(query);
+    if (!stillActive.ok) {
       clearRenderedPreview();
-      setError(
-        "This capture session is no longer active, has expired, or was cleared.",
-      );
+      setError(formatVerificationError(stillActive));
       setStatus("Capture session unavailable.");
       return;
     }
