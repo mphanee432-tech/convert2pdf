@@ -326,3 +326,72 @@ Run locally in Chrome DevTools Console on the conversation (prints counts/boolea
 - **Option B — Narrow user-initiated `optional_host_permissions`:** Declare `optional_host_permissions: ["https://*/*"]` (or narrow user-confirmed origins discovered during capture), prompt via `chrome.permissions.request({ origins: [specificOrigin] })` only on explicit user gesture with clear explanation, fall back to placeholders on denial, keep `credentials: "omit"` (note: **does NOT solve cookie-authenticated/signed-session CDN images** unless credentials are also authorized), validate redirects/MIME/bytes, and optionally release only newly granted origins on session end without revoking pre-existing grants. Medium–High complexity; requires Chrome Web Store permission justification and privacy review.
 - **Option C — Screenshot-based visual fallback (`captureVisibleTab` / viewport stitching):** Not recommended as primary path — requires scrolling/stitching coordination, risks capturing unrelated sensitive UI/overlays, degrades original raster resolution/bytes into lossy screenshots, scales poorly on 70–1,000-page conversations, and conflicts with `G07` original-asset preference.
 - **Recommendation:** Keep **Option A** until the owner runs the `D03` live classification snippet and Test B/C; if confirmed visible ChatGPT images are unauthenticated cross-origin CDN assets, authorize a dedicated **Option B** (`IMG-12`) ADR and task. *(No permission changes implemented in M4-01D.)*
+
+---
+
+## 8. M4-01E — Live Message Identity Compatibility Investigation (ADR 056)
+
+### Owner failure evidence
+- On the short generated-image conversation (*red cube and blue sphere on a white background*), capture persistently stopped before and after refresh with: `Capture stopped: visible messages are missing stable source identities.`
+- Immediate trigger confirmed: `static.ts:540-544` (`missing-identity`) → `dynamic.ts:1717` (`if (!id) throw new CaptureStop("missing-identity")`) → `entrypoints/chatgpt-capture.ts`.
+- **Regression assessment (`E02`):** `git diff --stat bc70dcc..795c03e` confirmed **`static.ts` and `dynamic.ts` had 0 lines changed in M4-01D**. This is a **pre-existing compatibility limitation**, not an M4-01D regression.
+
+### Increment A Findings Matrix (`E01`–`E04`, Synthetic + Code Inspection)
+| Case | Message structure | Identity evidence | Role/branch evidence | Earliest failing stage | Classification | Proposed action |
+|---|---|---|---|---|---|---|
+| Legacy image-only (`[data-message-author-role]` + `data-message-id`) | Legacy `<article>` + `<button><img>` | Direct `data-message-id` | Valid | None | Verified working | None |
+| Virtualized ancestor ID (`[data-final-response]` + ancestor `data-dil-message-id`) | Virtual turn + `<button><img>` | Ancestor `data-dil-message-id` | Valid | None | Verified working | None |
+| Virtualized descendant ID (`[data-final-response]` containing inner `[data-message-id]`) | Virtual turn | `resolveAncestorId()` walks up only (`static.ts:331-349`) | Valid | **Static discovery (`static.ts:331`)** | **Synthetic hypothesis H1** | Verify via live `E03` snippet before editing |
+| Virtualized multi-token `data-chatgpt-search-message-ids` (e.g. tool + image turn) | Virtual turn | `singleTokenAttr()` rejects multi-token (`static.ts:322-329`) | Valid | **Static discovery (`static.ts:322`)** | **Synthetic hypothesis H2** | Verify via live `E03` snippet before editing |
+| Live generated-image turn (unrecognized attr / non-message container / genuinely missing) | Unknown live DOM | Unknown until `E03` | Unknown | Unknown | **Unresolved (live evidence required)** | **STOP at Increment A gate (§9)** — do not guess selectors |
+
+### Privacy-Safe Owner Live DOM Procedure (`E03`)
+Run locally in Chrome DevTools Console (`F12`) on the failing red-cube/blue-sphere conversation (read-only, zero network requests, zero DOM mutation, prints **only** counts, booleans, attribute names, tag/category names, and relative depth — **zero raw IDs, text, URLs, or HTML**):
+```js
+(() => {
+  const main = document.querySelector("main, [role=main]");
+  if (!main) return { error: "no-main" };
+  const turnSel = 'article[data-testid^="conversation-turn-"], [data-virtualized-turn], [data-turn-key]';
+  const msgSel = "[data-message-author-role], [data-user-message-bubble], [data-dil-response], [data-response-body], [data-final-response]";
+  const idAttrs = ["data-message-id", "data-accepted-prompt-id", "data-content-search-unit-key", "data-dil-message-id", "data-chatgpt-selection-message-id", "data-dil-source-message-id", "data-chatgpt-search-message-ids"];
+  const turns = [...main.querySelectorAll(turnSel)].filter((t) => !t.parentElement?.closest(turnSel)).slice(0, 20);
+  const attrShape = (el, a) => { const v = el.getAttribute(a)?.trim(); return !v ? null : /[\s,]/.test(v) ? `${a}(multi)` : a; };
+  const dataIdLike = (el) => [...el.attributes].map((a) => a.name).filter((n) => n.startsWith("data-") && /(id|key|turn|msg|message|unit|prompt|response)/i.test(n));
+  return {
+    turnCount: turns.length,
+    streaming: Boolean(main.querySelector('[data-testid="stop-button"], [aria-busy="true"], [data-talvt-turn-state="streaming"], [data-talvt-turn-state="pending"]')),
+    turns: turns.map((t, idx) => {
+      const isLegacy = t.matches('article[data-testid^="conversation-turn-"]');
+      const msgs = [...t.querySelectorAll(msgSel)].filter((m) => !m.parentElement?.closest(msgSel));
+      return {
+        idx, isLegacy, turnTag: t.tagName.toLowerCase(), turnDataAttrs: dataIdLike(t),
+        msgCount: msgs.length,
+        msgs: msgs.map((m) => {
+          const selfIds = idAttrs.map((a) => attrShape(m, a)).filter(Boolean);
+          const ancIds = [];
+          for (let c = m.parentElement, d = 1; c && d <= 12; c = c.parentElement, d++) {
+            const found = idAttrs.map((a) => attrShape(c, a)).filter(Boolean);
+            if (found.length) ancIds.push({ depth: -d, attrs: found });
+            if (c === t) break;
+          }
+          const descIds = [];
+          for (const el of [...m.querySelectorAll(idAttrs.map((a) => `[${a}]`).join(","))].slice(0, 12)) {
+            let d = 0; for (let c = el; c && c !== m; c = c.parentElement) d++;
+            const found = idAttrs.map((a) => attrShape(el, a)).filter(Boolean);
+            if (found.length) descIds.push({ depth: d, tag: el.tagName.toLowerCase(), attrs: found });
+          }
+          return {
+            tag: m.tagName.toLowerCase(),
+            matchedAttr: ["data-message-author-role", "data-user-message-bubble", "data-dil-response", "data-response-body", "data-final-response"].filter((a) => m.hasAttribute(a)),
+            selfDataAttrs: dataIdLike(m),
+            selfIds, ancIds, descIds,
+            hasImg: Boolean(m.querySelector("img, picture, canvas")),
+            hasText: Boolean(m.textContent?.trim()),
+          };
+        }),
+      };
+    }),
+  };
+})();
+```
+- **Decision:** Stopped cleanly after Increment A (zero production changes) per M4-01E §9. Once the owner pastes the sanitized JSON output above, Increment B will implement the exact minimal evidence-backed fix.
