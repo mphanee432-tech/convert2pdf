@@ -75,14 +75,16 @@ type SvgSanitizeResult =
 const LOCAL_FRAGMENT_REF = /^#[a-zA-Z0-9_-]+$/u;
 const LOCAL_URL_FUNC = /^url\(\s*['"]?#[a-zA-Z0-9_-]+['"]?\s*\)$/u;
 const SAFE_COMPUTED_COLOR_RE =
-  /^(?:rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)|#[0-9a-f]{3,8}|none|transparent)$/iu;
+  /^(?:rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)|rgba?\(\s*\d{1,3}\s+\d{1,3}\s+\d{1,3}(?:\s*\/\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)|#[0-9a-f]{3,8}|none|transparent)$/iu;
 
 function parseRgbColor(
   value: string,
+  doc?: Document | null,
 ): { r: number; g: number; b: number; a: number } | null {
+  const trimmed = value.trim();
   const rgbMatch =
     /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)$/iu.exec(
-      value.trim(),
+      trimmed,
     );
   if (rgbMatch) {
     const r = Number(rgbMatch[1]);
@@ -101,7 +103,33 @@ function parseRgbColor(
     }
     return null;
   }
-  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/iu.exec(value.trim());
+  const spaceRgbMatch =
+    /^rgba?\(\s*(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})(?:\s*\/\s*([0-9.]+%?))?\s*\)$/iu.exec(
+      trimmed,
+    );
+  if (spaceRgbMatch) {
+    const r = Number(spaceRgbMatch[1]);
+    const g = Number(spaceRgbMatch[2]);
+    const b = Number(spaceRgbMatch[3]);
+    let a = 1;
+    if (spaceRgbMatch[4] !== undefined) {
+      a = spaceRgbMatch[4].endsWith("%")
+        ? Number.parseFloat(spaceRgbMatch[4]) / 100
+        : Number(spaceRgbMatch[4]);
+    }
+    if (
+      r <= 255 &&
+      g <= 255 &&
+      b <= 255 &&
+      Number.isFinite(a) &&
+      a >= 0 &&
+      a <= 1
+    ) {
+      return { r, g, b, a };
+    }
+    return null;
+  }
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/iu.exec(trimmed);
   if (hexMatch) {
     const h = hexMatch[1]!;
     if (h.length === 3) {
@@ -119,7 +147,48 @@ function parseRgbColor(
       a: 1,
     };
   }
+  // CSS Color 4 (oklch, oklab, color(srgb ...), hsl, etc.): resolve safely via 1x1 offscreen canvas.
+  if (
+    doc &&
+    /^(?:oklch|oklab|lab|lch|color|hsla?)\s*\([^;{}<>]+\)$/iu.test(trimmed)
+  ) {
+    try {
+      const canvas = doc.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = trimmed;
+        ctx.fillRect(0, 0, 1, 1);
+        const px = ctx.getImageData(0, 0, 1, 1).data;
+        if (px[3]! > 0) {
+          return { r: px[0]!, g: px[1]!, b: px[2]!, a: px[3]! / 255 };
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
   return null;
+}
+
+function toSafeCssColor(value: string, doc?: Document | null): string | null {
+  const trimmed = value.trim();
+  if (SAFE_COMPUTED_COLOR_RE.test(trimmed)) {
+    const parsed = parseRgbColor(trimmed, doc);
+    if (parsed) {
+      return parsed.a >= 0.995
+        ? `rgb(${parsed.r}, ${parsed.g}, ${parsed.b})`
+        : `rgba(${parsed.r}, ${parsed.g}, ${parsed.b}, ${Number(parsed.a.toFixed(3))})`;
+    }
+    return trimmed;
+  }
+  const parsed = parseRgbColor(trimmed, doc);
+  if (!parsed) return null;
+  return parsed.a >= 0.995
+    ? `rgb(${parsed.r}, ${parsed.g}, ${parsed.b})`
+    : `rgba(${parsed.r}, ${parsed.g}, ${parsed.b}, ${Number(parsed.a.toFixed(3))})`;
 }
 
 function relativeLuminance(rgb: { r: number; g: number; b: number }): number {
@@ -152,10 +221,11 @@ function findOpaqueAncestorBackground(
   view: Window,
 ): { css: string; luminance: number } | null {
   let cur: Element | null = el;
-  for (let hops = 0; hops < 24 && cur; hops++) {
+  const doc = el.ownerDocument;
+  for (let hops = 0; hops < 64 && cur; hops++) {
     const bg = view.getComputedStyle(cur).backgroundColor?.trim();
-    if (bg && SAFE_COMPUTED_COLOR_RE.test(bg)) {
-      const parsed = parseRgbColor(bg);
+    if (bg) {
+      const parsed = parseRgbColor(bg, doc);
       if (parsed && parsed.a >= 0.8) {
         return {
           css: `rgb(${parsed.r}, ${parsed.g}, ${parsed.b})`,
@@ -393,6 +463,50 @@ export type ResolvedAssetResult = {
   failedTempIds: Map<string, { code: string; reason: string }>;
 };
 
+const SVG_CHART_PAINT = new Set([
+  "color",
+  "fill",
+  "fill-opacity",
+  "stroke",
+  "stroke-width",
+  "stroke-opacity",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-dasharray",
+  "stroke-miterlimit",
+  "opacity",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "font-family",
+  "letter-spacing",
+  "text-anchor",
+  "dominant-baseline",
+  "alignment-baseline",
+  "rx",
+  "ry",
+]);
+
+// Only numeric values and paint/font keywords can be copied. No CSS functions
+// besides the separately checked color grammar reach the serialized SVG.
+function safeChartValue(value: string, propName?: string): boolean {
+  if (
+    SAFE_COMPUTED_COLOR_RE.test(value) ||
+    /^[-a-z0-9.%+]+(?:[ ,]+[-a-z0-9.%+]+)*$/iu.test(value)
+  ) {
+    return true;
+  }
+  if (
+    propName === "font-family" &&
+    value.length <= 160 &&
+    /^[a-z0-9\s,"'-]+$/iu.test(value) &&
+    !/url\s*\(|expression\s*\(|javascript:/iu.test(value)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function sanitizeSvgTree(
   root: Element,
   signal?: AbortSignal,
@@ -469,6 +583,56 @@ function sanitizeSvgTree(
     return false;
   }
 
+  const chartStyles = new Map<Element, CSSStyleRule[]>();
+
+  function readChartRules(element: Element): CSSStyleRule[] | undefined {
+    if (
+      !root.isConnected ||
+      !root.ownerDocument.defaultView ||
+      !(element instanceof SVGStyleElement) ||
+      element.parentElement !== root ||
+      !element.sheet
+    )
+      return;
+    for (const attr of element.attributes) {
+      const n = attr.localName.toLowerCase();
+      if (n !== "type" || attr.value.trim().toLowerCase() !== "text/css") {
+        return;
+      }
+    }
+    const css = element.textContent ?? "";
+    if (
+      css.length > 16_384 ||
+      /[@\\]|url\s*\(|expression\s*\(|javascript:|vbscript:|data\s*:/iu.test(
+        css,
+      )
+    )
+      return;
+    const SAFE_SELECTOR_RE = /^[a-z0-9_.\-#\s,>+~[\]="':-]+$/iu;
+    const rules: CSSStyleRule[] = [];
+    for (const rule of element.sheet.cssRules) {
+      if (
+        !(rule instanceof CSSStyleRule) ||
+        !SAFE_SELECTOR_RE.test(rule.selectorText.trim()) ||
+        rule.cssRules.length ||
+        rules.length >= 64 ||
+        !rule.style.length
+      )
+        return;
+      for (const name of rule.style) {
+        const val = rule.style.getPropertyValue(name).trim();
+        if (
+          !SVG_CHART_PAINT.has(name) ||
+          (!safeChartValue(val, name) &&
+            !toSafeCssColor(val, root.ownerDocument))
+        )
+          return;
+      }
+      rules.push(rule);
+    }
+    if (rules.length) return rules;
+  }
+
   function inspectTree(
     target: Element,
     allowAnimationTags: boolean,
@@ -523,6 +687,10 @@ function sanitizeSvgTree(
       }
       if (el.namespaceURI && el.namespaceURI !== "http://www.w3.org/2000/svg") {
         unsupportedFeature = true;
+      } else if (tag === "style" && target === root && chartStyles.size === 0) {
+        const rules = readChartRules(el);
+        if (rules) chartStyles.set(el, rules);
+        else unsupportedFeature = true;
       } else if (UNSUPPORTED_SVG_FEATURE_TAGS.has(tag)) {
         unsupportedFeature = true;
       } else if (SVG_ANIMATION_TAGS.has(tag)) {
@@ -656,81 +824,127 @@ function sanitizeSvgTree(
   // on the inert clone without mutating the live page DOM.
   const view = root.ownerDocument?.defaultView;
   if (view && root.isConnected) {
+    const doc = root.ownerDocument;
     const vb = parseSvgViewBox(root);
     if (vb) {
       const wAttr = Number(clone.getAttribute("width"));
       const hAttr = Number(clone.getAttribute("height"));
-      if (!Number.isFinite(wAttr) || wAttr <= 0) {
-        clone.setAttribute("width", String(Math.round(vb.width)));
+      const hasInlineCssSize =
+        root instanceof SVGSVGElement &&
+        Boolean(root.style.width || root.style.height);
+      const rect = hasInlineCssSize ? root.getBoundingClientRect() : null;
+      const targetW =
+        rect &&
+        Number.isFinite(rect.width) &&
+        rect.width >= 64 &&
+        rect.width <= 32_768
+          ? Math.round(rect.width)
+          : Math.round(vb.width);
+      const targetH =
+        rect &&
+        Number.isFinite(rect.height) &&
+        rect.height >= 48 &&
+        rect.height <= 32_768
+          ? Math.round(rect.height)
+          : Math.round(vb.height);
+      if (!Number.isFinite(wAttr) || wAttr <= 0 || wAttr < targetW * 0.9) {
+        clone.setAttribute("width", String(targetW));
         normalizedClone = true;
       }
-      if (!Number.isFinite(hAttr) || hAttr <= 0) {
-        clone.setAttribute("height", String(Math.round(vb.height)));
+      if (!Number.isFinite(hAttr) || hAttr <= 0 || hAttr < targetH * 0.9) {
+        clone.setAttribute("height", String(targetH));
         normalizedClone = true;
       }
     }
 
-    const rootColor = view.getComputedStyle(root).color?.trim();
-    if (
-      !clone.hasAttribute("color") &&
-      rootColor &&
-      SAFE_COMPUTED_COLOR_RE.test(rootColor)
-    ) {
+    const rootColor = toSafeCssColor(
+      view.getComputedStyle(root).color ?? "",
+      doc,
+    );
+    if (!clone.hasAttribute("color") && rootColor) {
       clone.setAttribute("color", rootColor);
       normalizedClone = true;
     }
 
+    const rules = [...chartStyles.values()].flat();
+    const matchedRules = new Set<CSSStyleRule>();
+    let unresolvedPaint = false;
     let hasLightText = false;
     let hasExplicitOpaqueBgRect = false;
     const walkResolve = (srcEl: Element, dstEl: Element) => {
       const tag = srcEl.localName.toLowerCase();
       const computed = view.getComputedStyle(srcEl);
 
-      for (const attrName of ["fill", "stroke", "color"] as const) {
-        const raw = dstEl.getAttribute(attrName)?.trim();
-        if (raw && (/^currentcolor$/iu.test(raw) || /\bvar\s*\(/iu.test(raw))) {
-          const resolved = computed[attrName]?.trim();
-          if (resolved && SAFE_COMPUTED_COLOR_RE.test(resolved)) {
-            dstEl.setAttribute(attrName, resolved);
-            normalizedClone = true;
+      for (const rule of rules) {
+        let matched = false;
+        try {
+          matched = srcEl.matches(rule.selectorText);
+        } catch {
+          matched = false;
+        }
+        if (!matched) continue;
+        matchedRules.add(rule);
+        for (const name of rule.style) {
+          const rawResolved = computed.getPropertyValue(name).trim();
+          const resolved = toSafeCssColor(rawResolved, doc) ?? rawResolved;
+          if (!safeChartValue(resolved, name)) {
+            unresolvedPaint = true;
+            continue;
           }
+          dstEl.setAttribute(name, resolved);
+          normalizedClone = true;
+        }
+      }
+
+      for (const name of ["fill", "stroke", "color"] as const) {
+        const raw = dstEl.getAttribute(name)?.trim();
+        const resolved = toSafeCssColor(computed[name] ?? "", doc);
+        if (
+          resolved &&
+          ((raw &&
+            (/^currentcolor$/iu.test(raw) || /\bvar\s*\(/iu.test(raw))) ||
+            (!raw &&
+              (tag === "text" || tag === "tspan") &&
+              name === "fill" &&
+              resolved !== "rgb(0, 0, 0)"))
+        ) {
+          dstEl.setAttribute(name, resolved);
+          normalizedClone = true;
         }
       }
 
       if (tag === "text" || tag === "tspan") {
-        const currentFill = dstEl.getAttribute("fill")?.trim();
-        if (!currentFill) {
-          const computedFill = computed.fill?.trim();
-          if (
-            computedFill &&
-            SAFE_COMPUTED_COLOR_RE.test(computedFill) &&
-            computedFill !== "rgb(0, 0, 0)"
-          ) {
-            dstEl.setAttribute("fill", computedFill);
-            normalizedClone = true;
-          }
-        }
-        const effectiveFill = dstEl.getAttribute("fill")?.trim() ?? "";
-        const parsedFill = parseRgbColor(effectiveFill);
-        if (
-          parsedFill &&
-          parsedFill.a >= 0.5 &&
-          relativeLuminance(parsedFill) > 0.65
-        ) {
+        const attrFill = dstEl.getAttribute("fill")?.trim();
+        const fill =
+          (attrFill ? parseRgbColor(attrFill, doc) : null) ??
+          parseRgbColor(computed.fill, doc);
+        if (fill && fill.a >= 0.5 && relativeLuminance(fill) > 0.65)
           hasLightText = true;
-        }
       }
 
       if (
-        tag === "rect" &&
+        vb &&
+        srcEl instanceof SVGRectElement &&
         srcEl.parentElement === root &&
-        !hasExplicitOpaqueBgRect
+        !hasExplicitOpaqueBgRect &&
+        computed.transform === "none" &&
+        computed.clipPath === "none" &&
+        computed.maskImage === "none" &&
+        computed.display !== "none" &&
+        computed.visibility === "visible" &&
+        srcEl.rx.baseVal.value === 0 &&
+        srcEl.ry.baseVal.value === 0
       ) {
-        const rectFill = dstEl.getAttribute("fill")?.trim() ?? "";
-        const parsedRect = parseRgbColor(rectFill);
-        if (parsedRect && parsedRect.a >= 0.8) {
-          hasExplicitOpaqueBgRect = true;
-        }
+        const fill = parseRgbColor(computed.fill, doc);
+        const { x, y, width, height } = srcEl.getBBox();
+        hasExplicitOpaqueBgRect =
+          !!fill &&
+          fill.a * Number(computed.fillOpacity) * Number(computed.opacity) >=
+            0.99 &&
+          x <= vb.minX &&
+          y <= vb.minY &&
+          x + width >= vb.minX + vb.width &&
+          y + height >= vb.minY + vb.height;
       }
 
       const len = Math.min(srcEl.children.length, dstEl.children.length);
@@ -739,12 +953,34 @@ function sanitizeSvgTree(
       }
     };
     walkResolve(root, clone);
+    if (rules.length) {
+      if (unresolvedPaint || first.hasAnimation || matchedRules.size === 0) {
+        return {
+          ok: false,
+          code: "asset-svg-unsupported-feature",
+          reason:
+            "Inline SVG uses unsupported markup (such as style or foreignObject) and was omitted.",
+        };
+      }
+      clone.querySelector("style")?.remove();
+      normalizedClone = true;
+    }
 
-    // If light-colored text exists on a transparent SVG inside a dark-theme container,
-    // preserve the safely determined source background rather than recoloring semantic fills.
+    // If light-colored text exists on a transparent SVG:
+    // 1. Prefer preserving the original dark ancestor background (<rect>) when reliably recoverable.
+    // 2. If transparent with no opaque ancestor, insert safe dark slate canvas (#1e293b).
+    // 3. If on a genuinely light ancestor background where near-white neutral labels/connectors
+    //    would be unreadable on white PDF, safely darken only low-chroma near-white neutral labels/arrows
+    //    on the inert clone without altering meaningful chromatic chart colors.
     if (hasLightText && !hasExplicitOpaqueBgRect) {
       const ancestorBg = findOpaqueAncestorBackground(root, view);
-      if (ancestorBg && ancestorBg.luminance < 0.25) {
+      const darkBgCss =
+        ancestorBg && ancestorBg.luminance < 0.25
+          ? ancestorBg.css
+          : !ancestorBg
+            ? "rgb(30, 41, 59)"
+            : null;
+      if (darkBgCss) {
         const bgRect = root.ownerDocument.createElementNS(
           "http://www.w3.org/2000/svg",
           "rect",
@@ -760,9 +996,52 @@ function sanitizeSvgTree(
           bgRect.setAttribute("width", "100%");
           bgRect.setAttribute("height", "100%");
         }
-        bgRect.setAttribute("fill", ancestorBg.css);
+        bgRect.setAttribute("fill", darkBgCss);
         clone.insertBefore(bgRect, clone.firstChild);
         normalizedClone = true;
+      } else if (ancestorBg && ancestorBg.luminance >= 0.5) {
+        const isNearWhiteNeutral = (c: {
+          r: number;
+          g: number;
+          b: number;
+          a: number;
+        }) =>
+          c.a >= 0.5 &&
+          relativeLuminance(c) > 0.72 &&
+          Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b) <= 24;
+        const darkenNeutralWalk = (srcEl: Element, dstEl: Element) => {
+          const t = srcEl.localName.toLowerCase();
+          const comp = view.getComputedStyle(srcEl);
+          if (t === "text" || t === "tspan") {
+            const attrFill = dstEl.getAttribute("fill")?.trim();
+            const fill =
+              (attrFill ? parseRgbColor(attrFill, doc) : null) ??
+              parseRgbColor(comp.fill, doc);
+            if (fill && isNearWhiteNeutral(fill)) {
+              dstEl.setAttribute("fill", "rgb(30, 41, 59)");
+              normalizedClone = true;
+            }
+          } else if (
+            t === "line" ||
+            t === "path" ||
+            t === "polyline" ||
+            t === "polygon"
+          ) {
+            const attrStroke = dstEl.getAttribute("stroke")?.trim();
+            const stroke =
+              (attrStroke ? parseRgbColor(attrStroke, doc) : null) ??
+              parseRgbColor(comp.stroke, doc);
+            if (stroke && isNearWhiteNeutral(stroke)) {
+              dstEl.setAttribute("stroke", "rgb(51, 65, 85)");
+              normalizedClone = true;
+            }
+          }
+          const len = Math.min(srcEl.children.length, dstEl.children.length);
+          for (let i = 0; i < len; i++) {
+            darkenNeutralWalk(srcEl.children[i]!, dstEl.children[i]!);
+          }
+        };
+        darkenNeutralWalk(root, clone);
       }
     }
   }
@@ -965,11 +1244,57 @@ function readDimensions(el: Element): { width?: number; height?: number } {
       hAttr > 0 &&
       hAttr <= 32_768
     ) {
+      // An explicit SVG viewport can be scaled by the source layout. Without
+      // explicit dimensions the browser's automatic viewport is not intrinsic.
+      const view = el.ownerDocument.defaultView;
+      if (view && el instanceof SVGSVGElement && el.isConnected) {
+        const style = view.getComputedStyle(el);
+        const width = Number.parseFloat(style.width);
+        const height = Number.parseFloat(style.height);
+        if (width >= 1 && width <= 32_768 && height >= 1 && height <= 32_768)
+          return { width: Math.round(width), height: Math.round(height) };
+      }
       return { width: Math.round(wAttr), height: Math.round(hAttr) };
     }
     const vb = parseSvgViewBox(el);
+    const hasInlineCssSize =
+      el instanceof SVGSVGElement &&
+      el.isConnected &&
+      Boolean(el.style.width || el.style.height);
+    if (hasInlineCssSize) {
+      const rect = el.getBoundingClientRect();
+      if (
+        Number.isFinite(rect.width) &&
+        rect.width >= 64 &&
+        rect.width <= 32_768 &&
+        Number.isFinite(rect.height) &&
+        rect.height >= 48 &&
+        rect.height <= 32_768
+      ) {
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+      }
+    }
     if (vb) {
       return { width: Math.round(vb.width), height: Math.round(vb.height) };
+    }
+    if (el instanceof SVGSVGElement && el.isConnected) {
+      const rect = el.getBoundingClientRect();
+      if (
+        Number.isFinite(rect.width) &&
+        rect.width >= 64 &&
+        rect.width <= 32_768 &&
+        Number.isFinite(rect.height) &&
+        rect.height >= 48 &&
+        rect.height <= 32_768
+      ) {
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+      }
     }
   }
   return {};

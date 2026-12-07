@@ -140,6 +140,7 @@ export function captureChatGPTDocument(
   const visualsByMessageId = new Map<string, VisualOccurrenceDescriptor[]>();
   const diagnosticsByMessageId = new Map<string, Diagnostic[]>();
   const scopedDiagKeys = new Set<string>();
+  const emptyMessageIds = new Set<string>();
   const documentId = crypto.randomUUID();
   const capturedAt = new Date().toISOString();
   let order = 0;
@@ -1369,13 +1370,15 @@ export function captureChatGPTDocument(
           "A source identifier or timestamp exceeds the UDM limit.",
         );
       const children = body(message);
-      if (!children.length)
+      if (!children.length) {
+        if (sourceId && sourceId.length <= 128) emptyMessageIds.add(sourceId);
         children.push(
           unsupported(
             message,
             "A message has no supported accessible content.",
           ),
         );
+      }
       blocks.push({
         ...origin,
         type: "conversation-message",
@@ -1446,6 +1449,7 @@ export function captureChatGPTDocument(
       diagnostics: observed.diagnostics,
       diagnosticsByMessageId,
       unscopedDiagnostics,
+      emptyMessageIds,
       totalVisibleMessages: observed.totalVisibleMessages,
       visibleMessageIds: observed.visibleMessageIds,
       visualsByMessageId,
@@ -1466,6 +1470,7 @@ export function captureChatGPTDocument(
     diagnostics: snapshot.diagnostics,
     diagnosticsByMessageId,
     unscopedDiagnostics,
+    emptyMessageIds,
     totalVisibleMessages: observed.totalVisibleMessages,
     visibleMessageIds: observed.visibleMessageIds,
   };

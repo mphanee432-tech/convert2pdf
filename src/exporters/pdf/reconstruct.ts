@@ -558,6 +558,13 @@ html, body {
   height: auto;
   object-fit: contain;
 }
+.pdf-svg-diagram {
+  width: 100%;
+  max-width: 100%;
+  max-height: 220mm;
+  height: auto;
+  object-fit: contain;
+}
 .pdf-inline-image {
   display: inline-block;
   max-width: 100%;
@@ -685,7 +692,17 @@ export async function reconstructDocumentToPrintHtml(
     }
 
     referencedAssetIds.add(assetId);
-    const cls = inline ? "pdf-inline-image" : "pdf-image";
+    const isBlockDiagram =
+      !inline &&
+      ref.kind === "svg" &&
+      ((ref.width ?? 0) >= 120 ||
+        (ref.height ?? 0) >= 80 ||
+        (ref.width === undefined && ref.height === undefined));
+    const cls = inline
+      ? "pdf-inline-image"
+      : isBlockDiagram
+        ? "pdf-image pdf-svg-diagram"
+        : "pdf-image";
     const dims =
       ref.width && ref.height
         ? ` width="${ref.width}" height="${ref.height}"`

@@ -167,7 +167,8 @@ export type TraceEvent =
         | "in-place-settle"
         | "return-to-validated"
         | "backward-reanchor"
-        | "small-forward";
+        | "small-forward"
+        | "between-windows";
       requestedTop: number;
       actualTop: number;
       prevAliases: string[];

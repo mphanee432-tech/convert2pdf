@@ -1031,7 +1031,7 @@ test("M2-08D-R: captures identically from top/middle/bottom starting scroll, rec
   }
   expect(outcome.gapReason).toBe("window-gap");
   expect(outcome.gapHasPostGapId).toBe(false);
-  expect(outcome.gapDiag).toContain("3/3 bounded retries");
+  expect(outcome.gapDiag).toContain("5/5 bounded retries");
 });
 
 test("M2-08D-FIX: separates acknowledged semantic continuity from visual re-extraction while rejecting genuine post-ack visual/alt/text mutations", async ({
@@ -2187,7 +2187,7 @@ test("M2-08D-LIVE-DIAG (DIAG-LIVE-01–07): bounded privacy-safe trace for windo
   const recoveryEvents = diag.gapTrace.events.filter(
     (e) => e.kind === "gap-recovery",
   );
-  expect(recoveryEvents.filter((e) => e.outcome === "retrying").length).toBe(3);
+  expect(recoveryEvents.filter((e) => e.outcome === "retrying").length).toBe(5);
   expect(recoveryEvents.at(-1).outcome).toBe("exhausted");
   expect(
     diag.gapTrace.events.some(

@@ -820,7 +820,17 @@ export async function captureDynamicChatGPT(
   const EDGE_TOLERANCE_PX = 2.5;
   const MAX_CONSECUTIVE_NO_PROGRESS = 5;
   const MAX_CONFLICT_RETRIES = 2;
-  const MAX_GAP_RECOVERY = 3;
+  const MAX_GAP_RECOVERY = 5;
+  // M4-01H Option 1: bounded pre-acknowledgment readiness retries (~540 ms for P1, ~360 ms for P3 at 180 ms ticks, capped by limits.waitMs).
+  const MAX_EMPTY_MESSAGE_RETRIES = 3;
+  const MAX_DETACHED_ASSET_RETRIES = 2;
+  type ReadinessRetryState = {
+    emptyRetries: number;
+    detachedRetries: number;
+    firstSeenAt: number;
+  };
+  const readinessRetries = new Map<string, ReadinessRetryState>();
+  let activeReadinessRetryIds = new Set<string>();
   const persistedAssetIds = new Set<string>();
   const acknowledgedIds = new Set<string>();
   const diagnostics = new Map<string, Diagnostic>();
@@ -872,7 +882,8 @@ export async function captureDynamicChatGPT(
     | "in-place-settle"
     | "return-to-validated"
     | "backward-reanchor"
-    | "small-forward" = "return-to-validated";
+    | "small-forward"
+    | "between-windows" = "return-to-validated";
   let cleanupCompleted = false;
   const deadline = start + limits.timeMs;
   const view = source.defaultView;
@@ -1058,6 +1069,7 @@ export async function captureDynamicChatGPT(
     let gapRecoveryAttempts = 0;
     let scrollStepFactor = 0.6;
     let lastValidatedScrollTop = 0;
+    let lastValidatedScrollHeight = 0;
     let lastValidatedIdsKey = "";
     let lastExtractedAt = 0;
     let pendingCandidate: { index: number; hash: string } | undefined;
@@ -1103,6 +1115,7 @@ export async function captureDynamicChatGPT(
       let windowStreaming = false;
       let windowBusy = false;
       let windowGapRetry = false;
+      let windowReadinessRetry = false;
       const maxJobBatches = limits.messages * 4;
 
       const onRegion = (main: Element, turns: readonly Element[]) => {
@@ -1151,7 +1164,32 @@ export async function captureDynamicChatGPT(
           scrollEvents.addEventListener("scroll", scrolled);
           original = { top: host.scrollTop, left: host.scrollLeft };
           lastValidatedScrollTop = host.scrollTop;
-          observer = new MutationObserver(() => {
+          lastValidatedScrollHeight = host.scrollHeight;
+          observer = new MutationObserver((records) => {
+            const meaningful = records.some((rec) => {
+              const targetEl =
+                rec.target instanceof Element
+                  ? rec.target
+                  : rec.target.parentElement;
+              if (
+                targetEl?.closest(
+                  'form, textarea, [data-testid^="composer"], [role="tooltip"]',
+                )
+              ) {
+                return false;
+              }
+              if (
+                rec.type === "attributes" &&
+                targetEl?.closest("button") &&
+                !targetEl.closest(
+                  "article, [data-virtualized-turn], [data-turn-key]",
+                )
+              ) {
+                return false;
+              }
+              return true;
+            });
+            if (!meaningful) return;
             changedAt = performance.now();
             if (tracer) mutationCount++;
           });
@@ -1366,6 +1404,7 @@ export async function captureDynamicChatGPT(
         topEdgeReached &&
         gapRecoveryAttempts === 0 &&
         ordered.length > 0 &&
+        activeReadinessRetryIds.size === 0 &&
         lastValidatedIdsKey !== "" &&
         changedAt <= lastExtractedAt
       ) {
@@ -1395,7 +1434,10 @@ export async function captureDynamicChatGPT(
         ) {
           waitingSince = undefined;
           skipExtraction = true;
-          if (host) lastValidatedScrollTop = host.scrollTop;
+          if (host) {
+            lastValidatedScrollTop = host.scrollTop;
+            lastValidatedScrollHeight = host.scrollHeight;
+          }
           if (!initialWindowConfirmed && phaseBSteps > 0) {
             initialWindowConfirmed = true;
             confirmReason = "downward-step";
@@ -1450,10 +1492,16 @@ export async function captureDynamicChatGPT(
         const retainedBefore = Math.max(0, ordered.length - nextPersistIndex);
         const flushedIds: string[] = [];
         const docId = requestedDocumentId ?? header.id;
-        const flushUntil = Math.max(
-          nextPersistIndex,
-          ordered.length - holdBack,
-        );
+        let flushUntil = Math.max(nextPersistIndex, ordered.length - holdBack);
+        if (activeReadinessRetryIds.size > 0) {
+          for (let idx = nextPersistIndex; idx < flushUntil; idx++) {
+            const candidate = ordered[idx];
+            if (candidate && activeReadinessRetryIds.has(candidate.id)) {
+              flushUntil = idx;
+              break;
+            }
+          }
+        }
         while (nextPersistIndex < flushUntil) {
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const rec = ordered[nextPersistIndex];
@@ -1759,6 +1807,83 @@ export async function captureDynamicChatGPT(
         }
 
         const orderedById = new Map(ordered.map((r) => [r.id, r]));
+        if (topEdgeReached) {
+          const readinessNow = performance.now();
+          const nextReadinessRetryIds = new Set<string>();
+          const batchIds = new Set<string>();
+          for (const blk of windowBlocks) {
+            const msgId = blk.provenance.sourceId;
+            if (!msgId) continue;
+            batchIds.add(msgId);
+            if (acknowledgedIds.has(msgId)) continue;
+            const isEmptyFallback = Boolean(result.emptyMessageIds?.has(msgId));
+            const hasDetachedAsset = Boolean(
+              failedAssetsByMsgId
+                .get(msgId)
+                ?.some((d) => d.code === "asset-detached"),
+            );
+            if (!isEmptyFallback && !hasDetachedAsset) continue;
+            let state = readinessRetries.get(msgId);
+            if (!state && readinessRetries.size < limits.messages) {
+              state = {
+                emptyRetries: 0,
+                detachedRetries: 0,
+                firstSeenAt: readinessNow,
+              };
+              readinessRetries.set(msgId, state);
+            }
+            if (!state) continue;
+            const withinWait = readinessNow - state.firstSeenAt < limits.waitMs;
+            const withinDeadline = readinessNow < deadline;
+            if (
+              isEmptyFallback &&
+              state.emptyRetries < MAX_EMPTY_MESSAGE_RETRIES &&
+              withinWait &&
+              withinDeadline
+            ) {
+              state.emptyRetries++;
+              nextReadinessRetryIds.add(msgId);
+            } else if (
+              hasDetachedAsset &&
+              state.detachedRetries < MAX_DETACHED_ASSET_RETRIES &&
+              withinWait &&
+              withinDeadline
+            ) {
+              state.detachedRetries++;
+              nextReadinessRetryIds.add(msgId);
+            }
+          }
+          // Ensure pending retry candidates are not silently forgotten if transiently unmounted.
+          const visibleSet = new Set(result.visibleMessageIds ?? []);
+          for (const pendingId of activeReadinessRetryIds) {
+            if (
+              batchIds.has(pendingId) ||
+              acknowledgedIds.has(pendingId) ||
+              visibleSet.has(pendingId)
+            ) {
+              continue;
+            }
+            const state = readinessRetries.get(pendingId);
+            if (
+              state &&
+              state.emptyRetries < MAX_EMPTY_MESSAGE_RETRIES &&
+              readinessNow - state.firstSeenAt < limits.waitMs &&
+              readinessNow < deadline
+            ) {
+              state.emptyRetries++;
+              nextReadinessRetryIds.add(pendingId);
+            }
+          }
+          if (nextReadinessRetryIds.size > 0) {
+            activeReadinessRetryIds = nextReadinessRetryIds;
+            assetCollector?.clearPending();
+            windowReadinessRetry = true;
+            break;
+          }
+          for (const msgId of batchIds) {
+            activeReadinessRetryIds.delete(msgId);
+          }
+        }
         const window: Record[] = [];
         const windowIds = new Set<string>();
         for (let idx = 0; idx < windowBlocks.length; idx++) {
@@ -2126,52 +2251,104 @@ export async function captureDynamicChatGPT(
               scrollStepFactor = Math.max(0.15, scrollStepFactor / 2);
               assetCollector?.clearPending();
               let recoveryTop = host.scrollTop;
+              // Scale recovery anchor proportionally when source scrollHeight contracted/shifted significantly.
+              const heightShifted =
+                lastValidatedScrollHeight > 0 &&
+                Math.abs(host.scrollHeight - lastValidatedScrollHeight) >
+                  host.clientHeight;
+              const scaledAnchorTop = heightShifted
+                ? Math.max(
+                    0,
+                    Math.min(
+                      Math.max(0, host.scrollHeight - host.clientHeight),
+                      Math.round(
+                        (lastValidatedScrollTop / lastValidatedScrollHeight) *
+                          host.scrollHeight,
+                      ),
+                    ),
+                  )
+                : Math.min(
+                    lastValidatedScrollTop,
+                    Math.max(0, host.scrollHeight - host.clientHeight),
+                  );
               let strategy:
                 | "in-place-settle"
                 | "return-to-validated"
                 | "backward-reanchor"
-                | "small-forward";
+                | "small-forward"
+                | "between-windows";
               if (gapKind === "internal-hole") {
                 if (gapRecoveryAttempts === 1) {
                   // Attempt 1: settle and re-observe in place for transient virtualizer hole.
                   recoveryTop = host.scrollTop;
                   strategy = "in-place-settle";
                 } else if (gapRecoveryAttempts === 2) {
-                  recoveryTop = lastValidatedScrollTop;
+                  recoveryTop = scaledAnchorTop;
                   strategy = "return-to-validated";
-                } else {
+                } else if (gapRecoveryAttempts === 3) {
+                  if (host.scrollTop > scaledAnchorTop + 1) {
+                    recoveryTop = (scaledAnchorTop + host.scrollTop) / 2;
+                    strategy = "between-windows";
+                  } else {
+                    recoveryTop = Math.max(
+                      0,
+                      scaledAnchorTop -
+                        Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                    );
+                    strategy = "backward-reanchor";
+                  }
+                } else if (gapRecoveryAttempts === 4) {
                   recoveryTop = Math.max(
                     0,
-                    lastValidatedScrollTop -
-                      Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                    scaledAnchorTop -
+                      Math.max(1, Math.floor(host.clientHeight * 1.25)),
                   );
                   strategy = "backward-reanchor";
+                } else {
+                  recoveryTop =
+                    scaledAnchorTop +
+                    Math.max(1, Math.floor(host.clientHeight * 0.2));
+                  strategy = "small-forward";
                 }
               } else {
-                // Disjoint window: step back to anchor, then backward to reacquire after height shift, then small forward step.
+                // Disjoint window: step back to scaled anchor, then progressively backward to reacquire after height shift, then small forward step.
                 if (gapRecoveryAttempts === 1) {
-                  if (Math.abs(host.scrollTop - lastValidatedScrollTop) >= 1) {
-                    recoveryTop = lastValidatedScrollTop;
+                  if (Math.abs(host.scrollTop - scaledAnchorTop) >= 1) {
+                    recoveryTop = scaledAnchorTop;
                     strategy = "return-to-validated";
                   } else {
                     recoveryTop = Math.max(
                       0,
-                      lastValidatedScrollTop -
-                        Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                      scaledAnchorTop -
+                        Math.max(1, Math.floor(host.clientHeight * 0.5)),
                     );
                     strategy = "backward-reanchor";
                   }
                 } else if (gapRecoveryAttempts === 2) {
                   recoveryTop = Math.max(
                     0,
-                    lastValidatedScrollTop -
-                      Math.max(1, Math.floor(host.clientHeight * 0.35)),
+                    scaledAnchorTop -
+                      Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                  );
+                  strategy = "backward-reanchor";
+                } else if (gapRecoveryAttempts === 3) {
+                  recoveryTop = Math.max(
+                    0,
+                    scaledAnchorTop -
+                      Math.max(1, Math.floor(host.clientHeight * 1.25)),
+                  );
+                  strategy = "backward-reanchor";
+                } else if (gapRecoveryAttempts === 4) {
+                  recoveryTop = Math.max(
+                    0,
+                    scaledAnchorTop -
+                      Math.max(1, Math.floor(host.clientHeight * 2.0)),
                   );
                   strategy = "backward-reanchor";
                 } else {
                   recoveryTop =
-                    lastValidatedScrollTop +
-                    Math.max(1, Math.floor(host.clientHeight * 0.15));
+                    scaledAnchorTop +
+                    Math.max(1, Math.floor(host.clientHeight * 0.2));
                   strategy = "small-forward";
                 }
               }
@@ -2278,14 +2455,20 @@ export async function captureDynamicChatGPT(
           gapRecoveryAttempts = 0;
           scrollStepFactor = 0.6;
         }
-        if (host) lastValidatedScrollTop = host.scrollTop;
-        if (result.visibleMessageIds) {
+        if (host) {
+          lastValidatedScrollTop = host.scrollTop;
+          lastValidatedScrollHeight = host.scrollHeight;
+        }
+        if (
+          result.visibleMessageIds &&
+          batchStart + batchSize >= totalVisible
+        ) {
           lastValidatedIdsKey = result.visibleMessageIds.join("\0");
           if (tracer) lastValidatedIds = [...result.visibleMessageIds];
-        } else if (tracer) {
+          lastExtractedAt = performance.now();
+        } else if (tracer && !result.visibleMessageIds) {
           lastValidatedIds = window.map((r) => r.id);
         }
-        lastExtractedAt = performance.now();
 
         if (merged.ordered.length > limits.messages) {
           warn(
@@ -2397,6 +2580,16 @@ export async function captureDynamicChatGPT(
       }
 
       if (windowGapRetry) {
+        await pause(
+          Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
+          signal,
+        );
+        continue;
+      }
+
+      if (windowReadinessRetry) {
+        progress(true);
+        maybeHeartbeat();
         await pause(
           Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
           signal,
@@ -2542,6 +2735,8 @@ export async function captureDynamicChatGPT(
     view?.removeEventListener("pagehide", pagehide);
     active.delete(source);
     lastKnownTurns = [];
+    readinessRetries.clear();
+    activeReadinessRetryIds.clear();
     if (incremental) {
       for (const rec of ordered) rec.block = undefined;
       for (const { id } of capturedAssets) assetCollector?.releaseBlob(id);
