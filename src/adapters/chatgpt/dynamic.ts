@@ -99,7 +99,23 @@ type DiffCategory =
   | "structure-formatting"
   | "assets"
   | "citations-widgets-metadata"
-  | "multiple";
+  | "multiple"
+  | "unclassified";
+
+type VisualCompareOutcome =
+  | "not-checked"
+  | "matched"
+  | "count-mismatch"
+  | "kind-or-alt-mismatch"
+  | "revalidated-match"
+  | "revalidated-mismatch";
+
+type ContinuityDiag = {
+  semanticHashEqual: boolean;
+  prevVisualCount: number;
+  currVisualCount: number;
+  visualCompareOutcome: VisualCompareOutcome;
+};
 
 type Record = {
   id: string;
@@ -110,6 +126,7 @@ type Record = {
   serializedBytes: number;
   visualDescriptors?: VisualOccurrenceDescriptor[];
   diagnostics?: Diagnostic[];
+  continuityDiag?: ContinuityDiag;
 };
 
 function hasMeaningfulInlines(items: readonly Inline[]): boolean {
@@ -329,18 +346,17 @@ async function revalidateVisualElement(
   return `failed:${fail?.code ?? "asset-inaccessible"}`;
 }
 
-function classifyCategoryDiff(
+function getChangedCategories(
   a: CategoryFingerprints,
   b: CategoryFingerprints,
-): DiffCategory {
+): DiffCategory[] {
   const diffs: DiffCategory[] = [];
   if (a.text !== b.text) diffs.push("text-whitespace");
   if (a.codeMath !== b.codeMath) diffs.push("code-math");
   if (a.structure !== b.structure) diffs.push("structure-formatting");
   if (a.assets !== b.assets) diffs.push("assets");
   if (a.meta !== b.meta) diffs.push("citations-widgets-metadata");
-  if (diffs.length === 1) return diffs[0]!;
-  return "multiple";
+  return diffs;
 }
 
 async function computeCategoryFingerprints(
@@ -526,9 +542,16 @@ type Conflict =
 
 type ContentMismatch = {
   index: number;
+  id: string;
   incoming: Record;
   category: DiffCategory;
+  changedCategories: DiffCategory[];
   affectsProcessed: boolean;
+  contentHashEqual: boolean;
+  semanticHashEqual: boolean;
+  prevVisualCount: number;
+  currVisualCount: number;
+  visualCompareOutcome: VisualCompareOutcome;
 };
 
 function merge(
@@ -540,6 +563,7 @@ function merge(
     affectsProcessed?: boolean,
     diffCategory?: DiffCategory,
     insertionKind?: InsertionKind,
+    mismatch?: ContentMismatch,
   ) => never,
   onMismatch?: (
     mismatch: ContentMismatch,
@@ -560,18 +584,40 @@ function merge(
     if (index <= previous) conflict("reversed-order", index < processed);
     let chosen = ordered[index]!;
     if (chosen.contentHash !== record.contentHash) {
-      const diffCategory = classifyCategoryDiff(
+      const changedCategories = getChangedCategories(
         chosen.categories,
         record.categories,
       );
+      const diffCategory =
+        changedCategories.length === 0
+          ? "unclassified"
+          : changedCategories.length === 1
+            ? changedCategories[0]!
+            : "multiple";
       const affectsProcessed = index < processed;
-      const decision =
-        onMismatch?.({
-          index,
-          incoming: record,
-          category: diffCategory,
-          affectsProcessed,
-        }) ?? "fail";
+      const mismatchInfo: ContentMismatch = {
+        index,
+        id: record.id,
+        incoming: record,
+        category: diffCategory,
+        changedCategories,
+        affectsProcessed,
+        contentHashEqual: false,
+        semanticHashEqual:
+          record.continuityDiag?.semanticHashEqual ??
+          chosen.semanticContinuityHash === record.semanticContinuityHash,
+        prevVisualCount:
+          record.continuityDiag?.prevVisualCount ??
+          chosen.visualDescriptors?.length ??
+          0,
+        currVisualCount:
+          record.continuityDiag?.currVisualCount ??
+          record.visualDescriptors?.length ??
+          0,
+        visualCompareOutcome:
+          record.continuityDiag?.visualCompareOutcome ?? "not-checked",
+      };
+      const decision = onMismatch?.(mismatchInfo) ?? "fail";
       if (decision === "retry") {
         return { ordered, duplicates: 0, retry: true };
       }
@@ -581,7 +627,13 @@ function merge(
           diagnostics: reconcileUpdatedRecordDiagnostics(chosen, record),
         };
       } else {
-        conflict("content-changed", affectsProcessed, diffCategory);
+        conflict(
+          "content-changed",
+          affectsProcessed,
+          diffCategory,
+          undefined,
+          mismatchInfo,
+        );
       }
     }
     const gap = ordered.slice(previous + 1, index);
@@ -1741,73 +1793,91 @@ export async function captureDynamicChatGPT(
           // visual occurrence descriptors, running bounded targeted revalidation only when
           // meaningful source/structural changes are indicated.
           let awaitingAckImage = false;
+          let continuityDiag: ContinuityDiag | undefined;
           if (incremental && acknowledgedIds.has(id)) {
             const prior = orderedById.get(id);
-            if (
-              prior &&
-              prior.semanticContinuityHash === semanticContinuityHash
-            ) {
+            if (prior) {
               const prevVis = prior.visualDescriptors ?? [];
               const nextVis = rawDescriptors ?? [];
-              let assetMatches = prevVis.length === nextVis.length;
-              if (assetMatches) {
-                for (let k = 0; k < prevVis.length; k++) {
-                  const a = prevVis[k]!;
-                  const b = nextVis[k]!;
-                  if (a.kind !== b.kind || (a.alt ?? "") !== (b.alt ?? "")) {
-                    assetMatches = false;
-                    break;
-                  }
-                  if (
-                    a.sourceKey !== b.sourceKey ||
-                    a.structuralKey !== b.structuralKey
-                  ) {
-                    if (b.kind === "image" && b.element) {
-                      const img =
-                        b.element instanceof HTMLImageElement
-                          ? b.element
-                          : b.element.querySelector("img");
-                      const src = (
-                        img?.currentSrc ||
-                        img?.getAttribute("src") ||
-                        ""
-                      ).trim();
-                      const nowCheck = performance.now();
+              const semEqual =
+                prior.semanticContinuityHash === semanticContinuityHash;
+              let visualCompareOutcome: VisualCompareOutcome = "not-checked";
+              if (semEqual) {
+                let assetMatches = prevVis.length === nextVis.length;
+                if (!assetMatches) {
+                  visualCompareOutcome = "count-mismatch";
+                } else {
+                  visualCompareOutcome = "matched";
+                  for (let k = 0; k < prevVis.length; k++) {
+                    const a = prevVis[k]!;
+                    const b = nextVis[k]!;
+                    if (a.kind !== b.kind || (a.alt ?? "") !== (b.alt ?? "")) {
+                      assetMatches = false;
+                      visualCompareOutcome = "kind-or-alt-mismatch";
+                      break;
+                    }
+                    if (
+                      a.sourceKey !== b.sourceKey ||
+                      a.structuralKey !== b.structuralKey
+                    ) {
+                      if (b.kind === "image" && b.element) {
+                        const img =
+                          b.element instanceof HTMLImageElement
+                            ? b.element
+                            : b.element.querySelector("img");
+                        const src = (
+                          img?.currentSrc ||
+                          img?.getAttribute("src") ||
+                          ""
+                        ).trim();
+                        const nowCheck = performance.now();
+                        if (
+                          (!src || Boolean(img && !img.complete)) &&
+                          (waitingSince === undefined ||
+                            nowCheck - waitingSince < limits.waitMs)
+                        ) {
+                          awaitingAckImage = true;
+                          break;
+                        }
+                      }
+                      const revalidated = await revalidateVisualElement(
+                        b,
+                        sourceOrigin,
+                        signal,
+                      );
                       if (
-                        (!src || Boolean(img && !img.complete)) &&
-                        (waitingSince === undefined ||
-                          nowCheck - waitingSince < limits.waitMs)
+                        !a.resolvedSha256 ||
+                        revalidated !== a.resolvedSha256
                       ) {
-                        awaitingAckImage = true;
+                        assetMatches = false;
+                        visualCompareOutcome = "revalidated-mismatch";
                         break;
                       }
-                    }
-                    const revalidated = await revalidateVisualElement(
-                      b,
-                      sourceOrigin,
-                      signal,
-                    );
-                    if (!a.resolvedSha256 || revalidated !== a.resolvedSha256) {
-                      assetMatches = false;
-                      break;
+                      visualCompareOutcome = "revalidated-match";
                     }
                   }
                 }
+                if (awaitingAckImage) {
+                  windowUnsettled = true;
+                  break;
+                }
+                if (assetMatches) {
+                  contentHash = prior.contentHash;
+                  categories = prior.categories;
+                } else {
+                  contentHash = "ack-asset-changed";
+                  categories = {
+                    ...prior.categories,
+                    assets: "ack-asset-changed",
+                  };
+                }
               }
-              if (awaitingAckImage) {
-                windowUnsettled = true;
-                break;
-              }
-              if (assetMatches) {
-                contentHash = prior.contentHash;
-                categories = prior.categories;
-              } else {
-                contentHash = "ack-asset-changed";
-                categories = {
-                  ...prior.categories,
-                  assets: "ack-asset-changed",
-                };
-              }
+              continuityDiag = {
+                semanticHashEqual: semEqual,
+                prevVisualCount: prevVis.length,
+                currVisualCount: nextVis.length,
+                visualCompareOutcome,
+              };
             }
           }
 
@@ -1844,6 +1914,7 @@ export async function captureDynamicChatGPT(
             ...(recDiagMap.size > 0
               ? { diagnostics: [...recDiagMap.values()] }
               : {}),
+            ...(continuityDiag ? { continuityDiag } : {}),
           });
         }
 
@@ -1907,7 +1978,7 @@ export async function captureDynamicChatGPT(
               ordered,
               window,
               nextPersistIndex,
-              (category, affected, diffCategory, insertionKind) => {
+              (category, affected, diffCategory, insertionKind, mismatch) => {
                 if (tracer && reconcileMetrics) {
                   tracer.record({
                     kind: "reconcile",
@@ -1920,6 +1991,22 @@ export async function captureDynamicChatGPT(
                     multiBatch: traceMultiBatch,
                     initialConfirmed: initialWindowConfirmed,
                     confirmReason,
+                    ...(mismatch
+                      ? {
+                          conflictAlias: tracer.aliasId(mismatch.id),
+                          conflictIndex: mismatch.index,
+                          conflictAcknowledged: mismatch.affectsProcessed,
+                          changedCategories: mismatch.changedCategories,
+                          changedCategoryCount:
+                            mismatch.changedCategories.length,
+                          contentHashEqual: mismatch.contentHashEqual,
+                          semanticHashEqual: mismatch.semanticHashEqual,
+                          prevVisualCount: mismatch.prevVisualCount,
+                          currVisualCount: mismatch.currVisualCount,
+                          visualCompareOutcome: mismatch.visualCompareOutcome,
+                          conflictRetryAttempt: conflictRetries,
+                        }
+                      : {}),
                   });
                 }
                 return orderingConflict(
@@ -1934,6 +2021,32 @@ export async function captureDynamicChatGPT(
                 );
               },
               (mismatch) => {
+                const recordRetryTrace = (attempt: number) => {
+                  if (tracer && reconcileMetrics) {
+                    tracer.record({
+                      kind: "reconcile",
+                      phase: topEdgeReached ? "phase-b" : "phase-a",
+                      outcome: "retry",
+                      conflictKind: "content-changed",
+                      ...reconcileMetrics,
+                      affectsProcessed: mismatch.affectsProcessed,
+                      multiBatch: traceMultiBatch,
+                      initialConfirmed: initialWindowConfirmed,
+                      confirmReason,
+                      conflictAlias: tracer.aliasId(mismatch.id),
+                      conflictIndex: mismatch.index,
+                      conflictAcknowledged: mismatch.affectsProcessed,
+                      changedCategories: mismatch.changedCategories,
+                      changedCategoryCount: mismatch.changedCategories.length,
+                      contentHashEqual: mismatch.contentHashEqual,
+                      semanticHashEqual: mismatch.semanticHashEqual,
+                      prevVisualCount: mismatch.prevVisualCount,
+                      currVisualCount: mismatch.currVisualCount,
+                      visualCompareOutcome: mismatch.visualCompareOutcome,
+                      conflictRetryAttempt: attempt,
+                    });
+                  }
+                };
                 if (!mismatch.affectsProcessed) {
                   if (
                     pendingCandidate &&
@@ -1950,12 +2063,14 @@ export async function captureDynamicChatGPT(
                       hash: mismatch.incoming.contentHash,
                     };
                     conflictRetries++;
+                    recordRetryTrace(conflictRetries);
                     return "retry";
                   }
                   return "fail";
                 }
                 if (conflictRetries < MAX_CONFLICT_RETRIES) {
                   conflictRetries++;
+                  recordRetryTrace(conflictRetries);
                   return "retry";
                 }
                 return "fail";

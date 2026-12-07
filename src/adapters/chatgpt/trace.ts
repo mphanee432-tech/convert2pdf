@@ -123,6 +123,23 @@ export type TraceEvent =
       initialConfirmed: boolean;
       confirmReason:
         "downward-step" | "multi-batch" | "bottom-edge" | "pending";
+      conflictAlias?: string;
+      conflictIndex?: number;
+      conflictAcknowledged?: boolean;
+      changedCategories?: string[];
+      changedCategoryCount?: number;
+      contentHashEqual?: boolean;
+      semanticHashEqual?: boolean;
+      prevVisualCount?: number;
+      currVisualCount?: number;
+      visualCompareOutcome?:
+        | "not-checked"
+        | "matched"
+        | "count-mismatch"
+        | "kind-or-alt-mismatch"
+        | "revalidated-match"
+        | "revalidated-mismatch";
+      conflictRetryAttempt?: number;
     }
   | {
       kind: "persist";

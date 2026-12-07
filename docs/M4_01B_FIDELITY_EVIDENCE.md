@@ -406,3 +406,50 @@ Run locally in Chrome DevTools Console (`F12`) on the failing red-cube/blue-sphe
 })();
 ```
 - **Decision:** Stopped cleanly after Increment A (zero production changes) per M4-01E §9. Once the owner pastes the sanitized JSON output above, Increment B will implement the exact minimal evidence-backed fix.
+
+---
+
+## 9. M4-01F — Dynamic Capture Continuity Diagnostics & Timing Experiments (ADR 057)
+
+### Owner acceptance evidence (pre-M4-01F)
+- **Generated-image success (*red cube and blue sphere*):** Owner manually exported a 1-page Windows Chrome PDF visibly containing the user prompt, assistant role, and actual generated raster image (no clipping/distortion; `missing-identity` did not recur). Coverage notice remained `Capture coverage is incomplete (unproven-edge)`. Recorded as manually demonstrated for this conversation only.
+- **Long-chat failure (*Explain Agentic AI*):** `Ordering conflict (content-changed) at downward traversal. Window 5, known 5, acknowledged 4, processed prefix affected true, category multiple, retries 2/2 exhausted.`
+
+### Diagnostic Implementation (`F01`–`F04`, `F-R02`, `F-R03`, `F-R17`)
+1. **`classifyCategoryDiff()` ambiguity (`F-R02` — confirmed defect):** Previously returned `"multiple"` when `0` category hashes differed despite an overall `contentHash` mismatch (e.g., `derivedMathml` drift, which is serialized in `contentHash` but omitted from `computeCategoryFingerprints()`). Also, when `semanticContinuityHash` differs on an acknowledged message, `block` still carries comparison-only `"ack-visual:0"` placeholders, causing `assets` (and `structure` if any prior visual was `unsupported`) to differ alongside any semantic diff.
+2. **Insufficient existing trace (`F03`):** Existing `reconcile` events did not record `conflictAlias`, `conflictAcknowledged`, `changedCategories`, `semanticHashEqual`, or `visualCompareOutcome`.
+3. **Implemented diagnostic checkpoint (NOT a production capture fix):**
+   - `src/adapters/chatgpt/trace.ts` & `src/adapters/chatgpt/dynamic.ts`: Fixed `0`-category diffs to report `"unclassified"`, added content-free mismatch telemetry (`conflictAlias`, `conflictIndex`, `conflictAcknowledged`, `changedCategories`, `changedCategoryCount`, `contentHashEqual`, `semanticHashEqual`, `prevVisualCount`, `currVisualCount`, `visualCompareOutcome`, `conflictRetryAttempt`) on `reconcile` `"retry"` and `"conflict"` events within existing `64 KiB` trace bounds, with zero changes to conflict acceptance, `MAX_CONFLICT_RETRIES = 2`, `MAX_GAP_RECOVERY = 3`, `FLUSH_HOLD_BACK = 1`, `sampleMs = 180`, `scrollStepFactor = 0.6`, or continuity/privacy safeguards.
+   - Regression test `M4-01F (F-R02/F-R03/F-R17)` in `tests/integration/chatgpt-dynamic.spec.js`: verified exact `conflictAlias`, `changedCategories`, `"unclassified"` for 0-category diffs, `<= 64 KiB` bounds, and zero private sentinel/ID leakage.
+
+### Controlled Timing Experiments (`F09-A` & `F09-B` — Closed as Inconclusive for Live Reliability)
+- **Historical comparison (`F09-A`):** `git diff cafbf9f..1096352b -- src/adapters/chatgpt/dynamic.ts` showed `0` lines changed; traversal timing (`sampleMs = 180`, `scrollStepFactor = 0.6`, `TOP_STABLE_TICKS = 3`, `FLUSH_HOLD_BACK = 1`, `MAX_GAP_RECOVERY = 3`, `MAX_CONFLICT_RETRIES = 2`) has not sped up since the M2 checkpoint.
+- **Synthetic 2×2 matrix (`F09-A`, isolated scratch harness, not production benchmarks):**
+  - *Delayed-materialization fixture (`deferred-320ms`):* `180 ms` settling (`60%` and `30%` scroll steps) captured only `3/10` messages before stopping on `window-gap`; `500 ms` settling (`60%` and `30%` scroll steps) captured `10/10` messages in exact source order with `0` gaps.
+  - *Persistent position-dependent hole fixture (`position-hole`):* Neither `180 ms` nor `500 ms` (at `60%` or `30%` scroll steps) resolved the persistent position-dependent hole (`5/10` messages, `window-gap`).
+  - *Coverage qualification:* Even successful `10/10` synthetic captures still reported `unproven-edge`.
+- **Isolated unpacked smoke tests (`F09-B`, scratch builds `F09B-A-180MS` vs `F09B-B-500MS`, not production benchmarks):**
+  - Initial harness setup attempts failed before script alignment (`@playwright/test` ESM resolution, `chatgpt-capture.js` global `__gptToPdfJob` entry point, `about:blank` origin detection, and `capture:trace-store` `traceJson` key name).
+  - Final smoke verification passed on both isolated builds (`permissions: ["activeTab", "scripting"]`, `0` runtime/CSP errors, identical non-`sampleMs` header limits): both acknowledged `8/8` synthetic messages (still reporting `unproven-edge`); elapsed durations were `2.310 s` (`180 ms` build) and `5.704 s` (`500 ms` build).
+- **Live comparison outcome & owner decision (`F09-B`):**
+  - Both live experimental configurations appeared to work according to the owner; detailed live traces and exact source completeness were not supplied.
+  - Owner selected the existing `sampleMs = 180` and `scrollStepFactor = 0.6` configuration and closed `F09-A`/`F09-B` as **inconclusive for live reliability**.
+  - **No production timing correction was implemented.** Intermittent `internal-hole`/`window-gap`, `content-changed` fingerprint conflicts, and `unproven-edge` coverage remain unresolved.
+
+### Privacy-Safe Live Trace Retrieval Procedure (`F01`)
+In Windows Chrome, right-click inside the **GPT to PDF** popup → **Inspect** → **Console**, and run (zero raw IDs, hashes, text, or URLs):
+```js
+chrome.runtime.sendMessage({ type: "capture:trace" }).then((r) => console.log(JSON.stringify(r?.trace?.events?.filter((e) => e.kind === "reconcile" && (e.outcome === "retry" || e.outcome === "conflict")), null, 2)));
+```
+
+### Final Verification Record (ADR 043 Integrated Functionality, Node.js 26.8.1)
+- Earlier M4-01F Increment A verification passed `pnpm typecheck`, `pnpm lint`, `63/63` Vitest, `815.09 kB` build, and `65/65` Chromium integration, while `pnpm test:e2e` stopped at `28/30` (`FreePhysicalMemory_MiB=1204.4`, `7.2 m`) due to documented intermittent harness blocker `E2E-001` at `conversation.spec.js:96` (`Expected: chrome-extension://.../popup.html`, `Received: undefined` after `Extensions.triggerAction`).
+- **Final sequential run against published source (`158/158` automated tests, `0` retries):**
+  - `pnpm typecheck`: exit `0` (`59.75 s`)
+  - `pnpm lint`: exit `0` (`17.61 s`)
+  - `pnpm test`: exit `0`, **`63/63`** Vitest (`12/12` files, `5.40 s` / `8.05 s` wall)
+  - `pnpm build`: exit `0`, **`815.09 kB`** (`815,086` B, `4.83 s`; `manifest.json` `permissions: ["activeTab", "scripting"]` only; `sampleMs: 180` retained)
+  - `pnpm exec playwright test -c tests/integration/playwright.config.js --reporter=list`: exit `0`, **`65/65`** Chromium integration (`1.9 m` / `116.69 s`, `0` retries, preflight RAM `1,238.8 MiB`)
+  - `pnpm test:e2e`: exit `0`, **`30/30`** E2E (`7.3 m` / `444.64 s`, `0` retries, preflight RAM `1,306.4 MiB`, post-run RAM `1,939.3 MiB`; both `conversation.spec.js:460` native-timing tests passed without modifying timeouts or assertions)
+  - `git diff --check`: exit `0`
+- **Qualification:** `E2E-001/002` remain preserved as open intermittent harness risks (a single passing E2E run does not establish permanent resolution). All unresolved M2/M4/V1 blockers remain retained.

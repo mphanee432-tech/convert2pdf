@@ -580,3 +580,113 @@ for (const [scenario, category] of [
       expect(detail.message).toContain("processed prefix affected true");
   });
 }
+
+test("M4-01F (F-R02/F-R03/F-R17): records bounded privacy-safe continuity mismatch details in trace and classifies 0-category hash diffs as unclassified instead of multiple", async ({
+  page,
+}) => {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>M4-01F Trace Privacy</title></head>
+  <body><main><div id="scroller" style="height: 320px; overflow-y: auto;">
+    <div id="win" style="height: 1400px;"></div>
+  </div></main></body></html>`;
+
+  await page.route("https://chatgpt.com/c/m4-01f-trace", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: html,
+    }),
+  );
+  await page.route("https://chatgpt.com/bundle/dynamic.js", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/javascript; charset=utf-8",
+      body: bundle,
+    }),
+  );
+
+  await page.goto("https://chatgpt.com/c/m4-01f-trace");
+  const out = await page.evaluate(async () => {
+    const { captureDynamicChatGPT } =
+      await import("https://chatgpt.com/bundle/dynamic.js");
+    const scroller = document.getElementById("scroller");
+    const win = document.getElementById("win");
+
+    async function runScenario(mode) {
+      let ackCount = 0;
+      let mutated = false;
+      function render(mutate) {
+        const m0Content =
+          mode === "zero-cat"
+            ? `<p><span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>${mutate ? "y" : "x"}</mi></mrow><annotation encoding="application/x-tex">x</annotation></semantics></math></span></span></p>`
+            : `<p>${mutate ? "SECRET_MUTATED_TEXT_XYZ" : "SECRET_ORIGINAL_TEXT_XYZ"}</p>`;
+        win.innerHTML = [
+          `<article data-testid="conversation-turn-1"><div data-message-author-role="user" data-message-id="raw-secret-id-0">${m0Content}</div></article>`,
+          `<article data-testid="conversation-turn-2"><div data-message-author-role="assistant" data-message-id="raw-secret-id-1"><p>Second message</p></div></article>`,
+          `<article data-testid="conversation-turn-3"><div data-message-author-role="user" data-message-id="raw-secret-id-2"><p>Third message</p></div></article>`,
+          `<article data-testid="conversation-turn-4"><div data-message-author-role="assistant" data-message-id="raw-secret-id-3"><p>Fourth message</p></div></article>`,
+          `<article data-testid="conversation-turn-5"><div data-message-author-role="user" data-message-id="raw-secret-id-4"><p>Fifth message</p></div></article>`,
+        ].join("");
+      }
+      scroller.scrollTop = 0;
+      render(false);
+      const res = await captureDynamicChatGPT(document, {
+        trace: true,
+        limits: { maxSteps: 20, maxTimeMs: 8_000, waitMs: 500, sampleMs: 25 },
+        onPersistBlock: async () => {
+          ackCount++;
+          if (ackCount >= 1 && !mutated) {
+            mutated = true;
+            render(true);
+          }
+        },
+      });
+      const detail = res.diagnostics.find((d) => d.code === "ordering-detail");
+      const traceJson = JSON.stringify(res.trace ?? null);
+      const conflictEvents = (res.trace?.events ?? []).filter(
+        (e) =>
+          e.kind === "reconcile" &&
+          (e.outcome === "retry" || e.outcome === "conflict"),
+      );
+      return {
+        reason: res.reason,
+        detailMsg: detail?.message ?? "",
+        traceBytes: new TextEncoder().encode(traceJson).byteLength,
+        traceJson,
+        conflictEvents,
+      };
+    }
+
+    const textMut = await runScenario("text-mut");
+    const zeroCat = await runScenario("zero-cat");
+    return { textMut, zeroCat };
+  });
+
+  // 1. Text mutation records exact changedCategories & alias with zero private leakage
+  expect(out.textMut.reason).toBe("ordering-conflict");
+  expect(out.textMut.detailMsg).toContain("category text-whitespace");
+  expect(out.textMut.traceBytes).toBeLessThanOrEqual(64 * 1024);
+  expect(out.textMut.traceJson).not.toContain("SECRET_ORIGINAL_TEXT_XYZ");
+  expect(out.textMut.traceJson).not.toContain("SECRET_MUTATED_TEXT_XYZ");
+  expect(out.textMut.traceJson).not.toContain("raw-secret-id-");
+  const finalTextConflict = out.textMut.conflictEvents.find(
+    (e) => e.outcome === "conflict",
+  );
+  expect(finalTextConflict).toBeTruthy();
+  expect(finalTextConflict.conflictAlias).toBe("M1");
+  expect(finalTextConflict.conflictAcknowledged).toBe(true);
+  expect(finalTextConflict.changedCategories).toEqual(["text-whitespace"]);
+  expect(finalTextConflict.changedCategoryCount).toBe(1);
+  expect(finalTextConflict.semanticHashEqual).toBe(false);
+  expect(finalTextConflict.conflictRetryAttempt).toBe(2);
+
+  // 2. Zero-category overall-hash mismatch reports "unclassified" (never "multiple")
+  expect(out.zeroCat.reason).toBe("ordering-conflict");
+  expect(out.zeroCat.detailMsg).toContain("category unclassified");
+  expect(out.zeroCat.detailMsg).not.toContain("category multiple");
+  const finalZeroConflict = out.zeroCat.conflictEvents.find(
+    (e) => e.outcome === "conflict",
+  );
+  expect(finalZeroConflict).toBeTruthy();
+  expect(finalZeroConflict.changedCategories).toEqual([]);
+  expect(finalZeroConflict.changedCategoryCount).toBe(0);
+});
