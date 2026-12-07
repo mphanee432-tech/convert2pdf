@@ -89,6 +89,37 @@ type SessionVerificationResult =
       code: string;
     };
 
+async function waitForPreviewImages(
+  host: HTMLElement,
+  timeoutMs = 4_000,
+): Promise<{ failedCount: number }> {
+  const imgs = [...host.querySelectorAll("img")];
+  if (imgs.length === 0) return { failedCount: 0 };
+  const waitOne = (img: HTMLImageElement) =>
+    img.complete
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          const done = () => {
+            img.removeEventListener("load", done);
+            img.removeEventListener("error", done);
+            resolve();
+          };
+          img.addEventListener("load", done, { once: true });
+          img.addEventListener("error", done, { once: true });
+        });
+  await Promise.race([
+    Promise.all(imgs.map(waitOne)),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+  let failedCount = 0;
+  for (const img of imgs) {
+    if (!img.complete || img.naturalWidth === 0) {
+      failedCount++;
+    }
+  }
+  return { failedCount };
+}
+
 function formatVerificationError(
   result: Extract<SessionVerificationResult, { ok: false }>,
 ): string {
@@ -267,6 +298,7 @@ export default function App() {
         }
         styleElRef.current.textContent = reconstructed.css;
 
+        let decodeFailedCount = 0;
         if (previewHostRef.current) {
           const parsed = new DOMParser().parseFromString(
             reconstructed.bodyHtml,
@@ -279,10 +311,20 @@ export default function App() {
               document.importNode(rootEl, true),
             );
           }
+          const imgReadiness = await waitForPreviewImages(
+            previewHostRef.current,
+          );
+          if (cancelled) return;
+          decodeFailedCount = imgReadiness.failedCount;
         }
 
         const uniqueWarnings = [
-          ...new Set(reconstructed.diagnostics.map((d) => d.message)),
+          ...new Set([
+            ...reconstructed.diagnostics.map((d) => d.message),
+            ...(decodeFailedCount > 0
+              ? ["One or more local images failed to decode in print preview."]
+              : []),
+          ]),
         ];
         setCoverage(reconstructed.coverage);
         setWarnings(uniqueWarnings);

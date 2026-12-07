@@ -899,8 +899,30 @@ function pendingImage(element: Element): HTMLImageElement | null {
     : element.querySelector("img");
 }
 
-function imageSource(img: HTMLImageElement | null): string {
-  return img?.currentSrc || img?.getAttribute("src") || "";
+function firstSrcsetCandidate(raw: string | null | undefined): string {
+  if (!raw) return "";
+  for (const part of raw.split(",")) {
+    const token = part.trim().split(/\s+/u)[0]?.trim() ?? "";
+    if (token) return token;
+  }
+  return "";
+}
+
+function imageSource(
+  img: HTMLImageElement | null,
+  container?: Element,
+): string {
+  const direct = img?.currentSrc || img?.getAttribute("src") || "";
+  if (direct.trim()) return direct;
+  const imgSrcset = firstSrcsetCandidate(img?.getAttribute("srcset"));
+  if (imgSrcset) return imgSrcset;
+  if (container?.matches("picture")) {
+    for (const sourceEl of container.querySelectorAll("source[srcset]")) {
+      const candidate = firstSrcsetCandidate(sourceEl.getAttribute("srcset"));
+      if (candidate) return candidate;
+    }
+  }
+  return "";
 }
 
 export class AssetCollector {
@@ -920,7 +942,7 @@ export class AssetCollector {
     return this.pending.some(({ kind, element }) => {
       if (kind !== "image") return false;
       const img = pendingImage(element);
-      const src = imageSource(img).trim();
+      const src = imageSource(img, element).trim();
       return !src || Boolean(img && !img.complete);
     });
   }
@@ -1058,7 +1080,7 @@ export class AssetCollector {
           });
           continue;
         }
-        const rawSrc = imageSource(img);
+        const rawSrc = imageSource(img, item.element);
         if (!rawSrc.trim()) {
           const msg = "Image has no accessible source URL.";
           issue("asset-source-missing", msg);
@@ -1204,6 +1226,17 @@ export class AssetCollector {
           }
           try {
             const resp = await fetchWithBoundedTimeout(resolved.href, signal);
+            if (resp.status === 401 || resp.status === 403) {
+              await resp.body?.cancel().catch(() => undefined);
+              const msg =
+                "Same-origin image requires authentication unavailable under current privacy policy.";
+              issue("asset-auth-unavailable", msg);
+              failed.set(item.tempId, {
+                code: "asset-auth-unavailable",
+                reason: msg,
+              });
+              continue;
+            }
             if (!resp.ok) throw new Error("http-status");
             mime = (resp.headers.get("content-type") || "")
               .split(";")[0]!
@@ -1279,11 +1312,18 @@ export class AssetCollector {
               }
               blob = new Blob([new Uint8Array(bytes)], { type: mime });
             }
-          } catch {
-            const msg = "Same-origin image could not be retrieved safely.";
-            issue("asset-inaccessible", msg);
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            const isTimeout = err instanceof Error && err.name === "AbortError";
+            const code = isTimeout
+              ? "asset-fetch-timeout"
+              : "asset-inaccessible";
+            const msg = isTimeout
+              ? "Same-origin image request timed out."
+              : "Same-origin image could not be retrieved safely.";
+            issue(code, msg);
             failed.set(item.tempId, {
-              code: "asset-inaccessible",
+              code,
               reason: msg,
             });
             continue;

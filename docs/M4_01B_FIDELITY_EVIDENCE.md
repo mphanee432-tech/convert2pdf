@@ -276,3 +276,53 @@ Executed in two verified increments on `feature/m4-pdf-export` with zero new dep
   - `C06` ([entrypoints/print-preview/App.tsx](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/entrypoints/print-preview/App.tsx), [style.css](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/entrypoints/print-preview/style.css)): Added concise `.pdf-no-print` toolbar tip for Chrome's "Headers and footers" toggle, and stored validated session parameters in per-tab `window.history.state` while stripping `?sessionId=...&documentId=...&jobId=...` from the visible URL via `history.replaceState` (untrusted reference revalidated against SW `capture:status` on load, reload, and print; preserves paper/orientation/margin rerenders and browser refresh without durable storage; stale restored identifiers fail safely).
   - **Full ADR 043 Verification Gate:** `pnpm typecheck` (`0`, `7.24 s`), `pnpm lint` (`0`), `63/63` Vitest (`5.11 s`), `810.00 kB` build (`permissions: ["activeTab", "scripting"]` only), `62/62` Chromium integration (`1.8 m`, `0` retries), `29/29` `pnpm test:e2e` (`4.4 m`, `0` retries, `FreePhysicalMemory_MiB=1543.5 >= 1,024`, verifying `C-AC-14`/`18`), `git diff --check` (`0`). Total: **`154/154` automated tests passed**.
 - **Remaining live-source uncertainty & preserved blockers:** Live ChatGPT DOM variants on pages 13–14/24/26/61–62, page 7 (`OBS-01`), page 23 (`OBS-02`), `IMG-12` cross-origin rasters, Test A `loading-timeout`, M4-01A review qualifications (`R09`/`R14`/retry scope), owner manual Windows Chrome verification, M4-02 offline math, and all V1 release gates remain explicitly open.
+
+---
+
+## 7. M4-01D — Raster Image Capture and Retrieval Record (ADR 055)
+
+### Owner PDF comparison (M4-01A vs M4-01C)
+- M4-01C 72-page *Explain Agentic AI* PDF confirmed improvements in Python indentation, native MathML, checkbox/radio states, repeating table headers, and URL query removal, while raster images remained at `0` embedded (`5` cross-origin omissions, `7` unsupported-content notices, `52` links, `coverage: incomplete`). Owner confirmed additional images are visible in the source ChatGPT conversation; generated futuristic workspace image presence remains uncertain.
+
+### Increment A Findings Matrix (`D01`–`D02`)
+| Case | Source category | Discovery | Authorization | Retrieval | UDM | Markdown | PDF | Earliest failing stage | Classification & Action |
+|---|---|---|---|---|---|---|---|---|---|
+| `<button><img></button>` / `<div role="button"><picture>` (image-only & inline) | Same-origin PNG | **Dropped** by `isControl()` (`semantic.ts`) | N/A | Skipped | `unsupported` ("no supported accessible content") | Omitted | Omitted | **Discovery (`semantic.ts`)** | **Confirmed defect** → Fixed in `D04` (`isVisualWrapperControl`, excluding tiny `<= 24×24` decorative icons with empty `alt`) |
+| `<picture><source srcset>` / `<img srcset>` without `src` | Same-origin PNG | Discovered | Same-origin | Failed if `currentSrc` empty (`asset-source-missing`) | `unsupported` | Omitted | Omitted | **Source resolution (`assets.ts`)** | **Confirmed defect** → Fixed in `D04` (`firstSrcsetCandidate` fallback) |
+| `<a><img></a>`, `data:` PNG, same-origin `blob:` PNG, standard `<img>` | Same-origin / data / blob | Discovered | Authorized | Retrieved & deduplicated | Valid `AssetReference` | Exported | Rendered & embedded | None | Verified working |
+| HTTP `401`/`403` same-origin & fetch timeout | Same-origin (auth/timeout) | Discovered | `credentials: "omit"` | Rejected | `unsupported` (generic `asset-inaccessible`; `signal.aborted` swallowed) | Placeholder | Placeholder | **Diagnostics (`assets.ts`)** | **Confirmed defect** → Fixed in `D06` (`asset-auth-unavailable`, `asset-fetch-timeout`, user cancel re-throw) |
+| Local `blob:` image decode in print preview | Local stored asset | N/A | Local | Stored | Valid | N/A | `setReady(true)` before decode; silent decode error | **Preview readiness (`App.tsx`)** | **Confirmed defect** → Fixed in `D05` (`waitForPreviewImages` bounded `4 s` wait + decode warning) |
+| Cross-origin HTTP(S) raster (`resolved.origin !== sourceOrigin`) | Cross-origin | Discovered | **Blocked by policy** (`assets.ts:1195`) | Not fetched (0 requests) | `unsupported` (`asset-cross-origin-inaccessible`) + `Alt:` | Placeholder | Placeholder | Security boundary | **Expected authorization limitation (`IMG-12`)** — preserved; separate proposal below |
+
+### Increment B Implementation & Verification (`155/155` tests)
+- `D04` ([semantic.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts), [assets.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts)): Narrow `isVisualWrapperControl()` recovers meaningful `img`/`picture`/`canvas` inside `<button>`/`[role="button"]` (including image-only assistant messages) while excluding turn actions, citations, form controls, and tiny `<= 24×24` decorative icons (`getBoundingClientRect`/declared dimensions); added `firstSrcsetCandidate()` fallback.
+- `D05` ([entrypoints/print-preview/App.tsx](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/entrypoints/print-preview/App.tsx)): Added bounded, cancellable `waitForPreviewImages(host, 4000)` before `setReady(true)` with truthful decode-failure warnings.
+- `D06` ([assets.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts), [diagnostics.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/diagnostics.ts)): Distinguished `asset-auth-unavailable` (`401`/`403`) and `asset-fetch-timeout` in `KNOWN_OMISSION_DIAGNOSTIC_CODES`, and propagated user `signal.aborted` cleanly.
+- **Full ADR 043 gate:** `pnpm typecheck` (`0`, `0.90 s`), `pnpm lint` (`0`), **`63/63`** Vitest (`2.40 s`), **`812.20 kB`** build (`permissions: ["activeTab", "scripting"]` only), **`63/63`** Chromium integration (`1.5 m`, `0` retries; `M4-01D` test verified 4 deduplicated raster occurrences → `1` stored PNG → Markdown + PDF HTML + `/Subtype /Image` in headless PDF + `0` cross-origin requests), **`29/29`** `pnpm test:e2e` (`4.5 m`, `0` retries, `FreePhysicalMemory_MiB=1406.9 >= 1,024`), `git diff --check` (`0`).
+
+### Privacy-Safe Live Image Classification Procedure (`D03`)
+Run locally in Chrome DevTools Console on the conversation (prints counts/booleans/dimensions only — zero URLs, zero text, zero network requests):
+```js
+(() => {
+  const main = document.querySelector("main, [role=main]");
+  if (!main) return { error: "no-main" };
+  const msgs = [...main.querySelectorAll("[data-message-author-role], [data-user-message-bubble], [data-final-response], [data-response-body]")];
+  const imgs = msgs.flatMap((m) => [...m.querySelectorAll("img")]);
+  const classify = (src) => !src ? "empty" : src.startsWith("data:") ? "data" : src.startsWith("blob:") ? "blob" : src.startsWith(location.origin) ? "same-origin" : "cross-origin";
+  const rows = imgs.map((i) => ({
+    cat: classify(i.currentSrc || i.getAttribute("src") || ""),
+    complete: i.complete, w: i.naturalWidth, h: i.naturalHeight,
+    hasSrcset: Boolean(i.getAttribute("srcset")), inPicture: Boolean(i.closest("picture")),
+    wrapper: i.closest("button, [role=button]") ? "button" : i.closest("a") ? "a" : i.closest("figure") ? "figure" : "other",
+    hasAlt: Boolean(i.alt?.trim()),
+  }));
+  const imgOnlyMsgs = msgs.filter((m) => m.querySelector("img, picture, canvas") && !m.textContent?.trim()).length;
+  return { total: rows.length, loaded: rows.filter((r) => r.complete && r.w > 0).length, imgOnlyMsgs, byCat: rows.reduce((a, r) => ((a[r.cat] = (a[r.cat] || 0) + 1), a), {}), byWrapper: rows.reduce((a, r) => ((a[r.wrapper] = (a[r.wrapper] || 0) + 1), a), {}), dims: rows.map((r) => `${r.w}x${r.h}`) };
+})();
+```
+
+### Separate Proposal for Cross-Origin Image Access (`IMG-12`, Requires Owner Approval)
+- **Option A — Keep current permissions (`activeTab` + `scripting`):** Captures all same-origin, `data:`, `blob:`, and origin-clean canvas assets; emits explicit placeholders with `alt` for cross-origin images. Lowest risk/cost; zero Chrome Web Store permission friction; cross-origin CDN images remain omitted.
+- **Option B — Narrow user-initiated `optional_host_permissions`:** Declare `optional_host_permissions: ["https://*/*"]` (or narrow user-confirmed origins discovered during capture), prompt via `chrome.permissions.request({ origins: [specificOrigin] })` only on explicit user gesture with clear explanation, fall back to placeholders on denial, keep `credentials: "omit"` (note: **does NOT solve cookie-authenticated/signed-session CDN images** unless credentials are also authorized), validate redirects/MIME/bytes, and optionally release only newly granted origins on session end without revoking pre-existing grants. Medium–High complexity; requires Chrome Web Store permission justification and privacy review.
+- **Option C — Screenshot-based visual fallback (`captureVisibleTab` / viewport stitching):** Not recommended as primary path — requires scrolling/stitching coordination, risks capturing unrelated sensitive UI/overlays, degrades original raster resolution/bytes into lossy screenshots, scales poorly on 70–1,000-page conversations, and conflicts with `G07` original-asset preference.
+- **Recommendation:** Keep **Option A** until the owner runs the `D03` live classification snippet and Test B/C; if confirmed visible ChatGPT images are unauthenticated cross-origin CDN assets, authorize a dedicated **Option B** (`IMG-12`) ADR and task. *(No permission changes implemented in M4-01D.)*

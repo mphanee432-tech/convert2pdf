@@ -485,3 +485,158 @@ test("M4-01C (C04/C05 & Same-Snapshot): resolves SVG inheritance/viewBox/dark-bg
   expect(pdfBuf.toString("latin1").startsWith("%PDF-")).toBe(true);
   await printPage.close();
 });
+
+test("M4-01D (D-R01–D-R12/D-R17/D-R18): captures button/role-button/picture/srcset/blob/data/image-only rasters, excludes decorative icon buttons, diagnoses 401/cross-origin, and embeds rasters in same-snapshot MD+PDF", async ({
+  page,
+  context,
+}) => {
+  const crossOriginRequests = [];
+  const bodyHtml = `
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="user" data-message-id="m4d-u1">
+        <p>Show workspace images [CHK-M4D-1]</p>
+      </div>
+    </article>
+    <article data-testid="conversation-turn-2">
+      <div data-message-author-role="assistant" data-message-id="m4d-img-only-btn">
+        <button type="button" aria-label="Enlarge generated image">
+          <img src="/media/same-origin.png" alt="Generated workspace" />
+        </button>
+      </div>
+    </article>
+    <article data-testid="conversation-turn-3">
+      <div data-message-author-role="assistant" data-message-id="m4d-wrappers">
+        <div role="button" tabindex="0">
+          <picture>
+            <source srcset="/media/same-origin.png 1x" />
+            <img alt="Responsive srcset only" />
+          </picture>
+        </div>
+        <p>Linked: <a href="https://example.org/view"><img src="${chartDataUrl}" alt="Data URL linked" /></a></p>
+        <img id="m4d-blob-img" alt="Local blob raster" />
+        <button type="button" aria-label="Tiny icon action"><img src="/media/same-origin.png" alt="" width="16" height="16" /></button>
+        <img src="/d-auth-401.png" alt="Protected same-origin" />
+        <img src="https://cdn.blocked.example/remote.png" alt="Cross-origin chart" />
+        <p>End marker [CHK-M4D-2]</p>
+      </div>
+    </article>
+  `;
+
+  await mountFixture(page, bodyHtml);
+  await page.route("https://chatgpt.com/d-auth-401.png", (route) =>
+    route.fulfill({ status: 401, body: "Unauthorized" }),
+  );
+  await context.route("https://cdn.blocked.example/**", (route) => {
+    crossOriginRequests.push(route.request().url());
+    return route.abort();
+  });
+  await page.evaluate(async (b64) => {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blobUrl = URL.createObjectURL(
+      new Blob([bytes], { type: "image/png" }),
+    );
+    const img = document.getElementById("m4d-blob-img");
+    await new Promise((resolve) => {
+      img.onload = resolve;
+      img.onerror = resolve;
+      img.src = blobUrl;
+    });
+  }, chartPng.toString("base64"));
+
+  const captured = await page.evaluate(async () => {
+    const mod = await import("https://chatgpt.com/bundle/semantic.js");
+    const out = await mod.captureChatGPTDocumentWithAssets(document);
+    const blobs = {};
+    for (const [id, blob] of out.blobs.entries()) {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      blobs[id] = { mime: blob.type, b64: btoa(bin), bytes: blob.size };
+    }
+    return { snapshot: out.snapshot, blobs };
+  });
+
+  expect(captured.snapshot).not.toBeNull();
+  // Zero unauthorized cross-origin requests
+  expect(crossOriginRequests).toEqual([]);
+  // All 4 identical raster occurrences deduplicate to 1 stored PNG asset
+  expect(captured.snapshot.assets).toHaveLength(1);
+  expect(captured.snapshot.assets[0].mime).toBe("image/png");
+  expect(captured.snapshot.assets[0].bytes).toBe(chartPng.byteLength);
+
+  // Image-only assistant message wrapped in <button> is preserved as an image block (not empty unsupported)
+  const imgOnlyMsg = captured.snapshot.blocks[1];
+  expect(imgOnlyMsg.children).toHaveLength(1);
+  expect(imgOnlyMsg.children[0].type).toBe("image");
+  expect(imgOnlyMsg.children[0].alt).toBe("Generated workspace");
+
+  // Diagnostics distinguish 401 auth-unavailable, cross-origin-inaccessible, and excluded tiny decorative icon button
+  const diagCodes = captured.snapshot.diagnostics.map((d) => d.code);
+  expect(diagCodes).toContain("asset-auth-unavailable");
+  expect(diagCodes).toContain("asset-cross-origin-inaccessible");
+  expect(diagCodes).toContain("unsupported-content");
+
+  // Same immutable snapshot feeds Markdown and PDF
+  const blobMap = new Map(
+    Object.entries(captured.blobs).map(([id, info]) => [
+      id,
+      new Blob([Buffer.from(info.b64, "base64")], { type: info.mime }),
+    ]),
+  );
+  const reader = createDocumentReader(captured.snapshot, blobMap);
+  const md = await serializeDocumentToMarkdown(reader, {
+    assetMode: "local-files",
+  });
+  expect(md.assets).toHaveLength(1);
+  expect(md.markdown).toContain("Generated workspace");
+  expect(md.markdown).toContain("Responsive srcset only");
+  expect(md.markdown).toContain("Local blob raster");
+  expect(md.markdown).toContain("Cross-origin chart");
+  expect(md.markdown).toContain("Protected same-origin");
+
+  const dataUrlMap = new Map(
+    Object.entries(captured.blobs).map(([id, info]) => [
+      id,
+      `data:${info.mime};base64,${info.b64}`,
+    ]),
+  );
+  const pdf = await reconstructDocumentToPrintHtml(reader, {
+    paperSize: "A4",
+    orientation: "portrait",
+    marginMm: 15,
+    resolveAssetSrc: (id) => `assets/${id}.png`,
+  });
+  expect(pdf.referencedAssetIds).toEqual(["asset-1"]);
+
+  // Render in Chromium print media with valid local blob URLs and verify actual embedded PDF /Subtype /Image
+  const printPage = await context.newPage();
+  const renderedHtml = pdf.html.replaceAll(
+    'src="assets/asset-1.png"',
+    `src="${dataUrlMap.get("asset-1")}"`,
+  );
+  await printPage.setContent(renderedHtml, { waitUntil: "load" });
+  await printPage.emulateMedia({ media: "print" });
+  const loadedImgs = await printPage.evaluate(() =>
+    [...document.querySelectorAll("img")].map((img) => ({
+      alt: img.alt,
+      complete: img.complete,
+      naturalWidth: img.naturalWidth,
+      naturalHeight: img.naturalHeight,
+    })),
+  );
+  expect(loadedImgs).toHaveLength(4);
+  for (const img of loadedImgs) {
+    expect(img.complete).toBe(true);
+    expect(img.naturalWidth).toBe(320);
+    expect(img.naturalHeight).toBe(240);
+  }
+  const pdfBuf = await printPage.pdf({ format: "A4", printBackground: true });
+  const pdfLatin1 = pdfBuf.toString("latin1");
+  expect(pdfLatin1.startsWith("%PDF-")).toBe(true);
+  const pdfImageCount = (pdfLatin1.match(/\/Subtype\s*\/Image\b/gu) ?? [])
+    .length;
+  expect(pdfImageCount).toBeGreaterThanOrEqual(1);
+  await printPage.close();
+});

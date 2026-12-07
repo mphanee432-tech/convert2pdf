@@ -350,6 +350,48 @@ export function captureChatGPTDocument(
         return null;
       }
 
+      function isMeaningfulWrappedVisual(el: Element): boolean {
+        if (el.matches("canvas")) return true;
+        if (el.matches("picture")) {
+          const innerImg = el.querySelector("img");
+          return innerImg ? isMeaningfulWrappedVisual(innerImg) : false;
+        }
+        if (el instanceof HTMLImageElement) {
+          const role = el.getAttribute("role")?.toLowerCase();
+          if (
+            role === "presentation" ||
+            role === "none" ||
+            el.getAttribute("aria-hidden") === "true"
+          ) {
+            return false;
+          }
+          const hasAlt = Boolean(el.getAttribute("alt")?.trim());
+          const rect = el.getBoundingClientRect();
+          const attrW = Number(el.getAttribute("width")) || 0;
+          const attrH = Number(el.getAttribute("height")) || 0;
+          const effW = rect.width || attrW || el.naturalWidth || 0;
+          const effH = rect.height || attrH || el.naturalHeight || 0;
+          // Exclude tiny decorative UI icons (<= 24x24 rendered/declared) with no alt text.
+          if (!hasAlt && effW > 0 && effH > 0 && effW <= 24 && effH <= 24) {
+            return false;
+          }
+          return true;
+        }
+        return false;
+      }
+
+      function isVisualWrapperControl(element: Element): boolean {
+        if (!traversal?.assets) return false;
+        if (!element.matches("button, [role=button]")) return false;
+        if (isTurnAction(element) || element.matches(citationSelector))
+          return false;
+        if (element.querySelector("input, select, textarea, form"))
+          return false;
+        const visuals = [...element.querySelectorAll("img, picture, canvas")];
+        if (visuals.length === 0) return false;
+        return visuals.some(isMeaningfulWrappedVisual);
+      }
+
       function direct(parent: Element, visit: (node: Node) => void) {
         walk(parent, (node) => {
           if (node.nodeType === Node.COMMENT_NODE) return false;
@@ -360,7 +402,7 @@ export function captureChatGPTDocument(
           if (
             node instanceof Element &&
             !isTurnAction(node) &&
-            isSupportedWidgetControl(node)
+            (isSupportedWidgetControl(node) || isVisualWrapperControl(node))
           ) {
             visit(node);
             return false;
@@ -817,7 +859,11 @@ export function captureChatGPTDocument(
             "unsafe-link",
             "An unsafe or invalid link destination was omitted. Its label was kept.",
           );
-        } else if (!mark && !node.matches("span, time, label, output")) {
+        } else if (
+          !mark &&
+          !node.matches("span, time, label, output") &&
+          !isVisualWrapperControl(node)
+        ) {
           const tag = node.localName.toLowerCase();
           const losslessWrapper =
             tag === "kbd" ||
@@ -981,6 +1027,13 @@ export function captureChatGPTDocument(
                 ...(language ? { language } : {}),
               });
             }
+          } else if (
+            node instanceof Element &&
+            !opaque(node) &&
+            isVisualWrapperControl(node)
+          ) {
+            flush();
+            children.push(...body(node));
           } else if (
             node instanceof Element &&
             (opaque(node) ||

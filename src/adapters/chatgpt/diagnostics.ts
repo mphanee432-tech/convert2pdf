@@ -63,6 +63,8 @@ export const KNOWN_OMISSION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "asset-invalid-binary",
   "asset-invalid-data",
   "asset-cross-origin-inaccessible",
+  "asset-auth-unavailable",
+  "asset-fetch-timeout",
   "asset-unsupported-mime",
   "asset-inaccessible",
   "asset-count-limit",
