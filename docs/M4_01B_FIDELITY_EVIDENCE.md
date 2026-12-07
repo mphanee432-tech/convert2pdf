@@ -453,3 +453,94 @@ chrome.runtime.sendMessage({ type: "capture:trace" }).then((r) => console.log(JS
   - `pnpm test:e2e`: exit `0`, **`30/30`** E2E (`7.3 m` / `444.64 s`, `0` retries, preflight RAM `1,306.4 MiB`, post-run RAM `1,939.3 MiB`; both `conversation.spec.js:460` native-timing tests passed without modifying timeouts or assertions)
   - `git diff --check`: exit `0`
 - **Qualification:** `E2E-001/002` remain preserved as open intermittent harness risks (a single passing E2E run does not establish permanent resolution). All unresolved M2/M4/V1 blockers remain retained.
+
+---
+
+## 10. IMG-12A — Cross-Origin Image Retrieval Feasibility & Security Design (Investigation Only — Unapproved Proposal)
+
+### Owner-approved sequencing
+- Owner approved prioritizing **IMG-12A** (investigation-only feasibility and security design) ahead of **M4-02** (offline math rendering). Zero production source files, manifest permissions, dependencies, storage schemas, or capture behavior were modified.
+
+### Confirmed current rejection mechanism & fetch-timeout defect
+1. **Cross-origin rejection (`src/adapters/chatgpt/assets.ts:1217-1226`):** `AssetCollector.resolvePending()` resolves each `<img>` URL against `sourceOrigin`, checks `safeHttpUrl(resolved.href)`, and unconditionally rejects `resolved.origin !== sourceOrigin` with `asset-cross-origin-inaccessible` before issuing any `fetch()`. Same-origin `fetchWithBoundedTimeout()` (`assets.ts:275-297`) omits `referrerPolicy: "no-referrer"`.
+2. **Confirmed body-streaming timeout & cancellation defect (`assets.ts:232-297`):** `fetchWithBoundedTimeout()` clears its `setTimeout` and removes the caller `signal` abort listener inside `finally` as soon as `fetch()` resolves response headers. Consequently, a stalled or slow-streaming response body can hang `readResponseBytesBounded()` indefinitely past `ASSET_LIMITS.fetchTimeoutMs` (`10,000 ms`), and caller cancellation during a suspended `reader.read()` does not cancel the underlying stream.
+3. **Stream-cancellation truncation hazard (discovered in Chromium experiment):** Calling `reader.cancel()` on an active `ReadableStreamDefaultReader` causes `await reader.read()` to resolve with `{ done: true, value: undefined }` rather than throwing. Any end-to-end bounded helper must re-check `controller.signal.throwIfAborted()` immediately *after* `await reader.read()` so timed-out or cancelled streams are never silently accepted as truncated valid images.
+
+### Isolated Chromium Option A feasibility results (synthetic dual-origin HTTP fixtures, `activeTab` + `scripting` only)
+| Scenario | Observed Result | Classification |
+|---|---|---|
+| Public cross-origin PNG **with** `Access-Control-Allow-Origin: *` (`mode: "cors"`, `credentials: "omit"`, `redirect: "error"`, `referrerPolicy: "no-referrer"`) | `200 OK`, `70 B`, PNG magic verified (`bc09c259...`), server saw `Cookie: null` (despite seeded provider cookie) and `Referer: null` | Retrieved & validated |
+| Public cross-origin PNG **without** CORS headers | `TypeError: Failed to fetch`, `0` readable bytes | CORS denial |
+| Cross-origin `302` redirect to valid CORS PNG | `TypeError: Failed to fetch`, redirect target received `0` hits | Redirect rejected |
+| Cross-origin `401` **with** CORS vs `403` **without** CORS | `401` observable (`auth-unavailable`); `403` without CORS opaque (`TypeError: Failed to fetch`) | Auth restriction / CORS denial |
+| Invalid MIME (`text/html`) & spoofed PNG bytes (`image/png` + text) | Rejected (`unsupported-mime`, `invalid-binary`) | Invalid/unsafe content |
+| Oversized declared (`5,243,904 B`) & streaming (`> 5 MiB`) | Rejected (`too-large-declared`, `too-large-stream` at `5,373,925 B`) | Resource ceiling (`5 MiB`) |
+| Slow-streaming body (`400 ms` timeout) — **current helper** | **Hung past `1,200 ms` (`1,211 ms` sentinel)** | Confirmed timeout defect |
+| Slow-streaming body (`400 ms` timeout) — **proposed end-to-end helper** | Aborted cleanly at `416 ms` (`status: "timeout"`) | Bounded timeout verified |
+| Mid-stream cancellation (`150 ms` abort) — **proposed helper** | Aborted cleanly at `151 ms` (`status: "cancelled"`) | Bounded cancel verified |
+| Regressions (same-origin PNG, `data:` PNG, `blob:` PNG) | All `3/3` resolved & validated (`70 B`, PNG magic ok) | Regressions intact |
+| Downstream reuse (`createDocumentReader` → Markdown ZIP & PDF HTML) | Markdown `![...](<assets/asset-cross-origin-1.png>)` (`686 B` ZIP); PDF `<img class="pdf-image" src="blob:chrome-extension://...">` (`0` diagnostics) | Capture-once/export-many verified |
+
+### Proposed Option B design (unapproved — requires explicit owner ADR & verified live hostnames)
+- **Live host discovery first:** Do not invent provider hostnames. Owner runs a compact read-only Console diagnostic on live ChatGPT to report only distinct cross-origin image hostnames, counts, and structural categories (zero full URLs, query tokens, text, or bytes).
+- **Recommended staged path:**
+  1. **Phase 1 (lowest risk, zero new permissions):** Fix the `fetchWithBoundedTimeout` + `readResponseBytesBounded` end-to-end timeout/cancel/referrerPolicy defect AND enable permission-free CORS-authorized HTTPS cross-origin retrieval (`mode: "cors"`, `credentials: "omit"`, `redirect: "error"`, `referrerPolicy: "no-referrer"`) under existing `activeTab` + `scripting` permissions (policy update requires owner approval).
+  2. **Phase 2 (only if verified live hosts lack CORS headers):** Add narrow `optional_host_permissions` in `wxt.config.ts` strictly for owner-verified HTTPS provider origins, requested in the popup click user gesture (`chrome.permissions.request`) after explicit consent, fetched only by the extension service worker via a dedicated image-only, session/tab/frame/document/job-validated handler (`credentials: "omit"`, `redirect: "error"`, `referrerPolicy: "no-referrer"`, `64` assets / `5 MiB` / `25 MiB` ceilings, magic-byte & SVG sanitization, private-network/IP rejection), and revoking only newly acquired temporary grants via `chrome.permissions.remove` on session end/cancel/failure/sweep without removing unrelated prior grants.
+- **Unresolved risks:** Live ChatGPT external image hostnames, CORS header availability, signed/expiring URLs, and auth-required CDN endpoints remain **untested live behavior** until owner-executed read-only host classification is supplied.
+
+---
+
+## 11. IMG-12B — End-to-End Asset Fetch Reliability Correction & Latest Live Failure Evidence (ADR 058)
+
+### Implemented correction (`src/adapters/chatgpt/assets.ts`)
+- Replaced split `fetchWithBoundedTimeout()` + `readResponseBytesBounded()` with `fetchResponseBytesBounded()` owning a single `AbortController` and `setTimeout(ASSET_LIMITS.fetchTimeoutMs = 10_000)` from `fetch()` through complete response-body consumption.
+- Preserved `credentials: "omit"`, `redirect: "error"`, cross-origin rejection (`asset-cross-origin-inaccessible`), `64` assets / `5 MiB` per asset / `25 MiB` total ceilings, MIME/magic-byte/SVG checks, and `activeTab` + `scripting` manifest permissions.
+- Wired abort/timeout to `reader.cancel()`, re-checked `controller.signal.throwIfAborted()` immediately *before* and *after* `await reader.read()` (preventing cancelled `{ done: true }` reads from returning truncated bytes), cancelled unused response bodies on early rejections, released locks/timers/listeners in `finally`, and applied the same helper to HTTP, Blob, and acknowledged-visual revalidation (`revalidateVisualElement()`).
+
+### Before / After regression evidence (`B-R01`–`B-R16`)
+- **Failing-before (`tests/integration/chatgpt-assets.spec.js`, `IMG-12B`):** Against unpatched `assets.ts`, cancelling during a pending `reader.read()` on a stalled image body failed (`Expected: "rejected"`, `Received: "hung-past-1200ms"`).
+- **Passing-after:** `tests/unit/asset-fetch.test.ts` (`6/6` passed: `B-R01`–`B-R10` + timer/listener/reader lock cleanup), `tests/integration/chatgpt-assets.spec.js` (`IMG-12B` passed in `8.1 s`), and installed-extension `IMG-12B E2E` (`B-R14`/`B-R15`/`B-R16`) in `tests/e2e/chatgpt-markdown.spec.js`.
+
+### Latest live failure evidence (sanitized owner observations — unresolved)
+- **Exported PDF:** `37` pages, explicitly incomplete.
+- **Stop reason:** `loading-timeout` (`elapsedMs: 51,762 ms`, `totalSteps: 116`).
+- **Counts & edges:** `known: 7`, `acknowledged: 6`, `retained: 1`; `gapRecoveryAttempts: 3`; `topEdgeReached: true`, `bottomEdgeReached: false`; scroll restoration and cleanup reported successful.
+- **Internal-hole precursor:** Internal hole occurred at `scrollTop: 39,820.7 px`, with observed aliases changing from `M1–M7` to `M1, M2, M6, M7`, and temporary recovery `scrollHeight` changing from `75,147 px` to `44,051 px`.
+- **Final recovery observations (`44,355 ms` and `51,761 ms`):** Both observations discovered `7` identities but remained unsettled (`mutationCount` increased from `47` to `55`; `streaming: false`, `busy: false`; `0` successful extractions in final recovery observations). Trace truncated (`96` dropped events).
+- **Root-cause discipline:** This `loading-timeout` followed the previously observed internal-hole behavior. **Do not claim the asset-streaming defect caused this live failure** — the exact readiness condition and underlying virtualization/discovery mechanism remain unresolved.
+
+### Final IMG-12B ADR 043 Verification Record (Node.js 26.8.1 — `166/166` Passed)
+- `pnpm typecheck`: exit `0` (`55.91 s`)
+- `pnpm lint`: exit `0` (`17.39 s`; re-verified after fixing `IMG-12B E2E` button selector `'Cancel capture'` → `'Cancel'`)
+- `pnpm test`: exit `0`, **`69/69`** Vitest (`13/13` files, `6.75 s` / `9.51 s` wall; includes `6/6` new `tests/unit/asset-fetch.test.ts` tests)
+- `pnpm build`: exit `0`, **`816.85 kB`** (`816,845` B, `9.71 s`; `manifest.json` `permissions: ["activeTab", "scripting"]` only)
+- `pnpm exec playwright test -c tests/integration/playwright.config.js --reporter=list`: exit `0`, **`66/66`** Chromium integration (`2.1 m` / `131.29 s`, `0` retries, preflight RAM `1,482.2 MiB`, post-run RAM `1,634.0 MiB`)
+- `pnpm test:e2e`: exit `0`, **`31/31`** E2E (`8.6 m` / `519.63 s`, `0` retries, preflight RAM `2,315.6 MiB`, post-run RAM `2,423.5 MiB`; followed an initial `30/31` run where `IMG-12B E2E` queried `'Cancel capture'` instead of `'Cancel'`, and a `30/31` run where `conversation.spec.js:460` hit a transient `page.goto: net::ERR_ABORTED` on the unrelated POC-02-03 fixture)
+- `git diff --check`: exit `0`.
+- **Publication status:** Published on `origin/feature/m4-pdf-export` (Phase A gate satisfied; `E2E-001/002` and all M2/M4/V1 open blockers remain preserved).
+
+---
+
+## 12. M4-01G — Capture-Fidelity Regression Investigation (M4-01E vs M4-01F — Investigation Only)
+
+### Approved sequencing & baseline
+- Owner approved **M4-01G** after **IMG-12B** and before **IMG-12C** (investigation only; zero production rollbacks, fixes, or permission changes).
+- Published HEAD remains `01855807cd59577ac01a4e986f7943e1a4b03a44` (M4-01F); IMG-12B remains implemented and unit/targeted-integration verified locally (uncommitted due to `1,024 MiB` RAM preflight on full browser suites; all IMG-12B files preserved untouched).
+
+### Source diff audit: M4-01E (`1096352b`) vs M4-01F (`01855807`)
+- `static.ts`, `semantic.ts`, `assets.ts`, `diagnostics.ts`, `math.ts`, `selection.ts`, `exporters/*`, and `entrypoints/*`: **0 lines changed** (byte-for-byte identical).
+- Only `dynamic.ts` and `trace.ts` changed, adding read-only `ContinuityDiag` trace metadata on `reconcile` retry/conflict events and fixing `0`-category diff classification to `"unclassified"`. No discovery, extraction, asset resolution, fast-path, hold-back, or persistence behavior changed.
+
+### Isolated synthetic 8-scenario comparison (M4-01E vs M4-01F, identical `180 ms` / `60%` / `6,500 ms` settings)
+Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7a7712d-1e52-410e-a817-b9df889ef973/scratch/m4-01g/m4_01g_compare.mjs) in Chromium against isolated `git archive` extractions of `1096352b` and `01855807`:
+- **Result:** All `8/8` scenarios produced **identical** capture outcomes, persisted block counts/content, asset counts, diagnostics, and gap-recovery counts on M4-01E and M4-01F (only ±1 timer jitter in `fastPathSkips` counts):
+  - `P1` (empty/unmaterialized final message with valid identity): **BOTH** acknowledged and persisted `"A message has no supported accessible content."` (`unsupported-content`, `incomplete`) with zero bounded readiness wait.
+  - `P2` (deferred body materializing at `280 ms` before bottom edge): **BOTH** recovered full text via DOM mutation breaking fast-path.
+  - `P3` (visual element detaching during async `resolvePending()`): **BOTH** emitted `asset-detached` (`assetCount: 0`, `incomplete`) and persisted the degraded record without retrying/re-observing the window.
+  - `P4` (SVG disappearing after acknowledgment) & `P8` (acknowledged text mutation): **BOTH** rejected cleanly with `ordering-conflict`.
+  - `P5` (height contraction/restoration), `P6` (unacknowledged code change), `P7` (static fast-path): **BOTH** completed identically (`unproven-edge`).
+
+### Decision gate conclusion: **Outcome D — Multiple Independent Causes (Supported Working Diagnosis; B + C, No M4-01F Regression Demonstrated)**
+1. **No M4-01F regression demonstrated (Not Outcome A):** `P1` and `P3` were reproduced identically in both M4-01E (`1096352b`) and M4-01F (`01855807`), and the eight synthetic comparisons support equivalent capture behavior across all tested scenarios. However, earlier M4-01A through M4-01E changes (`8fae654c..1096352b` modified `assets.ts`, `semantic.ts`, and `static.ts`) have **not** been conclusively ruled out as contributing factors relative to the reference 73-page export.
+2. **Confirmed pre-existing readiness defects in both tested versions (Outcome B):** (a) premature acceptance/acknowledgment of identity-bearing but empty/unmaterialized messages (`P1`, consistent with Build B's empty CareerPilot AI final turn), and (b) no bounded re-observation when `asset-detached` occurs on an unacknowledged record during async asset resolution (`P3`, consistent with `asset-detached` in Build B).
+3. **Source-layout divergence & evidence qualifications (Outcome C):** Build B's final `scrollHeight` (`43,771 px` vs `75,147 px` in Build A and M2-08D-LIVE-DIAG, `-41.8%`) establishes source-layout divergence between live runs, **but does not independently prove that virtualization caused every missing content item**. Likewise, the `73`-page versus `43`-page difference is a symptom rather than a sufficient fidelity measurement. Outcome D is recorded as the **supported working diagnosis** without overstating live causality.

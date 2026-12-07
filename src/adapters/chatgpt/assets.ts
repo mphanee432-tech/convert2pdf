@@ -229,70 +229,152 @@ export function verifyRasterMagicBytes(
   }
 }
 
-async function readResponseBytesBounded(
-  resp: Response,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<Uint8Array | "too-large"> {
-  const declaredLen = Number(resp.headers.get("content-length"));
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    await resp.body?.cancel().catch(() => undefined);
-    return "too-large";
-  }
-  if (!resp.body) {
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    return buf.byteLength > maxBytes ? "too-large" : buf;
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          return "too-large";
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
+export type BoundedFetchResult =
+  | { ok: true; mime: string; bytes: Uint8Array }
+  | {
+      ok: false;
+      reason:
+        | "auth"
+        | "http-error"
+        | "unsupported-mime"
+        | "too-large"
+        | "timeout"
+        | "fetch-error";
+      httpStatus?: number;
+      mime?: string;
+    };
 
-async function fetchWithBoundedTimeout(
+export async function fetchResponseBytesBounded(
   url: string,
-  signal?: AbortSignal,
-): Promise<Response> {
+  options: {
+    signal?: AbortSignal;
+    maxBytes?: number;
+    timeoutMs?: number;
+    allowedMimes?: ReadonlySet<string>;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<BoundedFetchResult> {
+  const {
+    signal,
+    maxBytes = ASSET_LIMITS.maxAssetBytes,
+    timeoutMs = ASSET_LIMITS.fetchTimeoutMs,
+    allowedMimes,
+    fetchImpl = fetch,
+  } = options;
+  if (signal?.aborted) {
+    throw (
+      signal.reason ?? new DOMException("Asset fetch cancelled", "AbortError")
+    );
+  }
   const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  if (signal?.aborted) controller.abort();
-  else signal?.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(
-    () => controller.abort(),
-    ASSET_LIMITS.fetchTimeoutMs,
-  );
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("Asset fetch timed out", "TimeoutError"));
+  }, timeoutMs);
+
+  let resp: Response | undefined;
   try {
-    return await fetch(url, {
+    resp = await fetchImpl(url, {
       credentials: "omit",
       redirect: "error",
       signal: controller.signal,
     });
+    controller.signal.throwIfAborted();
+
+    if (resp.status === 401 || resp.status === 403) {
+      await resp.body?.cancel().catch(() => undefined);
+      return { ok: false, reason: "auth", httpStatus: resp.status };
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
+      return { ok: false, reason: "http-error", httpStatus: resp.status };
+    }
+
+    const mime = (resp.headers.get("content-type") || "")
+      .split(";")[0]!
+      .trim()
+      .toLowerCase();
+    if (allowedMimes && !allowedMimes.has(mime)) {
+      await resp.body?.cancel().catch(() => undefined);
+      return { ok: false, reason: "unsupported-mime", mime };
+    }
+
+    const declaredLen = Number(resp.headers.get("content-length"));
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await resp.body?.cancel().catch(() => undefined);
+      return { ok: false, reason: "too-large" };
+    }
+
+    if (!resp.body) {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      controller.signal.throwIfAborted();
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, reason: "too-large" };
+      }
+      return { ok: true, mime, bytes: buf };
+    }
+
+    const reader = resp.body.getReader();
+    const cancelReader = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    if (controller.signal.aborted) {
+      cancelReader();
+      reader.releaseLock();
+      controller.signal.throwIfAborted();
+    }
+    controller.signal.addEventListener("abort", cancelReader, { once: true });
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        controller.signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        // Re-check abort immediately after read(): cancelling a reader can resolve { done: true }.
+        controller.signal.throwIfAborted();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, reason: "too-large" };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      controller.signal.removeEventListener("abort", cancelReader);
+      reader.releaseLock();
+    }
+
+    controller.signal.throwIfAborted();
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, mime, bytes: out };
+  } catch (err) {
+    if (resp?.body && !resp.body.locked) {
+      await resp.body.cancel().catch(() => undefined);
+    }
+    if (signal?.aborted) throw err;
+    if (
+      timedOut ||
+      (err instanceof Error &&
+        (err.name === "AbortError" || err.name === "TimeoutError"))
+    ) {
+      return { ok: false, reason: "timeout" };
+    }
+    return { ok: false, reason: "fetch-error" };
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    signal?.removeEventListener("abort", onCallerAbort);
   }
 }
 
@@ -1117,35 +1199,50 @@ export class AssetCollector {
             continue;
           }
           try {
-            const resp = await fetchWithBoundedTimeout(rawSrc, signal);
-            if (!resp.ok) throw new Error("blob-fetch-failed");
-            const bytes = await readResponseBytesBounded(
-              resp,
-              ASSET_LIMITS.maxAssetBytes,
+            const fetched = await fetchResponseBytesBounded(rawSrc, {
               signal,
-            );
-            if (bytes === "too-large") {
-              const msg = "Blob image exceeds maximum per-asset byte limit.";
-              issue("asset-size-limit", msg);
+              maxBytes: ASSET_LIMITS.maxAssetBytes,
+              timeoutMs: ASSET_LIMITS.fetchTimeoutMs,
+              allowedMimes: ALLOWED_IMAGE_MIMES,
+            });
+            if (!fetched.ok) {
+              if (fetched.reason === "too-large") {
+                const msg = "Blob image exceeds maximum per-asset byte limit.";
+                issue("asset-size-limit", msg);
+                failed.set(item.tempId, {
+                  code: "asset-size-limit",
+                  reason: msg,
+                });
+                continue;
+              }
+              if (fetched.reason === "unsupported-mime") {
+                const msg = "Blob image has unsupported MIME type.";
+                issue("asset-unsupported-mime", msg);
+                failed.set(item.tempId, {
+                  code: "asset-unsupported-mime",
+                  reason: msg,
+                });
+                continue;
+              }
+              if (fetched.reason === "timeout") {
+                const msg = "Blob image request timed out.";
+                issue("asset-fetch-timeout", msg);
+                failed.set(item.tempId, {
+                  code: "asset-fetch-timeout",
+                  reason: msg,
+                });
+                continue;
+              }
+              const msg = "Blob image could not be read locally.";
+              issue("asset-inaccessible", msg);
               failed.set(item.tempId, {
-                code: "asset-size-limit",
+                code: "asset-inaccessible",
                 reason: msg,
               });
               continue;
             }
-            mime = (resp.headers.get("content-type") || "")
-              .split(";")[0]!
-              .trim()
-              .toLowerCase();
-            if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-              const msg = "Blob image has unsupported MIME type.";
-              issue("asset-unsupported-mime", msg);
-              failed.set(item.tempId, {
-                code: "asset-unsupported-mime",
-                reason: msg,
-              });
-              continue;
-            }
+            const { bytes } = fetched;
+            mime = fetched.mime;
             if (mime === "image/svg+xml") {
               const svgText = new TextDecoder().decode(bytes);
               const doc = new DOMParser().parseFromString(
@@ -1193,7 +1290,8 @@ export class AssetCollector {
               blob = new Blob([new Uint8Array(bytes)], { type: mime });
             }
             provenanceNote ??= "blob-url";
-          } catch {
+          } catch (err) {
+            if (signal?.aborted) throw err;
             const msg = "Blob image could not be read locally.";
             issue("asset-inaccessible", msg);
             failed.set(item.tempId, {
@@ -1225,47 +1323,60 @@ export class AssetCollector {
             continue;
           }
           try {
-            const resp = await fetchWithBoundedTimeout(resolved.href, signal);
-            if (resp.status === 401 || resp.status === 403) {
-              await resp.body?.cancel().catch(() => undefined);
-              const msg =
-                "Same-origin image requires authentication unavailable under current privacy policy.";
-              issue("asset-auth-unavailable", msg);
-              failed.set(item.tempId, {
-                code: "asset-auth-unavailable",
-                reason: msg,
-              });
-              continue;
-            }
-            if (!resp.ok) throw new Error("http-status");
-            mime = (resp.headers.get("content-type") || "")
-              .split(";")[0]!
-              .trim()
-              .toLowerCase();
-            if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-              await resp.body?.cancel().catch(() => undefined);
-              const msg = "Image response has unsupported MIME type.";
-              issue("asset-unsupported-mime", msg);
-              failed.set(item.tempId, {
-                code: "asset-unsupported-mime",
-                reason: msg,
-              });
-              continue;
-            }
-            const bytes = await readResponseBytesBounded(
-              resp,
-              ASSET_LIMITS.maxAssetBytes,
+            const fetched = await fetchResponseBytesBounded(resolved.href, {
               signal,
-            );
-            if (bytes === "too-large") {
-              const msg = "Image exceeds maximum per-asset byte limit.";
-              issue("asset-size-limit", msg);
+              maxBytes: ASSET_LIMITS.maxAssetBytes,
+              timeoutMs: ASSET_LIMITS.fetchTimeoutMs,
+              allowedMimes: ALLOWED_IMAGE_MIMES,
+            });
+            if (!fetched.ok) {
+              if (fetched.reason === "auth") {
+                const msg =
+                  "Same-origin image requires authentication unavailable under current privacy policy.";
+                issue("asset-auth-unavailable", msg);
+                failed.set(item.tempId, {
+                  code: "asset-auth-unavailable",
+                  reason: msg,
+                });
+                continue;
+              }
+              if (fetched.reason === "unsupported-mime") {
+                const msg = "Image response has unsupported MIME type.";
+                issue("asset-unsupported-mime", msg);
+                failed.set(item.tempId, {
+                  code: "asset-unsupported-mime",
+                  reason: msg,
+                });
+                continue;
+              }
+              if (fetched.reason === "too-large") {
+                const msg = "Image exceeds maximum per-asset byte limit.";
+                issue("asset-size-limit", msg);
+                failed.set(item.tempId, {
+                  code: "asset-size-limit",
+                  reason: msg,
+                });
+                continue;
+              }
+              if (fetched.reason === "timeout") {
+                const msg = "Same-origin image request timed out.";
+                issue("asset-fetch-timeout", msg);
+                failed.set(item.tempId, {
+                  code: "asset-fetch-timeout",
+                  reason: msg,
+                });
+                continue;
+              }
+              const msg = "Same-origin image could not be retrieved safely.";
+              issue("asset-inaccessible", msg);
               failed.set(item.tempId, {
-                code: "asset-size-limit",
+                code: "asset-inaccessible",
                 reason: msg,
               });
               continue;
             }
+            const { bytes } = fetched;
+            mime = fetched.mime;
             if (mime === "image/svg+xml") {
               const svgText = new TextDecoder().decode(bytes);
               const doc = new DOMParser().parseFromString(
@@ -1314,7 +1425,9 @@ export class AssetCollector {
             }
           } catch (err) {
             if (signal?.aborted) throw err;
-            const isTimeout = err instanceof Error && err.name === "AbortError";
+            const isTimeout =
+              err instanceof Error &&
+              (err.name === "AbortError" || err.name === "TimeoutError");
             const code = isTimeout
               ? "asset-fetch-timeout"
               : "asset-inaccessible";

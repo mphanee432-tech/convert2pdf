@@ -640,3 +640,116 @@ test("M4-01D (D-R01–D-R12/D-R17/D-R18): captures button/role-button/picture/sr
   expect(pdfImageCount).toBeGreaterThanOrEqual(1);
   await printPage.close();
 });
+
+test("IMG-12B (B-R04/B-R05/B-R06/B-R11/B-R12/B-R16): cancels stalled image body reads promptly, rejects partial/truncated streams, and recovers on fresh capture", async ({
+  page,
+  context,
+}) => {
+  const validPng = chartPng;
+  const bodyHtml = `
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="assistant" data-message-id="b-m1">
+        <p><img id="img-stalled" src="/img-stalled.png" alt="Stalled body image" width="2" height="2" /></p>
+        <p><img id="img-error" src="/img-error.png" alt="Errored partial image" width="2" height="2" /></p>
+        <p><img id="img-good" src="/media/same-origin.png" alt="Healthy same-origin image" width="2" height="2" /></p>
+        <p><img id="img-xorigin" src="https://cdn.example.invalid/ext.png" alt="Cross-origin image" width="2" height="2" /></p>
+      </div>
+    </article>
+  `;
+
+  const crossOriginHits = [];
+  await context.route("https://cdn.example.invalid/**", (route) => {
+    crossOriginHits.push(route.request().url());
+    return route.abort();
+  });
+  await mountFixture(page, bodyHtml);
+
+  const result = await page.evaluate(async (pngB64) => {
+    const pngBytes = Uint8Array.from(atob(pngB64), (c) => c.charCodeAt(0));
+    const pngHeader = pngBytes.slice(0, 8);
+    const origFetch = window.fetch.bind(window);
+    let streamCancelledCount = 0;
+
+    window.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/img-stalled.png")) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(pngHeader);
+          },
+          cancel() {
+            streamCancelledCount++;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+      if (url.endsWith("/img-error.png")) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(pngHeader);
+            setTimeout(
+              () => controller.error(new TypeError("network-cut")),
+              20,
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+      return origFetch(input, init);
+    };
+
+    const mod = await import("https://chatgpt.com/bundle/semantic.js");
+
+    // Scenario A: B-R04 & B-R05 cancel mid-stream during pending reader.read() on stalled image
+    const ac = new AbortController();
+    setTimeout(
+      () => ac.abort(new DOMException("User cancelled", "AbortError")),
+      120,
+    );
+    const t0 = performance.now();
+    const cancelOutcome = await Promise.race([
+      mod
+        .captureChatGPTDocumentWithAssets(document, { signal: ac.signal })
+        .then((out) => ({
+          settled: "resolved",
+          assets: out.snapshot?.assets.length ?? -1,
+        }))
+        .catch((err) => ({ settled: "rejected", name: err?.name ?? "Error" })),
+      new Promise((res) =>
+        setTimeout(() => res({ settled: "hung-past-1200ms" }), 1200),
+      ),
+    ]);
+    const cancelElapsedMs = Math.round(performance.now() - t0);
+
+    // Scenario B: B-R06 partial valid PNG header then stream error + B-R12 cross-origin + B-R16 fresh capture
+    document.getElementById("img-stalled")?.remove();
+    const freshOut = await mod.captureChatGPTDocumentWithAssets(document);
+
+    window.fetch = origFetch;
+    return {
+      cancelOutcome,
+      cancelElapsedMs,
+      streamCancelledCount,
+      freshAssetCount: freshOut.snapshot?.assets.length ?? 0,
+      freshAssetBytes: freshOut.snapshot?.assets[0]?.bytes ?? 0,
+      freshDiagCodes: (freshOut.snapshot?.diagnostics ?? []).map((d) => d.code),
+      freshBlobCount: freshOut.blobs.size,
+    };
+  }, validPng.toString("base64"));
+
+  expect(crossOriginHits).toEqual([]);
+  expect(result.cancelOutcome.settled).toBe("rejected");
+  expect(result.cancelElapsedMs).toBeLessThan(1000);
+  expect(result.streamCancelledCount).toBeGreaterThanOrEqual(1);
+  expect(result.freshAssetCount).toBe(1);
+  expect(result.freshBlobCount).toBe(1);
+  expect(result.freshAssetBytes).toBe(validPng.byteLength);
+  expect(result.freshDiagCodes).toContain("asset-inaccessible");
+  expect(result.freshDiagCodes).toContain("asset-cross-origin-inaccessible");
+});

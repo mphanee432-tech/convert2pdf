@@ -2162,3 +2162,141 @@ test("M4-01E E2E: captures live-like virtualized generated-image turn with h4[da
     )
     .toContain("missing stable source identities");
 });
+
+test("IMG-12B E2E (B-R14/B-R15/B-R16): cancelling during stalled image retrieval leaves no persisted assets and a fresh capture exports Markdown ZIP and PDF Preview", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const html = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>IMG-12B E2E Cancel Recovery</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="assistant" data-message-id="img12b-a1">
+        <p>Cancel and recovery image check.</p>
+        <img src="/img12b-asset.png" alt="IMG-12B verified raster" width="64" height="64" />
+      </div>
+    </article>
+  </div></main></body></html>`;
+
+  let delayImage = true;
+  let imageFetchStarted = false;
+  let releaseDelayedImage = () => {};
+
+  await context.route("https://chatgpt.com/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/img-12b-e2e") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: html,
+      });
+    }
+    if (url.pathname === "/img12b-asset.png") {
+      if (delayImage) {
+        // First request (initial page <img> load) returns PNG immediately so DOM is settled;
+        // subsequent capture fetch() stalls until released after cancellation.
+        if (!imageFetchStarted) {
+          imageFetchStarted = true;
+          return route.fulfill({
+            status: 200,
+            contentType: "image/png",
+            body: LARGE_PNG,
+          });
+        }
+        await new Promise((resolve) => {
+          releaseDelayedImage = resolve;
+          setTimeout(resolve, 6_000);
+        });
+        return route.abort("failed");
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: LARGE_PNG,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  await page.goto("https://chatgpt.com/c/img-12b-e2e");
+  const helper = await createPopupHelper(context, page, profile);
+
+  // 1. Start capture while image fetch is stalled, then cancel promptly (B-R14)
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 15_000 },
+    )
+    .toMatch(/cancel|idle/iu);
+  releaseDelayedImage();
+  expect(helper.completed.length).toBe(0);
+
+  // 2. Fresh capture with healthy image succeeds into Markdown ZIP + PDF Preview (B-R15/B-R16)
+  delayImage = false;
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+  const zipBytes = new Uint8Array(
+    await readFile(path.join(profile, helper.completed[0])),
+  );
+  const files = unzipSync(zipBytes);
+  const pngName = Object.keys(files).find((k) => k.endsWith(".png"));
+  expect(pngName).toBeTruthy();
+  expect(files[pngName].byteLength).toBe(LARGE_PNG.byteLength);
+
+  const previewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const previewPage = await previewPromise;
+  await previewPage.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  const hasBlobImg = await previewPage.evaluate(() => {
+    const img = document.querySelector("img.pdf-image");
+    return Boolean(
+      img &&
+      img.complete &&
+      img.naturalWidth > 0 &&
+      img.src.startsWith("blob:"),
+    );
+  });
+  expect(hasBlobImg).toBe(true);
+  await previewPage.close();
+});
