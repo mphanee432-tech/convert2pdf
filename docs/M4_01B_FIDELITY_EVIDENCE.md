@@ -1,0 +1,260 @@
+# M4-01B — PDF Source-to-Export Fidelity Evidence Report
+
+Date: 2026-12-07  
+Branch: `feature/m4-pdf-export`  
+Baseline commit: `8fae654c1d42362aee0d508190b1a7ba6931489d` (M4-01A)  
+Task classification: Read-only diagnostic investigation (documentation-only diff; zero production source changes, zero new dependencies, zero manifest/permission changes).
+
+---
+
+## 1. Owner PDF Evidence and Verification Boundaries
+
+Following M4-01A (`8fae654`), the product owner generated an actual **73-page A4 portrait PDF** from the longer *Explain Agentic AI* conversation in Windows Chrome.
+
+**Observed artifact facts (owner review):**
+- A4 portrait output with extractable text on all 73 pages.
+- 52 PDF link annotations.
+- 7 explicit unsupported-content notices (page 7 unsupported assistant message; page 21 SVG unsupported markup; pages 38 & 55 five cross-origin image warnings).
+- 0 detected embedded raster images; page 23 contains a generated-image description without a visible raster image.
+- All 12 designated long-content checkpoints and end-of-content markers present exactly once.
+- Capture coverage declared `incomplete` with `stopReason: unproven-edge`.
+
+**What this does NOT prove (preserved pending):**
+- Same-session repeated PDF export in owner Chrome.
+- Manual `Clear session` invalidation in owner Chrome.
+- Complete source-to-export equivalence (checkpoint presence ≠ proven complete coverage).
+- Full release-level PDF acceptance (`PDF-A10`/`PDF-A12`, `AC-11`, `AC-15`, `AC-19`).
+- M4-01A review qualifications: `R09` cancelled-session live verification gap, `R14` concurrency verification gap, and retry scope broader than confirmed worker-wake errors.
+
+**Local inspection tooling note:** `pdftotext`, `pdfimages`, `pdfinfo`, `pypdf`, `PyPDF2`, `fitz`, `pdfplumber`, and `pdfminer` are not installed on this Windows host. Synthetic PDF verification below uses raw PDF object inspection (`/Type /Page`, `/Type /Font`, `/Subtype /Image`, `/Subtype /Link`, `/MediaBox`) plus Chromium print-media DOM/layout inspection, and does not claim independent full PDF text extraction.
+
+---
+
+## 2. Same-Snapshot Source-to-UDM-to-Export Comparison Matrix (Investigation F)
+
+Executed via an isolated synthetic Chromium diagnostic probe (`Node 26.8.1`, Playwright `1.65.1`, Chromium `159.0.8154.6`, sandbox enabled) running the exact production `captureChatGPTDocumentWithAssets` → `createDocumentReader` → `serializeDocumentToMarkdown` (`local-files`) AND `reconstructDocumentToPrintHtml` (`A4 portrait`, `15 mm`) on **one immutable captured UDM snapshot**, followed by print-media layout inspection and headless `page.pdf()` (`437,046 B`, `5` pages, `22` font objects, `2` embedded raster images, `2` links, MediaBox `[596, 843]` pt, `0 px` horizontal overflow).
+
+| Content ID | Expected source | Captured representation | UDM node / asset | Markdown result | PDF HTML result | Actual PDF / Print-media result | Earliest divergence | Status |
+|---|---|---|---|---|---|---|---|---|
+| `F-01` Ordered turns & checkpoints | 5 turns (1 User, 4 Assistant); `[CHK-01]` & `[CHK-02]` once each | 5 turns in exact order | 5 `conversation-message` blocks | `[CHK-01]`=1, `[CHK-02]`=1, exact order | `[CHK-01]`=1, `[CHK-02]`=1, exact order | 5-page A4 PDF, `0 px` overflow | None | **Exact preservation** |
+| `F-02` Python code (`<pre><code><span>`) | 276 chars, 9 lines, 4-space/tab indents, blank line, trailing spaces, `తెలుగు`, `π`, 105-char line | `pre` → `codeText()` | `code` (`lang="python"`, 276 chars, exact match) | Exact fenced Python block | `<pre class="pdf-code" data-language="python">` exact match | `white-space: pre-wrap`, exact `textContent` | None | **Exact preservation** |
+| `F-03` Python code (`<pre><div><code>`) | Same 276-char Python inside ChatGPT card `<div>` wrapper under `<pre>` | `codeText()` rejects `<div>` inside `<pre>` | `code` with `value: ""` (0 chars), `lang: undefined`, `unsupported-content` diag | Empty fenced block ` ```\n``` ` | `<pre class="pdf-code"><code></code></pre>` | Empty code box | **Extraction (`semantic.ts:350`)** | **Confirmed corruption** |
+| `F-04` Python code (CodeMirror `<div class="cm-line">`, no `<pre>`) | Same 276-char Python in 9 line `<div>`s | `body()` unwraps `<div>` into 9 paragraphs | 9 `paragraph` blocks | 9 paragraphs (indentation altered/code-indented) | 9 `<p class="pdf-paragraph">` (HTML collapses leading spaces) | Rendered as unindented ordinary paragraphs | **Extraction (`semantic.ts:612`)** | **Confirmed corruption** |
+| `F-05` Python code (`<div><code>`, no `<pre>`) | Same 276-char Python inside `<code>` outside `<pre>` | `inline()` maps `<code>` to `inline-code` | `paragraph` → `inline-code` | Inline backtick span inside paragraph | `<p><code class="pdf-inline-code">` | Rendered inline inside paragraph | **Extraction (`semantic.ts:445`)** | **Confirmed corruption** |
+| `F-06` Control JS (`<pre><code>`) | 64 chars, 6 lines | `pre` → `codeText()` | `code` (`lang="javascript"`, 64 chars, exact match) | Exact fenced JS block | Exact `<pre class="pdf-code">` | Exact `pre-wrap` code block | None | **Exact preservation** |
+| `F-07` Same-origin PNG + `blob:` PNG + `data:` PNG | 3 identical `320×240` PNGs (`1,500 B`) | `AssetCollector` fetches/decodes & deduplicates by SHA-256 | 1 `asset-1` (`image/png`, `320×240`, `1,500 B`), 3 refs | 1 deduplicated PNG file, 3 refs | 3 `<img src="blob:..." width="320" height="240">` | Loaded `320×240`; embedded in PDF (`imageCount` includes PNG) | None | **Exact preservation** |
+| `F-08` Same-origin `<canvas>` | `120×60` painted canvas | `canvas.toBlob("image/png")` | `asset-2` (`canvas-snapshot`, `120×60`, `354 B`) | Exported PNG + ref | `<img width="120" height="60">` | Loaded `120×60`; embedded in PDF (`imageCount: 2` total) | None | **Exact preservation** |
+| `F-09` Cross-origin raster PNG | `https://oaidalleapiprodscus.../gen.png` (`alt="Generated cross-origin image"`) | Blocked by `resolved.origin !== sourceOrigin` | `unsupported` block + `Alt:` inert text + `asset-cross-origin-inaccessible` | Placeholder + `Alt:` text | `.pdf-placeholder` + `Alt:` text | Placeholder rendered; 0 cross-origin fetch | Security policy (`assets.ts:969`) | **Explicitly diagnosed fallback** (`IMG-12`) |
+| `F-10` 404 PNG & `image/gif` | `/missing.png` (404), `/anim.gif` (`image/gif`) | Rejected by `AssetCollector` | `unsupported` + `asset-inaccessible` / `asset-unsupported-mime` + `Alt:` | Placeholders + `Alt:` | `.pdf-placeholder` + `Alt:` | Placeholders rendered | Expected validation (`assets.ts:981-994`) | **Explicitly diagnosed fallback** |
+| `F-11` Inline SVG with `<style>` / `<foreignObject>` | 2 SVGs with unsupported tags | Rejected by `sanitizeSvgTree()` | `unsupported` + `asset-svg-unsupported-feature` + `Alt:` | Placeholders + `Alt:` | `.pdf-placeholder` + `Alt:` | Placeholders rendered | Security policy (`assets.ts:42`) | **Explicitly diagnosed fallback** |
+| `F-12` Dark-theme SVG (`fill="#e5e7eb"`) | Light text on dark background (`400×120`) | Serialized verbatim as standalone SVG blob | `asset-3` (`image/svg+xml`, `400×120`, `356 B`) | Local SVG asset | `<img src="blob:..." width="400" height="120">` on `#ffffff` | Contrast `#e5e7eb` on `#ffffff` = `1.24:1` (barely visible) | **Extraction + PDF HTML (`assets.ts:466`, `reconstruct.ts:624`)** | **Meaning preserved with presentation degradation** |
+| `F-13` `var(--text-primary)` / `currentColor` SVG | Styled via CSS custom property & inherited color (`400×120`) | Serialized verbatim without computed style resolution | `asset-4` (`image/svg+xml`, `400×120`, `485 B`) | Local SVG asset | `<img src="blob:...">` (CSS-isolated; `var()` unresolved) | `var()` fails to resolve inside `<img>` | **Extraction + PDF HTML (`assets.ts:466`, `reconstruct.ts:624`)** | **Confirmed corruption (visual)** |
+| `F-14` Wide SVG (`viewBox="0 0 1400 320"`, no `width`/`height`) | `12 px` labels in `1400`-wide diagram | `readDimensions()` returns `{}` | `asset-5` (`image/svg+xml`, no `width`/`height`, `859 B`) | Local SVG asset | `<img class="pdf-image">` (no `width`/`height`) | `naturalWidth: 300×69`; on A4 (`680 px` width) `12 px` text shrinks to `~5.8 px` (`0.486×`) | **Extraction + PDF CSS (`assets.ts:654`, `reconstruct.ts:486`)** | **Meaning preserved with presentation degradation** |
+| `F-15` Interactive widgets (`input`, `select`, `form`, table inputs) | Checkboxes, radio, `<select>Beta</select>`, number `42`, range `75`, `<form>` with `Cost: $0.05`, table result `PASS` | `direct()` skips all `controls` (`input/select/form/button`) | Checked/selected/value states dropped; entire `<form>` dropped; table Status & Result cells empty (`""`) | States, `Beta`, `42`, `75`, `$0.05`, `PASS` missing | Empty table cells; missing states & `<form>` | Empty table cells (`Unit\t\t`); missing states | **Extraction (`static.ts:101`, `semantic.ts:225`)** | **Confirmed omission** |
+| `F-16` KPI cards (`div.kpi-grid`) & `<progress>` | Grid of 2 KPI cards (`42 ms`, `98.4%`); `<progress value="70">70%</progress>` | `body()` flattens `div`; `<progress>` emits fallback text + warning | Sequential `paragraph` blocks | Text preserved, layout flattened | Sequential `<p>` blocks | Data preserved; visual card grid lost | **Extraction (`semantic.ts:612`)** | **Meaning preserved with presentation changes** |
+| `F-17` KaTeX inline (`E=mc^2`) & display (`\int_0^1 ...`) | KaTeX `.katex-mathml` with `<semantics>...<annotation encoding="application/x-tex">` | `readMath()` captures both `originalLatex` & `derivedMathml` | `inline-math` & `equation` (`sourceKind: "latex"`, exact LaTeX, `derivedMathml` includes `<annotation>`) | Exact `$E = mc^2$` and `$$...$$` | `sanitizePresentationMathML()` rejects `<annotation>` → `pdf-latex-fallback` | Raw LaTeX text rendered in monospace fallback box | **PDF Reconstruction (`reconstruct.ts:70-98`)** | **Explicitly diagnosed fallback** |
+| `F-18` Native MathML (`\frac{a}{b}`) & MathJax assistive (`x+y`) | `<math>` without `<annotation>` | `readMath()` captures `originalMathml` / `derivedMathml` | `equation` (`mathml`) & `inline-math` (`unavailable` + `derivedMathml`) | MathML fallback / inert | `data-math-kind="mathml"` & `"derived-mathml"` (native MathML) | Native Chromium MathML rendered | None | **Exact preservation** |
+| `F-19` Multilingual + Unicode (`te/hi/ta/ar/ja/zh/ko`, `e\u0301`, `👨‍👩‍👧‍👦`, `∀x∈ℝ`) | Exact Unicode code points + `lang`/`dir` | `attributes()` preserves `lang`/`dir`; text exact | Exact code points + `lang`/`dir` | Exact code points (`markdown-language/direction-omitted` warnings) | Exact code points + `lang="te"`, `dir="rtl"` | Rendered in print media (`22` fonts); visual shaping unverified on PDF bitmap | None (code points) | **Exact preservation** (visual shaping unverified) |
+| `F-20` Table (`<thead>` + wide token) | `<thead>` + 2 `<tbody>` rows + long unbroken token | `table()` captures `header: true` on row 0 cells | `table` block | GFM table | `<table><tbody><tr><th>...` (**no `<thead>`**) | `hasThead: false`, `overflowPx: 0` (token wrapped); headers will not repeat across pages | **PDF Reconstruction (`reconstruct.ts:826`)** | **Meaning preserved with presentation degradation** |
+| `F-21` Links & citations | `https://example.org/docs`, `[1]` → `https://example.org/cite` | `inline()` validates `http(s)` | `link` & `citation` | Exact Markdown links | `<a href="...">` | `pdfInspect.linkCount: 2` | None | **Exact preservation** |
+
+---
+
+## 3. Detailed Defect Registry (`DEF-01`–`DEF-07`)
+
+### DEF-01 — Raw LaTeX rendered instead of typeset mathematics in PDF
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-01` |
+| **Symptom** | PDF pages 10–13, 24, 27, 29, 66 display raw LaTeX (`\frac`, `\int`, matrices, aligned equations) in fallback styling instead of typeset mathematics. |
+| **Requirement** | `MAT-001–011`, `MAT-013–014`, `EXP-001`, `AC-07`, `AC-11`, `G06`, `G07` |
+| **User impact** | High readability degradation for math-heavy conversations; original source is preserved without corruption, so meaning is recoverable but poorly legible. |
+| **Reproduction** | Capture any ChatGPT `.katex` / `.katex-display` equation containing `<math><semantics><mrow>...</mrow><annotation encoding="application/x-tex">...</annotation></semantics></math>` and reconstruct via `reconstructDocumentToPrintHtml()`. |
+| **Evidence** | Synthetic probe `F-17` vs `F-18`: `readMath()` preserved exact `originalLatex` and `derivedMathml` (0 duplication, 0 loss). Native MathML (`a/b`) and MathJax assistive MathML (`x+y`) rendered natively (`pdf-math-native`), whereas **100% of KaTeX equations** fell back to `data-math-kind="latex-fallback"` with `pdf-latex-fallback` diagnostic. |
+| **Earliest failing stage** | PDF Reconstruction (`reconstruct.ts`). |
+| **Root cause** | **Confirmed (two-part):** (1) M4-01 intentionally deferred offline KaTeX/MathJax typesetting to M4-02; (2) `SAFE_MATHML_TAGS` in `reconstruct.ts:70-98` omits `annotation`, whereas `math.ts:6-10` includes `annotation` in `derivedMathml`. Thus `sanitizePresentationMathML()` returns `null` for every KaTeX equation, bypassing Chromium's native MathML fallback even for equations Chromium can natively typeset. |
+| **Code location** | [src/exporters/pdf/reconstruct.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L70-L98), [reconstruct.ts:648-661](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L648-L661), [src/adapters/chatgpt/math.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/math.ts#L6-L10) |
+| **Existing coverage** | `tests/unit/pdf-reconstructor.test.ts`, `tests/integration/pdf-export.spec.js`, `tests/unit/math-corpus.test.ts` (none tested KaTeX `<semantics><annotation>` through `sanitizePresentationMathML`). |
+| **Proposed correction** | Strip `<annotation>` subtrees safely inside `sanitizePresentationMathML()` (low-risk immediate native MathML win) AND proceed with M4-02 offline KaTeX/MathJax rendering for full typography (aligned, matrices, macros). |
+| **Complexity** | Low (strip `<annotation>` for native MathML) / Medium (M4-02 offline KaTeX bundle). |
+| **Risks** | Must never allow untrusted HTML/scripts inside `<annotation-xml>` or `<annotation>`; keep strict presentation-MathML allowlist. |
+| **Confidence** | **High** (directly reproduced on production code). |
+
+### DEF-02 — Python indentation loss and paragraph conversion
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-02` |
+| **Symptom** | PDF pages 13–14, 24, 26, 61–62 showed certain Python examples losing indentation and rendering as ordinary paragraphs, while JS/JSON/HTML/SQL retained indentation. |
+| **Requirement** | `CNT-001`, `CNT-005`, `CNT-006`, `GPT-005`, `AC-04`, `G06` |
+| **User impact** | **Critical correctness corruption** — Python semantics depend directly on leading whitespace; broken indentation renders code unrunnable and misleading. |
+| **Reproduction** | Run `captureChatGPTDocumentWithAssets()` on fixtures `A1`–`A5` (`<pre><code><span>`, `<pre><div><code>`, CodeMirror `<div class="cm-content"><div class="cm-line">`, `<div><code>`, and control JS `<pre><code>`). |
+| **Evidence** | `A1` (`<pre><code><span>`) and `A5` (JS): `276/276` and `64/64` exact match. `A2` (`<pre><div><code>`): **0 chars** (`""`) + `"Structured content inside code was omitted."`. `A3` (`<div class="cm-line">` without `<pre>`): flattened into **9 `<p class="pdf-paragraph">` blocks** where HTML collapses leading whitespace. `A4` (`<div><code>` without `<pre>`): misclassified as `inline-code` inside `<p>`. |
+| **Earliest failing stage** | Adapter / Extraction (`semantic.ts`). |
+| **Root cause** | **Confirmed in adapter for 3 DOM variants; live ChatGPT DOM variant for pages 13–14/24/26/61–62 unresolved until owner local DOM check.** Specifically: (1) `codeText()` (`semantic.ts:350-367`) rejects `<div>` inside `<pre>`; (2) `body()` (`semantic.ts:612`) flattens non-`<pre>` CodeMirror/editor `<div>` lines into ordinary paragraphs; (3) `inline()` (`semantic.ts:445`) treats standalone `<code>` outside `<pre>` as inline code. |
+| **Code location** | [src/adapters/chatgpt/semantic.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts#L350-L367), [semantic.ts:445-461](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts#L445-L461), [semantic.ts:606-615](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts#L606-L615), [semantic.ts:802-833](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts#L802-L833) |
+| **Existing coverage** | `tests/integration/chatgpt-semantic.spec.js` (covers `<pre><code><span>` only; does not cover `<pre><div><code>` or CodeMirror `.cm-content`/`.cm-line`). |
+| **Proposed correction** | Support bounded `<pre>` wrapping benign container `<div>`s (excluding copy-toolbar/language header chrome) and recognize explicit code-editor containers (e.g., CodeMirror `.cm-content` / `[data-testid*="code"]` / `pre`-styled monospace blocks) as UDM `code` blocks preserving exact line breaks and whitespace. |
+| **Complexity** | Medium (must avoid false-positive code classification on normal prose `<div>`s and preserve copy-button exclusion). |
+| **Risks** | Misclassifying prose `<div>`s as code or accidentally capturing code-header UI chrome (`Copy code`, language badge) inside code text. |
+| **Confidence** | **High** for confirmed adapter defects `A2`/`A3`/`A4`; **Unresolved** which exact DOM variant ChatGPT emitted on those specific live pages without local DOM inspection. |
+
+### DEF-03 — SVG diagram label readability (contrast, CSS vars, scaling)
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-03` |
+| **Symptom** | PDF pages 1, 3, 32, 43, 59, 68 show visible SVG shapes with very small or barely visible labels. |
+| **Requirement** | `CNT-013`, `CNT-014`, `IMG-02`, `IMG-06`, `EXP-001`, `AC-06`, `AC-11`, `G06` |
+| **User impact** | Diagrams become unreadable or partially invisible in printed light-theme PDFs. |
+| **Reproduction** | Capture inline SVGs `C1` (dark-theme `#e5e7eb` fill), `C2` (`var(--text-primary)` / `currentColor`), and `C3` (`viewBox="0 0 1400 320"` without explicit `width`/`height`, `font-size="12"`), reconstruct to PDF HTML, and inspect in Chromium print media. |
+| **Evidence** | (1) `asset-3` (`#e5e7eb` text) rendered via `<img src="blob:...">` on `#ffffff` → `1.24:1` contrast (barely visible); (2) `asset-4` kept raw `var(--text-primary)` and `currentColor` which cannot resolve inside CSS-isolated `<img>`; (3) `asset-5` had no UDM `width`/`height` (`readDimensions()` ignored `viewBox`), `naturalWidth: 300×69`, and scales `12 px` labels by `680 / 1400 = 0.486×` (`~5.8 px` / `4.4 pt`) on A4 portrait. |
+| **Earliest failing stage** | Extraction (`assets.ts`) + PDF Reconstruction (`reconstruct.ts`). |
+| **Root cause** | **Confirmed:** `sanitizeSvgTree()` (`assets.ts:466`) serializes raw XML without resolving computed `color`/`fill`/`stroke` or CSS variables; `readDimensions()` (`assets.ts:654`) does not derive dimensions from `viewBox`; and `reconstruct.ts:624` embeds SVGs via CSS-isolated `<img src="blob:...">` on a white background with `max-width: 100%`. |
+| **Code location** | [src/adapters/chatgpt/assets.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts#L466), [assets.ts:654-667](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts#L654-L667), [src/exporters/pdf/reconstruct.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L486-L491), [reconstruct.ts:620-625](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L620-L625) |
+| **Existing coverage** | `tests/integration/chatgpt-assets.spec.js` (verifies XML validity & security sanitization, not visual contrast/scaling). |
+| **Proposed correction** | During safe SVG capture, resolve computed `fill`/`stroke`/`color` for `currentColor` and `var(...)` into explicit safe hex/rgb attributes, derive fallback `width`/`height` from `viewBox`, and optionally apply light-background contrast normalization for light-theme print export (preserving full SVG sanitization). |
+| **Complexity** | Medium (must keep SVG sanitizer strict and avoid mutating live DOM). |
+| **Risks** | Over-normalizing intentionally colored fills or accidentally weakening SVG attribute sanitization. |
+| **Confidence** | **High** (confirmed on production code; live SVG CSS/fill values on pages 1/3/32/43/59/68 can be confirmed via local inspection). |
+
+### DEF-04 — Raster image & SVG omissions (pages 7, 21, 23, 38, 55)
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-04` (overlaps `IMG-12`, `OBS-01`, `OBS-02`) |
+| **Symptom** | 0 embedded raster images in 73-page PDF; 5 cross-origin image warnings (pages 38, 55); 1 unsupported SVG omission (page 21); 1 unsupported assistant message (page 7); page 23 generated-image description without raster image. |
+| **Requirement** | `CNT-013–017`, `IMG-01`, `IMG-02`, `IMG-12`, `GPT-008`, `AC-06`, `AC-09`, `G03`, `G04` |
+| **User impact** | External/CDN-hosted images (including ChatGPT generated images hosted on cross-origin CDNs) and `<style>`/`<foreignObject>` SVGs are omitted with placeholders. |
+| **Reproduction** | Run `captureChatGPTDocumentWithAssets()` on `B1`–`B10` (same-origin PNG, `blob:`, `data:`, `<canvas>`, cross-origin PNG, 404, GIF, safe SVG, `<style>` SVG, `<foreignObject>` SVG). |
+| **Evidence** | Same-origin PNG, `blob:` PNG, `data:` PNG, and `<canvas>` all captured, deduplicated (`asset-1`, `asset-2`), rendered in PDF HTML, and embedded into the generated PDF (`pdfInspect.imageCount: 2`). Cross-origin PNG rejected with `asset-cross-origin-inaccessible` (`Alt:` preserved); `<style>`/`<foreignObject>` SVGs rejected with `asset-svg-unsupported-feature` (`Alt:` preserved). |
+| **Earliest failing stage** | Security/origin boundary in `AssetCollector` (`assets.ts:969`, `assets.ts:42`) — **expected behavior under current least-privilege V1 policy**, not a broken same-origin pipeline. |
+| **Root cause** | **Confirmed (security-driven expected omission) for cross-origin rasters (`IMG-12`) & unsupported SVG tags; Unresolved live for page 7 (`OBS-01`) & page 23 (`OBS-02`).** ChatGPT serves generated images from cross-origin CDNs (`oaidalleapiprodscus.blob.core.windows.net`, `files.oaiusercontent.com`, etc.), which `assets.ts:969` intentionally blocks without narrow optional origin permission (`IMG-12`). |
+| **Code location** | [src/adapters/chatgpt/assets.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts#L42), [assets.ts:969-978](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/assets.ts#L969-L978) |
+| **Existing coverage** | `tests/integration/chatgpt-assets.spec.js`, `tests/e2e/chatgpt-markdown.spec.js` (`M2-08D-OMISSION-FIX E2E`). |
+| **Proposed correction** | Do **not** weaken CORS/SVG safety. Address cross-origin images only under a future owner-approved `IMG-12` task using narrow, user-explained optional host permissions (with denial fallback). Keep `OBS-01`/`OBS-02` open pending local DOM check. |
+| **Complexity** | Medium–High (`IMG-12` optional permission UX + security review; requires owner approval per `AGENTS.md §5`). |
+| **Risks** | Permission scope creep or credential leakage if implemented carelessly; must preserve `credentials: "omit"` and no blanket host grants. |
+| **Confidence** | **High** for cross-origin & SVG-tag mechanism; **Unresolved** whether page 23 had an accessible same-origin raster image. |
+
+### DEF-05 — Widget accessible state omission & visual flattening
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-05` |
+| **Symptom** | PDF pages 10, 27, 35–36, 41–42, 57, 66, 70–72 show empty result columns, missing checkbox indicators, lost selected states, flattened dashboard cards, and calculators losing structure. |
+| **Requirement** | `CNT-008`, `CNT-017`, `GPT-011`, `AC-06`, `G01`, `G06` |
+| **User impact** | Accessible static values inside form controls/tables are omitted, leaving empty cells and missing selections. |
+| **Reproduction** | Run `captureChatGPTDocumentWithAssets()` on `D1`–`D8` (checkboxes, radio, `<select>`, number/range inputs, `<progress>`, `<form>` calculator, KPI card grid, table with `<input>` cells). |
+| **Evidence** | `direct()` skipped all `input`, `select`, `form`, and non-copy `button` elements: checked/unchecked states omitted; `<select>` value `"Beta"` omitted; numeric `42` and range `75` omitted; entire `<form>` (including `<output>Cost: $0.05</output>`) dropped; table row rendered as `"Unit\t\t"` (empty Status and Result cells). KPI card text survived (`42 ms`, `98.4%`) flattened into plain `<p>` blocks. `semantic.ts` never emitted a UDM `widget` block. |
+| **Earliest failing stage** | Adapter / Extraction (`static.ts`, `semantic.ts`). |
+| **Root cause** | **Confirmed:** `static.ts:101-102` classifies `form, button, [role=button], [role=toolbar], input, select, textarea` as omitted controls, and `semantic.ts:225-231` skips them (and entire `<form>` subtrees) without extracting accessible static state (`checked`, `value`, selected option text, `aria-checked`, `aria-valuenow`, `<output>`). |
+| **Code location** | [src/adapters/chatgpt/static.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/static.ts#L101-L102), [src/adapters/chatgpt/semantic.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/semantic.ts#L225-L231), [src/exporters/pdf/reconstruct.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L838-L849) |
+| **Existing coverage** | `tests/integration/chatgpt-static.spec.js` (`M2-R03` verifies controls emit diagnostics without interaction; no accessible-state extraction tests). |
+| **Proposed correction** | Extract read-only accessible state from inert form controls (e.g., `[x]`/`[ ]` for checked/unchecked checkboxes & radios, selected `<option>` label, `value` for non-password inputs, `value`/`max` for `<progress>`/`<meter>`, and traverse `<form>` children without submitting) into UDM `widget` or explicit static inline/block fallbacks with diagnostics, while keeping `input[type="password"]` and turn/copy UI controls excluded. |
+| **Complexity** | Medium (must strictly exclude `password` inputs and ChatGPT UI chrome, never interact with controls). |
+| **Risks** | Accidentally capturing non-content UI controls or sensitive input fields if selectors are too broad. |
+| **Confidence** | **High** (directly reproduced on production code). |
+
+### DEF-06 — Chrome print headers/footers with internal extension URL & table header repetition
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-06` |
+| **Symptom** | Printed PDF contains Chrome-generated headers/footers (date, title, page numbers, and `chrome-extension://<id>/print-preview.html?sessionId=...&documentId=...&jobId=...`); multi-page tables do not repeat header rows. |
+| **Requirement** | `EXP-001`, `EXP-013`, `FMT-001–011`, `AC-11`, `AC-15`, `G03`, `G07` |
+| **User impact** | Unprofessional footer containing internal extension URL/session IDs unless user manually disables Chrome print headers/footers; multi-page tables lose column context on continuation pages. |
+| **Reproduction** | Inspect `@page` CSS in `reconstruct.ts:322-325`, `print-preview/App.tsx` URL query handling, and `reconstruct.ts:816-827` table HTML (`hasThead: false`). |
+| **Evidence** | `reconstruct.ts:322-325` sets `@page { size: A4; margin: 15mm; }`; Chrome prints browser-controlled margin headers/footers when enabled by user. `reconstruct.ts:826` wraps all rows in `<tbody>` (`hasThead: false` in probe `F-20`), preventing CSS/Chrome table header repetition across page breaks. |
+| **Earliest failing stage** | Native Chrome print settings (headers/footers) + Preview URL hygiene (`print-preview/App.tsx`) + PDF Reconstruction (`reconstruct.ts:826`). |
+| **Root cause** | **Confirmed:** (1) MV3 without `debugger` cannot programmatically disable Chrome's native "Headers and footers" print checkbox; (2) `print-preview/App.tsx` leaves `?sessionId=...&documentId=...&jobId=...` in `window.location`; (3) `reconstruct.ts:826` omits `<thead>` for leading header rows. |
+| **Code location** | [src/exporters/pdf/reconstruct.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L322-L325), [reconstruct.ts:816-827](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/exporters/pdf/reconstruct.ts#L816-L827), [entrypoints/print-preview/App.tsx](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/entrypoints/print-preview/App.tsx) |
+| **Existing coverage** | `tests/integration/pdf-export.spec.js` (checks MediaBox and `0 px` overflow; does not check `<thead>` or URL query stripping). |
+| **Proposed correction** | **Current workaround:** uncheck **Headers and footers** under Chrome Print → **More settings**. **Approved-scope improvements:** (1) strip query params via `history.replaceState` after reading session IDs in `print-preview/App.tsx` (note: reload would require re-opening from popup, which is already safe); (2) add explicit toolbar tip in print-preview UI to uncheck Chrome "Headers and footers"; (3) emit `<thead>` for leading all-`th` rows in `reconstruct.ts:826`. |
+| **Complexity** | Low. |
+| **Risks** | `history.replaceState` means pressing browser Refresh on the preview tab will show session-unavailable instead of reloading (acceptable, already guarded); `@page { margin: 0 }` is **not** recommended as a hack because it breaks multi-page top/bottom page margins. |
+| **Confidence** | **High**. |
+
+### DEF-07 — Coverage `incomplete` (`unproven-edge`) & dynamic `loading-timeout`
+| Field | Details |
+|---|---|
+| **Defect ID** | `DEF-07` (overlaps `OBS-01`–`OBS-05`, `M2-BUG-001`/`002`, `unproven-edge`, and Test A `loading-timeout`) |
+| **Symptom** | 73-page export declared `Coverage: incomplete`, `stopReason: unproven-edge`; prior Test A attempt hit `loading-timeout`. |
+| **Requirement** | `CAP-013`, `CAP-014`, `CAP-017`, `AC-02`, `AC-03`, `G05`, `G09` |
+| **User impact** | Users see incomplete coverage notices due to explicit omissions (`DEF-04`) and lack of independent DOM boundary proof (`unproven-edge`), or premature stop on `loading-timeout`. |
+| **Reproduction** | Existing `M2-08D-COV-FIX` / `M2-08D-OMISSION-FIX` / `chatgpt-dynamic.spec.js` tests. |
+| **Evidence** | Consistent across Explain Agentic AI ZIPs `(12)`, `(13)`, and 73-page PDF (`7` explicit omissions force `coverage: incomplete`, and ChatGPT DOM provides no independent message-count oracle → `stopReason: unproven-edge`). |
+| **Earliest failing stage** | Source limitation (`unproven-edge`) + expected omission accounting (`coverage: incomplete`) + unresolved live `loading-timeout` on Test A. |
+| **Root cause** | **Preserved as existing open M2/dynamic defects** (out of scope for redesign in M4-01B). |
+| **Code location** | [src/adapters/chatgpt/dynamic.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/dynamic.ts), [src/adapters/chatgpt/diagnostics.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/diagnostics.ts) |
+| **Existing coverage** | `tests/integration/chatgpt-dynamic.spec.js`, `tests/integration/chatgpt-virtualized-layout.spec.js`. |
+| **Proposed correction** | Keep explicitly open; do not weaken truthfulness or equate checkpoint presence with complete coverage. Investigate Test A `loading-timeout` in a dedicated future task if it recurs. |
+| **Complexity** | High (live dynamic DOM behavior). |
+| **Risks** | Prematurely marking unknown/incomplete captures as complete would violate `G05` and `G09`. |
+| **Confidence** | **High** for `unproven-edge`/omission classification; **Unresolved** for Test A `loading-timeout` live cause. |
+
+---
+
+## 4. Privacy-Safe Owner Local Diagnostic Procedure (For Unresolved Live DOM Details)
+
+To confirm which exact DOM structure ChatGPT used on pages 13–14/24/26/61–62 (`DEF-02`), page 7 (`OBS-01`), page 23 (`OBS-02`), and dark-theme SVGs (`DEF-03`) **without transmitting any private text**:
+
+1. Open the conversation locally in Windows Chrome and open DevTools Console (`F12`).
+2. Run a local structural-only query that prints **only tag/class names, boolean flags, and counts** (zero text content, zero URLs):
+   ```js
+   (() => {
+     const main = document.querySelector("main, [role=main]");
+     if (!main) return { error: "no-main" };
+     const pres = [...main.querySelectorAll("pre")];
+     const preWithDiv = pres.filter((p) => p.querySelector(":scope > div")).length;
+     const cmBlocks = main.querySelectorAll(".cm-content, .cm-editor").length;
+     const looseCode = [...main.querySelectorAll("code")].filter((c) => !c.closest("pre")).length;
+     const imgs = [...main.querySelectorAll("img")].map((i) => ({
+       sameOrigin: i.src.startsWith(location.origin) || i.src.startsWith("data:") || i.src.startsWith("blob:"),
+       complete: i.complete,
+       hasNaturalSize: i.naturalWidth > 0,
+       hasAlt: Boolean(i.alt?.trim()),
+     }));
+     const svgs = [...main.querySelectorAll("svg")].map((s) => ({
+       hasStyle: Boolean(s.querySelector("style")),
+       hasFO: Boolean(s.querySelector("foreignObject")),
+       hasVar: s.outerHTML.includes("var("),
+       hasCurrentColor: s.outerHTML.includes("currentColor"),
+       hasExplicitWidth: Boolean(s.getAttribute("width")),
+       hasViewBox: Boolean(s.getAttribute("viewBox")),
+     }));
+     return {
+       preCount: pres.length,
+       preWithDiv,
+       cmBlocks,
+       looseCode,
+       imgSummary: { total: imgs.length, sameOrigin: imgs.filter((x) => x.sameOrigin).length, crossOrigin: imgs.filter((x) => !x.sameOrigin).length },
+       svgSummary: { total: svgs.length, withStyle: svgs.filter((x) => x.hasStyle).length, withFO: svgs.filter((x) => x.hasFO).length, withVar: svgs.filter((x) => x.hasVar).length, withCurrentColor: svgs.filter((x) => x.hasCurrentColor).length, withoutExplicitWidth: svgs.filter((x) => !x.hasExplicitWidth).length },
+     };
+   })();
+   ```
+3. Share only the returned numeric/boolean summary JSON.
+
+---
+
+## 5. Proposed Corrective Implementation Options (For Owner Selection)
+
+Priority order per M4-01B §17: (1) actual content corruption & omissions (`DEF-02`, `DEF-05`), (2) core PDF math & code fidelity (`DEF-01`, `DEF-02`), (3) accessible visual & widget fidelity (`DEF-03`, `DEF-05`), (4) print presentation (`DEF-06`).
+
+### Option 1 (Recommended): **M4-01C — Targeted Fidelity Hardening (Code, MathML `<annotation>`, SVG Readability, Accessible Widget State, Print Hygiene)** before M4-02
+- **Defects addressed:** `DEF-02` (`<pre><div><code>` + CodeMirror/code-wrapper recognition), `DEF-01` Part 1 (strip `<annotation>` in `sanitizePresentationMathML()` so Chromium renders native MathML for KaTeX immediately), `DEF-03` (resolve computed SVG `currentColor`/`var()`/`viewBox` dims + safe light-print contrast), `DEF-05` (extract read-only accessible state from non-password `input`/`select`/`form`/`progress` into UDM `widget`/static fallbacks), `DEF-06` (`<thead>` repetition + `history.replaceState` URL hygiene + toolbar tip).
+- **Dependencies:** Zero new npm dependencies, zero new permissions, zero UDM/storage schema breaking changes.
+- **User & business value:** Fixes the highest-severity corruption (Python indentation), empty table/widget cells, unreadable SVG labels, and immediately upgrades most KaTeX equations to native MathML without waiting for a third-party math bundle.
+- **Complexity:** Medium (well-isolated edits in `semantic.ts`, `assets.ts`, `reconstruct.ts`, `print-preview/App.tsx`).
+- **Security & privacy impact:** Neutral/positive (keeps all SVG/MathML/CORS allowlists intact; strips internal query IDs from preview URL; excludes `input[type="password"]`).
+- **Regression risks:** Medium on `semantic.ts` (must preserve `M2-08D-OMISSION-FIX` copy-button exclusion and `M2-08D-FIX` visual fingerprinting).
+- **Testing requirements:** Full ADR 043 Integrated Functionality suite (`typecheck`, `lint`, Vitest, build, Chromium integration, full E2E) + new regression fixtures for `A1`–`A5`, `C1`–`C5`, `D1`–`D8`, `E1`–`E4`, and `F-20`.
+- **Advantages / Disadvantages:** Highest fidelity-per-risk ratio and zero new dependencies; complex LaTeX macros not supported by native Chromium MathML still await M4-02.
+
+### Option 2: **Split — M4-01C (Code + Widget + Print Hygiene) → M4-02 (Offline KaTeX Math Rendering + SVG Readability)**
+- **Defects addressed:** First increment fixes `DEF-02`, `DEF-05`, `DEF-06` (zero dependencies); second increment bundles offline KaTeX for `DEF-01` and fixes `DEF-03`.
+- **Dependencies:** M4-02 adds `katex` (MIT, requires license/bundle/font review per `G10`).
+- **Complexity:** Low–Medium (first increment) + Medium–High (second increment).
+- **Advantages / Disadvantages:** Smaller first diff; leaves KaTeX raw-LaTeX fallback and SVG readability unaddressed until M4-02.
+
+### Option 3: **Proceed directly to M4-02 (Offline KaTeX Math Rendering) and defer `DEF-02`/`DEF-03`/`DEF-05`**
+- **Defects addressed:** `DEF-01` only.
+- **Complexity:** Medium–High (dependency + bundled fonts + CSP).
+- **Advantages / Disadvantages:** Matches original M4-02 sequence, but **not recommended** because `DEF-02` (Python indentation corruption) and `DEF-05` (omitted accessible table/widget values) are confirmed upstream data-corruption/omission defects affecting both Markdown and PDF.
+
+**Roadmap note:** Selecting Option 1 or Option 2 adds a focused corrective sub-task (`M4-01C`) inside M4 before `M4-02` without changing V1 milestones, architecture (ADR 035), permissions, or release gates.
