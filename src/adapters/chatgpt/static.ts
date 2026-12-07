@@ -348,6 +348,94 @@ export function observeChatGPT(
       return undefined;
     }
 
+    const ASSISTANT_ID_ATTRS = [
+      "data-message-id",
+      "data-dil-message-id",
+      "data-chatgpt-selection-message-id",
+      "data-dil-source-message-id",
+      "data-chatgpt-search-message-ids",
+    ] as const;
+
+    const INTERFACE_HEADING_LABEL_RE =
+      /^(?:chatgpt(?:\s+said)?|assistant(?:\s+said)?|final\s+response|model(?:\s+said)?)\s*:?$/iu;
+
+    function isVisuallyHiddenSrHeading(element: Element): boolean {
+      if (element.matches(".sr-only, .visually-hidden")) return true;
+      const style = view?.getComputedStyle(element);
+      if (!style) return false;
+      const w = Number.parseFloat(style.width);
+      const h = Number.parseFloat(style.height);
+      const clipped =
+        style.clip === "rect(0px, 0px, 0px, 0px)" ||
+        style.clipPath === "inset(50%)";
+      return (
+        clipped &&
+        style.overflow === "hidden" &&
+        Number.isFinite(w) &&
+        Number.isFinite(h) &&
+        w <= 2 &&
+        h <= 2
+      );
+    }
+
+    function isAssistantInterfaceHeading(
+      element: Element,
+      turn: Element,
+    ): boolean {
+      // 1. Must be an HTML heading element carrying data-final-response (never a div/section/article).
+      if (
+        !element.matches(
+          "h1[data-final-response], h2[data-final-response], h3[data-final-response], h4[data-final-response], h5[data-final-response], h6[data-final-response]",
+        )
+      ) {
+        return false;
+      }
+      // 2. Must not contain authored rich content (links, media, math, code, tables, lists, controls).
+      if (
+        element.querySelector(
+          "a[href], img, picture, canvas, svg, math, .katex, mjx-container, [data-math], code, pre, table, ul, ol, blockquote, input, select, textarea, form",
+        )
+      ) {
+        return false;
+      }
+      // 3. Must have no direct/ancestor message identity of its own.
+      if (resolveAncestorId(element, turn, ASSISTANT_ID_ATTRS)) {
+        return false;
+      }
+      // 4. Positive interface-label or screen-reader-only landmark evidence.
+      const label = (element.textContent ?? "").trim();
+      const isKnownLabel = INTERFACE_HEADING_LABEL_RE.test(label);
+      const isSrLabel =
+        label.length > 0 &&
+        label.length <= 48 &&
+        isVisuallyHiddenSrHeading(element);
+      if (!isKnownLabel && !isSrLabel) {
+        return false;
+      }
+      // 5. Must be followed in the same turn by at least one visible, non-thinking assistant response
+      //    carrying a valid single source identity.
+      const candidates = turn.querySelectorAll(
+        "[data-response-body], [data-dil-response]",
+      );
+      const cap = Math.min(candidates.length, 64);
+      for (let i = 0; i < cap; i++) {
+        const candidate = candidates[i];
+        if (!candidate || element.contains(candidate)) continue;
+        if (candidate.matches(controls) || !visibleInTree(candidate, turn))
+          continue;
+        if (isExcludedThinkingOnlyContainer(candidate)) continue;
+        const follows = Boolean(
+          element.compareDocumentPosition(candidate) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+        if (!follows) continue;
+        if (resolveAncestorId(candidate, turn, ASSISTANT_ID_ATTRS)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function hasVisibleDescendant(root: Element, selector: string): boolean {
       const matches = root.querySelectorAll(selector);
       const cap = Math.min(matches.length, 64);
@@ -507,13 +595,8 @@ export function observeChatGPT(
             )
               return true;
             if (isExcludedThinkingOnlyContainer(node)) return false;
-            const sourceId = resolveAncestorId(node, turn, [
-              "data-message-id",
-              "data-dil-message-id",
-              "data-chatgpt-selection-message-id",
-              "data-dil-source-message-id",
-              "data-chatgpt-search-message-ids",
-            ]);
+            if (isAssistantInterfaceHeading(node, turn)) return false;
+            const sourceId = resolveAncestorId(node, turn, ASSISTANT_ID_ATTRS);
             extracted.push({
               element: node,
               role: "assistant",

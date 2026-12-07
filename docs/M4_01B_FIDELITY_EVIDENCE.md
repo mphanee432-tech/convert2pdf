@@ -331,10 +331,21 @@ Run locally in Chrome DevTools Console on the conversation (prints counts/boolea
 
 ## 8. M4-01E — Live Message Identity Compatibility Investigation (ADR 056)
 
-### Owner failure evidence
+### Owner failure evidence & `E03` live structural confirmation
 - On the short generated-image conversation (*red cube and blue sphere on a white background*), capture persistently stopped before and after refresh with: `Capture stopped: visible messages are missing stable source identities.`
 - Immediate trigger confirmed: `static.ts:540-544` (`missing-identity`) → `dynamic.ts:1717` (`if (!id) throw new CaptureStop("missing-identity")`) → `entrypoints/chatgpt-capture.ts`.
-- **Regression assessment (`E02`):** `git diff --stat bc70dcc..795c03e` confirmed **`static.ts` and `dynamic.ts` had 0 lines changed in M4-01D**. This is a **pre-existing compatibility limitation**, not an M4-01D regression.
+- **Regression assessment (`E02`, qualified):** `git diff --stat bc70dcc..795c03e` confirmed `static.ts` and `dynamic.ts` had 0 lines changed in M4-01D; because unchanged static/dynamic files alone do not conclusively exclude indirect effects from semantic changes, this is classified as a **likely pre-existing message-discovery compatibility limitation**.
+- **Owner `E03` live structural evidence (privacy-safe, zero raw IDs/text/URLs/HTML):** 1 virtualized turn, `streaming: false`, 3 visible candidates:
+  1. User: `div[data-user-message-bubble][data-user-message-has-prompt]` with ancestor `data-content-search-unit-key` (-2) and `data-accepted-prompt-id` / `data-chatgpt-search-message-ids` (-3).
+  2. Suspected interface heading: `h4[data-final-response]` with **0** direct/ancestor/descendant IDs and no image (`data-talvt-turn-state` -3, `data-content-search-turn-key` -5, `data-turn-key` -6, `data-virtualized-turn` -7).
+  3. Actual image response: `div[data-response-body][data-chatgpt-search-message-ids]` with a **single direct** recognized identity, containing an image and `<button>` (same ancestor depths).
+
+### Increment B Implementation & Verification (`157/157` tests)
+- **Root cause:** `static.ts` matched `h4[data-final-response]` as an independent assistant message because `div[data-response-body]` was a following neighbor rather than a descendant of `h4`.
+- **Correction ([src/adapters/chatgpt/static.ts](file:///g:/AI%20Tools%20and%20Resources/Gpt%20To%20PDF/Projects/src/adapters/chatgpt/static.ts)):** Added 5-condition `isAssistantInterfaceHeading(element, turn)` requiring: (1) `h1–h6[data-final-response]`, (2) zero authored rich content, (3) no direct/ancestor message identity of its own, (4) known assistant role label or visually-hidden `.sr-only`/clipped landmark (`<= 48` chars), and (5) a following visible, non-thinking `[data-response-body]`/`[data-dil-response]` in the same turn carrying a valid single source identity. All `missing-identity`, `duplicate-identity`, and ordering guards remain intact.
+- **Before/after synthetic reproduction:** Pre-fix: 3 discovered messages (`prompt-u1`, `null`, `msg-a1`), `missing-identity`, dynamic capture stopped (`0` messages). Post-fix: exact 2 messages (`prompt-u1`, `msg-a1`), `0` `missing-identity`, raster image captured into Markdown ZIP and PDF Preview.
+- **Full ADR 043 gate on Node.js 26.8.1:** `pnpm typecheck` (`0`, `6.17 s`), `pnpm lint` (`0`), **`63/63`** Vitest (`3.17 s`), **`813.37 kB`** build (`manifest.json` `permissions: ["activeTab", "scripting"]` only), **`64/64`** Chromium integration (`0` retries; `M4-01E` verified positive + 6 negative cases), **`30/30`** `pnpm test:e2e` (`5.6 m`, `0` retries; `FreePhysicalMemory_MiB=1198.9 >= 1,024`; `M4-01E E2E` verified live-like generated-image capture → Markdown ZIP + PDF Preview `blob:` image → `Clear session` + genuine `missing-identity` rejection), `git diff --check` (`0`).
+- **Remaining manual verification:** Owner re-test of the red-cube/blue-sphere conversation, ordinary text conversation, *Explain Agentic AI*, and lifecycle checks remain pending.
 
 ### Increment A Findings Matrix (`E01`–`E04`, Synthetic + Code Inspection)
 | Case | Message structure | Identity evidence | Role/branch evidence | Earliest failing stage | Classification | Proposed action |

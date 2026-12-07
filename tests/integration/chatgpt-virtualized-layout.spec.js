@@ -3995,3 +3995,133 @@ test("M2-08D-OMF-H05 (H05 / HARDEN-12–13): directly measures bounded diagnosti
   expect(metrics.conflict.finalRetainedBlobs).toBe(0);
   expect(metrics.conflict.finalRetainedRecordDiagnostics).toBe(0);
 });
+
+test("M4-01E (E-AC-05–12): excludes confirmed h4[data-final-response] interface headings while preserving authored headings, genuine final-response containers, multi-message turns, and strict missing-identity/duplicate rejection", async ({
+  page,
+}) => {
+  const pngDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+  const positiveHtml = `
+    <style>.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}</style>
+    <div data-virtualized-turn="true">
+      <div data-turn-key="tk-1">
+        <div data-content-search-turn-key="cstk-1">
+          <div data-accepted-prompt-id="u-1" data-chatgpt-search-message-ids="u-search-1">
+            <div data-content-search-unit-key="u-unit-1">
+              <div data-user-message-bubble="true" data-user-message-has-prompt="true">
+                <p>Generate a red cube and blue sphere.</p>
+              </div>
+            </div>
+          </div>
+          <div data-talvt-turn-state="complete">
+            <div>
+              <div>
+                <h4 class="sr-only" data-final-response="true">ChatGPT said:</h4>
+                <div data-response-body="true" data-chatgpt-search-message-ids="a-img-1">
+                  <h4>Authored Diagram Heading</h4>
+                  <button type="button" aria-label="View image">
+                    <img src="${pngDataUrl}" alt="Red cube and blue sphere" width="256" height="256" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div data-virtualized-turn="true" data-turn-key="tk-2">
+      <div data-dil-response="true" data-dil-message-id="a-multi-1"><p>First assistant block</p></div>
+      <div data-final-response="true" data-dil-message-id="a-multi-2"><p>Second genuine final-response container</p></div>
+    </div>
+  `;
+
+  await mountFixture(page, positiveHtml);
+  const posResult = await page.evaluate(async () => {
+    const { captureDynamicChatGPT } =
+      await import("https://chatgpt.com/bundle/dynamic.js");
+    const out = await captureDynamicChatGPT(document, {
+      collectAssets: true,
+      limits: { maxSteps: 10, maxTimeMs: 5_000 },
+    });
+    return {
+      stopReason: out.reason ?? out.snapshot?.header.stopReason,
+      coverage: out.coverage,
+      messages: out.snapshot?.blocks.map((b) => ({
+        role: b.role,
+        sourceId: b.provenance?.sourceId,
+        childTypes: b.children.map((c) => c.type),
+        text: JSON.stringify(b),
+      })),
+      assetCount: out.snapshot?.assets.length ?? 0,
+      diagCodes: out.snapshot?.diagnostics.map((d) => d.code) ?? [],
+    };
+  });
+
+  expect(posResult.stopReason).toBe("unproven-edge");
+  expect(posResult.diagCodes).not.toContain("missing-identity");
+  expect(posResult.messages).toHaveLength(4);
+  expect(posResult.messages.map((m) => [m.role, m.sourceId])).toEqual([
+    ["user", "u-1"],
+    ["assistant", "a-img-1"],
+    ["assistant", "a-multi-1"],
+    ["assistant", "a-multi-2"],
+  ]);
+  expect(posResult.messages[1].childTypes).toEqual(["heading", "image"]);
+  expect(posResult.messages[1].text).toContain("Authored Diagram Heading");
+  expect(posResult.messages[1].text).toContain("Red cube and blue sphere");
+  expect(posResult.assetCount).toBe(1);
+
+  // Negative cases: MUST still fail safely with missing-identity or duplicate-identity
+  const negativeCases = [
+    // 1. Genuine identity-less div[data-final-response]
+    `<div data-virtualized-turn="true" data-turn-key="n-1"><div data-final-response="true"><p>No identity container</p></div></div>`,
+    // 2. Visible authored h4[data-final-response] (not a known interface label and not sr-only)
+    `<div data-virtualized-turn="true" data-turn-key="n-2">
+       <h4 data-final-response="true">Authored Section Details</h4>
+       <div data-response-body="true" data-chatgpt-search-message-ids="a-2"><p>Body</p></div>
+     </div>`,
+    // 3. Interface heading WITHOUT an associated valid following response
+    `<div data-virtualized-turn="true" data-turn-key="n-3">
+       <h4 class="sr-only" data-final-response="true">ChatGPT said:</h4>
+     </div>`,
+    // 4. Interface heading followed only by a HIDDEN response (must not supply false evidence)
+    `<div data-virtualized-turn="true" data-turn-key="n-4">
+       <h4 class="sr-only" data-final-response="true">ChatGPT said:</h4>
+       <div data-response-body="true" data-chatgpt-search-message-ids="a-hidden" hidden><p>Hidden</p></div>
+     </div>`,
+    // 5. Interface heading followed only by an AMBIGUOUS multi-token response ID
+    `<div data-virtualized-turn="true" data-turn-key="n-5">
+       <h4 class="sr-only" data-final-response="true">ChatGPT said:</h4>
+       <div data-response-body="true" data-chatgpt-search-message-ids="a-x a-y"><p>Ambiguous</p></div>
+     </div>`,
+  ];
+
+  for (const negHtml of negativeCases) {
+    await mountFixture(page, negHtml);
+    const negRes = await page.evaluate(async () => {
+      const { observeChatGPT } =
+        await import("https://chatgpt.com/bundle/static.js");
+      const obs = observeChatGPT(document);
+      return {
+        diags: obs.diagnostics.map((d) => d.code),
+      };
+    });
+    expect(negRes.diags).toContain("missing-identity");
+  }
+
+  // 6. Duplicate message identities still rejected
+  await mountFixture(
+    page,
+    `<div data-virtualized-turn="true" data-turn-key="d-1">
+       <div data-response-body="true" data-chatgpt-search-message-ids="dup-1"><p>A</p></div>
+       <div data-response-body="true" data-chatgpt-search-message-ids="dup-1"><p>B</p></div>
+     </div>`,
+  );
+  const dupRes = await page.evaluate(async () => {
+    const { observeChatGPT } =
+      await import("https://chatgpt.com/bundle/static.js");
+    return observeChatGPT(document).diagnostics.map((d) => d.code);
+  });
+  expect(dupRes).toContain("duplicate-identity");
+});

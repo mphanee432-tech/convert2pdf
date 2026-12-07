@@ -1989,3 +1989,176 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
   ).toBe(true);
   await cancelledPreview.close();
 });
+
+test("M4-01E E2E: captures live-like virtualized generated-image turn with h4[data-final-response] heading into Markdown ZIP and PDF Preview, and rejects genuine missing-identity turns", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const liveLikeImgHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Red Cube Blue Sphere</title>
+  <style>.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}</style>
+  </head><body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <div data-virtualized-turn="true">
+      <div data-turn-key="e-tk-1">
+        <div data-content-search-turn-key="e-cstk-1">
+          <div data-accepted-prompt-id="e-prompt-u1" data-chatgpt-search-message-ids="e-search-u1">
+            <div data-content-search-unit-key="e-unit-u1">
+              <div data-user-message-bubble="true" data-user-message-has-prompt="true">
+                <p>Generate a photorealistic image of a red cube and a blue sphere.</p>
+              </div>
+            </div>
+          </div>
+          <div data-talvt-turn-state="complete">
+            <div>
+              <div>
+                <h4 class="sr-only" data-final-response="true">ChatGPT said:</h4>
+                <div data-response-body="true" data-chatgpt-search-message-ids="e-msg-a1">
+                  <button type="button" aria-label="View generated image">
+                    <img src="/m4e-cube.png" alt="Red cube and blue sphere" width="256" height="256" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div></main></body></html>`;
+
+  const missingIdHtml = `<!doctype html>
+  <html lang="en"><head><meta charset="utf-8"><title>Genuine Missing Identity</title></head>
+  <body><main><div id="scroller" style="height: 480px; overflow-y: auto;">
+    <div data-virtualized-turn="true" data-turn-key="miss-tk-1">
+      <div data-final-response="true"><p>Assistant message with no identity</p></div>
+    </div>
+  </div></main></body></html>`;
+
+  await context.route("https://chatgpt.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/c/m4-01e-live-like") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: liveLikeImgHtml,
+      });
+    }
+    if (url.pathname === "/m4e-cube.png") {
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: LARGE_PNG,
+      });
+    }
+    if (url.pathname === "/c/m4-01e-missing-id") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: missingIdHtml,
+      });
+    }
+    return route.fulfill({ status: 404, body: "Not found" });
+  });
+
+  // 1. Live-like virtualized turn -> captures cleanly without missing-identity, downloads Markdown ZIP with raster asset
+  await page.goto("https://chatgpt.com/c/m4-01e-live-like");
+  const helper = await createPopupHelper(context, page, profile);
+  let popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+
+  const zipBytes = new Uint8Array(
+    await readFile(path.join(profile, helper.completed[0])),
+  );
+  const files = unzipSync(zipBytes);
+  const mdName = Object.keys(files).find((k) => k.endsWith(".md"));
+  const pngName = Object.keys(files).find((k) => k.endsWith(".png"));
+  expect(mdName).toBeTruthy();
+  expect(pngName).toBeTruthy();
+  const mdText = strFromU8(files[mdName]);
+  expect(mdText).toContain("Generate a photorealistic image of a red cube");
+  expect(mdText).toContain("Red cube and blue sphere");
+  expect(mdText).not.toContain("ChatGPT said:");
+
+  // 2. Same session -> PDF Print Preview displays the captured raster image
+  const previewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const previewPage = await previewPromise;
+  await previewPage.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  const imgInfo = await previewPage.evaluate(() => {
+    const img = document.querySelector("img.pdf-image");
+    return {
+      found: Boolean(img),
+      complete: Boolean(img?.complete),
+      naturalWidth: img?.naturalWidth ?? 0,
+      isBlob: Boolean(img?.src.startsWith("blob:")),
+      alt: img?.alt ?? "",
+    };
+  });
+  expect(imgInfo.found).toBe(true);
+  expect(imgInfo.complete).toBe(true);
+  expect(imgInfo.naturalWidth).toBeGreaterThan(0);
+  expect(imgInfo.isBlob).toBe(true);
+  expect(imgInfo.alt).toBe("Red cube and blue sphere");
+  await previewPage.close();
+
+  // 3. Clear session
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Local capture session cleared.");
+
+  // 4. Negative: genuine identity-less assistant turn still stops with missing-identity
+  await page.goto("https://chatgpt.com/c/m4-01e-missing-id");
+  await helper.closePopup();
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(
+      () =>
+        popup.evaluate(
+          "document.querySelector('[role=status]')?.textContent ?? ''",
+        ),
+      { timeout: 20_000 },
+    )
+    .toContain("missing stable source identities");
+});
