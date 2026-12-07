@@ -1846,6 +1846,11 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
       )?.disabled,
     ),
     alert: document.querySelector("[role=alert]")?.textContent ?? "",
+    href: window.location.href,
+    hasPrintTipInNoPrint: Boolean(
+      document.querySelector(".pdf-no-print .preview-print-tip"),
+    ),
+    historySession: window.history.state?.previewSession ?? null,
   }));
   expect(firstState.text).toContain(
     "Plants convert sunlight into chemical energy.",
@@ -1853,15 +1858,44 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
   expect(firstState.text).toContain("Oxygen is released as a vital byproduct.");
   expect(firstState.printDisabled).toBe(false);
   expect(firstState.alert).toBe("");
+  expect(firstState.href).not.toContain("sessionId=");
+  expect(firstState.href).not.toContain("documentId=");
+  expect(firstState.href).not.toContain("jobId=");
+  expect(firstState.hasPrintTipInNoPrint).toBe(true);
+  expect(firstState.historySession?.sessionId).toBeTruthy();
+
+  // C06: Browser reload preserves active session via per-tab history state without exposing query IDs
+  await firstPreview.reload({ waitUntil: "load" });
+  await expect
+    .poll(() =>
+      firstPreview.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  expect(
+    await firstPreview.evaluate(
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('Print / Save as PDF'))?.disabled)",
+    ),
+  ).toBe(false);
 
   const previewUrl = new URL(firstPreview.url());
-  const activeSessionId = previewUrl.searchParams.get("sessionId");
-  const activeJobId = previewUrl.searchParams.get("jobId");
+  const activeSessionId = firstState.historySession.sessionId;
+  const activeDocumentId = firstState.historySession.documentId;
+  const activeJobId = firstState.historySession.jobId;
   const extOrigin = `${previewUrl.protocol}//${previewUrl.host}`;
+  const fullQueryPreviewUrl = `${extOrigin}/print-preview.html?sessionId=${encodeURIComponent(activeSessionId)}&documentId=${encodeURIComponent(activeDocumentId)}&jobId=${encodeURIComponent(activeJobId)}`;
   await firstPreview.close();
 
   // 5. Reopen popup and open PDF Print Preview a second time from the same active session (R12)
   popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)'))",
+      ),
+    )
+    .toBe(true);
   const secondPreviewPromise = context.waitForEvent("page");
   await popup.evaluate(`
     (() => {
@@ -1940,7 +1974,7 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
   ).toBe(false);
 
   const cancelledPreview = await context.newPage();
-  await cancelledPreview.goto(previewUrl.toString());
+  await cancelledPreview.goto(fullQueryPreviewUrl);
   await expect
     .poll(() =>
       cancelledPreview.evaluate(

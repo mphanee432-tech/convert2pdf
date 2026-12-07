@@ -74,6 +74,99 @@ type SvgSanitizeResult =
 
 const LOCAL_FRAGMENT_REF = /^#[a-zA-Z0-9_-]+$/u;
 const LOCAL_URL_FUNC = /^url\(\s*['"]?#[a-zA-Z0-9_-]+['"]?\s*\)$/u;
+const SAFE_COMPUTED_COLOR_RE =
+  /^(?:rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)|#[0-9a-f]{3,8}|none|transparent)$/iu;
+
+function parseRgbColor(
+  value: string,
+): { r: number; g: number; b: number; a: number } | null {
+  const rgbMatch =
+    /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)$/iu.exec(
+      value.trim(),
+    );
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    const a = rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1;
+    if (
+      r <= 255 &&
+      g <= 255 &&
+      b <= 255 &&
+      Number.isFinite(a) &&
+      a >= 0 &&
+      a <= 1
+    ) {
+      return { r, g, b, a };
+    }
+    return null;
+  }
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/iu.exec(value.trim());
+  if (hexMatch) {
+    const h = hexMatch[1]!;
+    if (h.length === 3) {
+      return {
+        r: Number.parseInt(h[0]! + h[0]!, 16),
+        g: Number.parseInt(h[1]! + h[1]!, 16),
+        b: Number.parseInt(h[2]! + h[2]!, 16),
+        a: 1,
+      };
+    }
+    return {
+      r: Number.parseInt(h.slice(0, 2), 16),
+      g: Number.parseInt(h.slice(2, 4), 16),
+      b: Number.parseInt(h.slice(4, 6), 16),
+      a: 1,
+    };
+  }
+  return null;
+}
+
+function relativeLuminance(rgb: { r: number; g: number; b: number }): number {
+  const chan = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * chan(rgb.r) + 0.7152 * chan(rgb.g) + 0.0722 * chan(rgb.b);
+}
+
+function parseSvgViewBox(
+  el: Element,
+): { minX: number; minY: number; width: number; height: number } | null {
+  const raw = el.getAttribute("viewBox")?.trim();
+  if (!raw) return null;
+  const parts = raw
+    .split(/[\s,]+/u)
+    .map((p) => Number(p))
+    .filter((n) => Number.isFinite(n));
+  if (parts.length !== 4) return null;
+  const [minX, minY, width, height] = parts as [number, number, number, number];
+  if (width <= 0 || height <= 0 || width > 32_768 || height > 32_768) {
+    return null;
+  }
+  return { minX, minY, width, height };
+}
+
+function findOpaqueAncestorBackground(
+  el: Element,
+  view: Window,
+): { css: string; luminance: number } | null {
+  let cur: Element | null = el;
+  for (let hops = 0; hops < 24 && cur; hops++) {
+    const bg = view.getComputedStyle(cur).backgroundColor?.trim();
+    if (bg && SAFE_COMPUTED_COLOR_RE.test(bg)) {
+      const parsed = parseRgbColor(bg);
+      if (parsed && parsed.a >= 0.8) {
+        return {
+          css: `rgb(${parsed.r}, ${parsed.g}, ${parsed.b})`,
+          luminance: relativeLuminance(parsed),
+        };
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
 
 export function verifyRasterMagicBytes(
   bytes: Uint8Array,
@@ -473,8 +566,126 @@ function sanitizeSvgTree(
     };
   }
 
-  let serialized = originalSerialized;
+  const clone = root.cloneNode(true) as Element;
   let animationStripped = false;
+  let normalizedClone = false;
+
+  // C04: Safely resolve inherited presentation values (currentColor, var(), viewBox dims, dark-theme background)
+  // on the inert clone without mutating the live page DOM.
+  const view = root.ownerDocument?.defaultView;
+  if (view && root.isConnected) {
+    const vb = parseSvgViewBox(root);
+    if (vb) {
+      const wAttr = Number(clone.getAttribute("width"));
+      const hAttr = Number(clone.getAttribute("height"));
+      if (!Number.isFinite(wAttr) || wAttr <= 0) {
+        clone.setAttribute("width", String(Math.round(vb.width)));
+        normalizedClone = true;
+      }
+      if (!Number.isFinite(hAttr) || hAttr <= 0) {
+        clone.setAttribute("height", String(Math.round(vb.height)));
+        normalizedClone = true;
+      }
+    }
+
+    const rootColor = view.getComputedStyle(root).color?.trim();
+    if (
+      !clone.hasAttribute("color") &&
+      rootColor &&
+      SAFE_COMPUTED_COLOR_RE.test(rootColor)
+    ) {
+      clone.setAttribute("color", rootColor);
+      normalizedClone = true;
+    }
+
+    let hasLightText = false;
+    let hasExplicitOpaqueBgRect = false;
+    const walkResolve = (srcEl: Element, dstEl: Element) => {
+      const tag = srcEl.localName.toLowerCase();
+      const computed = view.getComputedStyle(srcEl);
+
+      for (const attrName of ["fill", "stroke", "color"] as const) {
+        const raw = dstEl.getAttribute(attrName)?.trim();
+        if (raw && (/^currentcolor$/iu.test(raw) || /\bvar\s*\(/iu.test(raw))) {
+          const resolved = computed[attrName]?.trim();
+          if (resolved && SAFE_COMPUTED_COLOR_RE.test(resolved)) {
+            dstEl.setAttribute(attrName, resolved);
+            normalizedClone = true;
+          }
+        }
+      }
+
+      if (tag === "text" || tag === "tspan") {
+        const currentFill = dstEl.getAttribute("fill")?.trim();
+        if (!currentFill) {
+          const computedFill = computed.fill?.trim();
+          if (
+            computedFill &&
+            SAFE_COMPUTED_COLOR_RE.test(computedFill) &&
+            computedFill !== "rgb(0, 0, 0)"
+          ) {
+            dstEl.setAttribute("fill", computedFill);
+            normalizedClone = true;
+          }
+        }
+        const effectiveFill = dstEl.getAttribute("fill")?.trim() ?? "";
+        const parsedFill = parseRgbColor(effectiveFill);
+        if (
+          parsedFill &&
+          parsedFill.a >= 0.5 &&
+          relativeLuminance(parsedFill) > 0.65
+        ) {
+          hasLightText = true;
+        }
+      }
+
+      if (
+        tag === "rect" &&
+        srcEl.parentElement === root &&
+        !hasExplicitOpaqueBgRect
+      ) {
+        const rectFill = dstEl.getAttribute("fill")?.trim() ?? "";
+        const parsedRect = parseRgbColor(rectFill);
+        if (parsedRect && parsedRect.a >= 0.8) {
+          hasExplicitOpaqueBgRect = true;
+        }
+      }
+
+      const len = Math.min(srcEl.children.length, dstEl.children.length);
+      for (let i = 0; i < len; i++) {
+        walkResolve(srcEl.children[i]!, dstEl.children[i]!);
+      }
+    };
+    walkResolve(root, clone);
+
+    // If light-colored text exists on a transparent SVG inside a dark-theme container,
+    // preserve the safely determined source background rather than recoloring semantic fills.
+    if (hasLightText && !hasExplicitOpaqueBgRect) {
+      const ancestorBg = findOpaqueAncestorBackground(root, view);
+      if (ancestorBg && ancestorBg.luminance < 0.25) {
+        const bgRect = root.ownerDocument.createElementNS(
+          "http://www.w3.org/2000/svg",
+          "rect",
+        );
+        if (vb) {
+          bgRect.setAttribute("x", String(vb.minX));
+          bgRect.setAttribute("y", String(vb.minY));
+          bgRect.setAttribute("width", String(vb.width));
+          bgRect.setAttribute("height", String(vb.height));
+        } else {
+          bgRect.setAttribute("x", "0");
+          bgRect.setAttribute("y", "0");
+          bgRect.setAttribute("width", "100%");
+          bgRect.setAttribute("height", "100%");
+        }
+        bgRect.setAttribute("fill", ancestorBg.css);
+        clone.insertBefore(bgRect, clone.firstChild);
+        normalizedClone = true;
+      }
+    }
+  }
+
+  let serialized = originalSerialized;
   if (first.hasAnimation) {
     if (!first.hasStaticContent || first.hasMaterialAnimation) {
       return {
@@ -484,8 +695,7 @@ function sanitizeSvgTree(
           "Animated inline SVG depends on animation for meaningful static content and was omitted.",
       };
     }
-    // IMG-13 safe static animation fallback: clone inertly (never mutate live DOM), strip animation tags, and re-verify.
-    const clone = root.cloneNode(true) as Element;
+    // IMG-13 safe static animation fallback: strip animation tags on inert clone and re-verify.
     for (const anim of [
       ...clone.querySelectorAll(
         "animate, animateMotion, animateTransform, set",
@@ -514,6 +724,18 @@ function sanitizeSvgTree(
       };
     }
     animationStripped = true;
+  } else if (normalizedClone) {
+    const recheck = inspectTree(clone, false);
+    if (!recheck.ok) return recheck;
+    serialized = new XMLSerializer().serializeToString(clone);
+    if (serialized.length > ASSET_LIMITS.maxSvgChars) {
+      return {
+        ok: false,
+        code: "asset-svg-over-budget",
+        reason:
+          "Inline SVG exceeded provisional size or node budget and was omitted.",
+      };
+    }
   }
 
   return { ok: true, xml: serialized, animationStripped };
@@ -662,6 +884,10 @@ function readDimensions(el: Element): { width?: number; height?: number } {
       hAttr <= 32_768
     ) {
       return { width: Math.round(wAttr), height: Math.round(hAttr) };
+    }
+    const vb = parseSvgViewBox(el);
+    if (vb) {
+      return { width: Math.round(vb.width), height: Math.round(vb.height) };
     }
   }
   return {};

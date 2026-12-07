@@ -181,9 +181,12 @@ function isSafeLocalAssetSrc(src: string): boolean {
   return /^[a-zA-Z0-9._/-]+$/u.test(trimmed);
 }
 
+const SAFE_ANNOTATION_ENCODING_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/iu;
+
 /**
  * Strict allowlisted presentation MathML validator and normalizer.
- * Rejects scripts, handlers, annotations, external URLs, styles, entities, and malformed nesting.
+ * Rejects scripts, handlers, external URLs, styles, entities, annotation-xml, and malformed nesting.
+ * Safely strips plain-text <annotation> siblings inside <semantics> so valid presentation MathML renders natively.
  */
 export function sanitizePresentationMathML(markup: string): string | null {
   const trimmed = markup.trim();
@@ -207,6 +210,9 @@ export function sanitizePresentationMathML(markup: string): string | null {
   if (!tokens) return null;
 
   const stack: string[] = [];
+  const semanticsHasPresentation: boolean[] = [];
+  let mathHasPresentation = false;
+  let inAnnotation = false;
   const out: string[] = [];
   let tagCount = 0;
 
@@ -214,26 +220,72 @@ export function sanitizePresentationMathML(markup: string): string | null {
     if (token === "<" || token === ">") return null;
     if (token.startsWith("<")) {
       if (++tagCount > 1_024) return null;
-      const closeMatch = /^<\/([a-zA-Z][a-zA-Z0-9]*)\s*>$/u.exec(token);
+      const closeMatch = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/u.exec(token);
       if (closeMatch) {
         const name = closeMatch[1]!.toLowerCase();
+        if (inAnnotation) {
+          if (name !== "annotation") return null;
+          inAnnotation = false;
+          continue;
+        }
         const top = stack.pop();
         if (top !== name) return null;
+        if (name === "semantics") {
+          const hadPres = semanticsHasPresentation.pop();
+          if (!hadPres) return null;
+        }
         out.push(`</${name}>`);
         continue;
       }
 
-      const openMatch = /^<([a-zA-Z][a-zA-Z0-9]*)((?:\s+[^<>]*)?)(\/?)>$/u.exec(
-        token,
-      );
+      if (inAnnotation) {
+        // Nested elements inside <annotation> (including nested <annotation> or HTML) are forbidden.
+        return null;
+      }
+
+      const openMatch =
+        /^<([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*)?)(\/?)>$/u.exec(token);
       if (!openMatch) return null;
       const name = openMatch[1]!.toLowerCase();
       const rawAttrs = openMatch[2] ?? "";
       const selfClosing = openMatch[3] === "/";
 
+      if (name === "annotation") {
+        // Only permitted as a direct child of <semantics>; stripped from rendered output.
+        if (stack[stack.length - 1] !== "semantics") return null;
+        let cursor = rawAttrs.trim();
+        while (cursor.length > 0) {
+          const attrMatch =
+            /^([a-zA-Z][a-zA-Z0-9:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*/u.exec(
+              cursor,
+            );
+          if (!attrMatch) return null;
+          const attrName = attrMatch[1]!.toLowerCase();
+          const attrVal = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
+          if (
+            attrName !== "encoding" ||
+            !SAFE_ANNOTATION_ENCODING_RE.test(attrVal)
+          ) {
+            return null;
+          }
+          cursor = cursor.slice(attrMatch[0].length);
+        }
+        if (!selfClosing) {
+          inAnnotation = true;
+        }
+        continue;
+      }
+
       if (!SAFE_MATHML_TAGS.has(name)) return null;
       if (stack.length === 0 && name !== "math") return null;
       if (stack.length > 32) return null;
+
+      if (stack[stack.length - 1] === "semantics") {
+        semanticsHasPresentation[semanticsHasPresentation.length - 1] = true;
+      }
+      if (name !== "math" && name !== "semantics") {
+        mathHasPresentation = true;
+      }
 
       const attrParts: string[] = [];
       let cursor = rawAttrs.trim();
@@ -262,9 +314,17 @@ export function sanitizePresentationMathML(markup: string): string | null {
         out.push(`<${name}${attrString} />`);
       } else {
         stack.push(name);
+        if (name === "semantics") {
+          semanticsHasPresentation.push(false);
+        }
         out.push(`<${name}${attrString}>`);
       }
     } else {
+      if (inAnnotation) {
+        const withoutSafeEntities = token.replace(SAFE_ENTITY_RE, "");
+        if (/[<>]/u.test(withoutSafeEntities)) return null;
+        continue;
+      }
       if (stack.length === 0 && token.trim()) return null;
       // Validate any entity references in text nodes; escape bare ampersands safely.
       const withoutSafeEntities = token.replace(SAFE_ENTITY_RE, "");
@@ -281,7 +341,13 @@ export function sanitizePresentationMathML(markup: string): string | null {
     }
   }
 
-  if (stack.length !== 0 || out.length === 0) return null;
+  if (
+    inAnnotation ||
+    stack.length !== 0 ||
+    !mathHasPresentation ||
+    out.length === 0
+  )
+    return null;
   return out.join("");
 }
 
@@ -475,6 +541,9 @@ html, body {
 .pdf-table th {
   background: #f1f5f9;
   font-weight: 600;
+}
+.pdf-table thead {
+  display: table-header-group;
 }
 .pdf-table tr {
   break-inside: avoid;
@@ -817,12 +886,38 @@ export async function reconstructDocumentToPrintHtml(
         const caption = block.caption?.length
           ? `<caption>${renderInlines(block.caption, block.id)}</caption>`
           : "";
-        const rows = block.rows
-          .map(
-            (row) =>
-              `<tr>${row.map((cell) => renderTableCell(cell)).join("")}</tr>`,
-          )
-          .join("\n");
+        let headerRowCount = 0;
+        while (
+          headerRowCount < block.rows.length &&
+          block.rows[headerRowCount]!.length > 0 &&
+          block.rows[headerRowCount]!.every((cell) => cell.header === true)
+        ) {
+          headerRowCount++;
+        }
+        const canSplitThead =
+          headerRowCount > 0 &&
+          headerRowCount < block.rows.length &&
+          block.rows
+            .slice(0, headerRowCount)
+            .every((row, rowIdx) =>
+              row.every(
+                (cell) => rowIdx + (cell.rowSpan ?? 1) <= headerRowCount,
+              ),
+            );
+        const renderRow = (row: readonly TableCell[]) =>
+          `<tr>${row.map((cell) => renderTableCell(cell)).join("")}</tr>`;
+        if (canSplitThead) {
+          const headRows = block.rows
+            .slice(0, headerRowCount)
+            .map(renderRow)
+            .join("\n");
+          const bodyRows = block.rows
+            .slice(headerRowCount)
+            .map(renderRow)
+            .join("\n");
+          return `<div class="pdf-table-wrap" ${attrs}><table class="pdf-table">${caption}<thead>\n${headRows}\n</thead>\n<tbody>\n${bodyRows}\n</tbody></table></div>`;
+        }
+        const rows = block.rows.map(renderRow).join("\n");
         return `<div class="pdf-table-wrap" ${attrs}><table class="pdf-table">${caption}<tbody>\n${rows}\n</tbody></table></div>`;
       }
       case "horizontal-rule":

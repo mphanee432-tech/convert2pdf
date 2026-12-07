@@ -62,6 +62,12 @@ body {
   cursor: not-allowed;
 }
 
+.preview-print-tip {
+  flex-basis: 100%;
+  font-size: 0.8rem;
+  color: #cbd5e1;
+}
+
 .preview-banner {
   max-width: 220mm;
   margin: 12px auto 0 auto;

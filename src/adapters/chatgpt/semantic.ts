@@ -215,10 +215,153 @@ export function captureChatGPTDocument(
       const citationSelector =
         'a[data-testid*="citation"], a[data-citation], [data-citation], button[data-testid*="citation"]';
 
+      function isSupportedWidgetControl(element: Element): boolean {
+        if (element.matches("form")) return true;
+        if (element.matches("output, progress, meter, select")) return true;
+        if (element instanceof HTMLInputElement) {
+          const t = element.type.toLowerCase();
+          return (
+            t === "checkbox" || t === "radio" || t === "number" || t === "range"
+          );
+        }
+        const role = element.getAttribute("role")?.toLowerCase();
+        if (
+          (role === "checkbox" || role === "radio") &&
+          element.hasAttribute("aria-checked")
+        ) {
+          return true;
+        }
+        if (
+          (role === "slider" || role === "progressbar") &&
+          element.hasAttribute("aria-valuenow")
+        ) {
+          return true;
+        }
+        return false;
+      }
+
+      function readAccessibleWidgetState(element: Element): string | null {
+        const insideLabelWithText = Boolean(
+          element.closest("label") &&
+          (element.closest("label")!.textContent ?? "").trim().length > 0,
+        );
+        const ariaLabel = count(element.getAttribute("aria-label"))?.trim();
+        const suffix =
+          !insideLabelWithText && ariaLabel && ariaLabel.length <= 128
+            ? ` ${ariaLabel}`
+            : "";
+
+        if (element instanceof HTMLInputElement) {
+          const t = element.type.toLowerCase();
+          if (t === "checkbox") {
+            return `${element.checked ? "[x]" : "[ ]"}${suffix}`;
+          }
+          if (t === "radio") {
+            return `${element.checked ? "(x)" : "( )"}${suffix}`;
+          }
+          if (t === "number") {
+            const raw = count(element.value)?.trim() ?? "";
+            if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu.test(raw)) {
+              return raw;
+            }
+            return null;
+          }
+          if (t === "range") {
+            const raw = count(element.value)?.trim() ?? "";
+            if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(raw)) return null;
+            const min = count(element.min)?.trim() ?? "";
+            const max = count(element.max)?.trim() ?? "";
+            if (
+              /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(min) &&
+              /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max)
+            ) {
+              return `${raw} (${min}–${max})`;
+            }
+            return raw;
+          }
+          return null;
+        }
+
+        if (element instanceof HTMLSelectElement) {
+          const labels = [...element.selectedOptions]
+            .map((opt) => count(opt.textContent)?.trim() ?? "")
+            .filter((txt) => txt.length > 0 && txt.length <= 256);
+          return labels.length > 0 ? labels.join(", ") : null;
+        }
+
+        if (
+          element instanceof HTMLProgressElement ||
+          element instanceof HTMLMeterElement
+        ) {
+          const hasVal = element.hasAttribute("value");
+          const val = element.value;
+          const max = element.max;
+          if (hasVal && Number.isFinite(val)) {
+            if (Number.isFinite(max) && max > 0) {
+              return `${val}/${max}`;
+            }
+            return String(val);
+          }
+          const fallback = count(element.textContent)?.trim();
+          return fallback && fallback.length <= 128 ? fallback : null;
+        }
+
+        const role = element.getAttribute("role")?.toLowerCase();
+        if (role === "checkbox" || role === "radio") {
+          const checked =
+            element.getAttribute("aria-checked")?.toLowerCase() === "true";
+          const marker =
+            role === "checkbox"
+              ? checked
+                ? "[x]"
+                : "[ ]"
+              : checked
+                ? "(x)"
+                : "( )";
+          const ownText = count(element.textContent)?.trim();
+          const labelPart =
+            ownText && ownText.length <= 128 ? ` ${ownText}` : suffix;
+          return `${marker}${labelPart}`;
+        }
+        if (role === "slider" || role === "progressbar") {
+          const raw =
+            count(element.getAttribute("aria-valuenow"))?.trim() ?? "";
+          if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(raw)) return null;
+          const min =
+            count(element.getAttribute("aria-valuemin"))?.trim() ?? "";
+          const max =
+            count(element.getAttribute("aria-valuemax"))?.trim() ?? "";
+          if (
+            role === "progressbar" &&
+            /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max) &&
+            Number(max) > 0
+          ) {
+            return `${raw}/${max}`;
+          }
+          if (
+            /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(min) &&
+            /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max)
+          ) {
+            return `${raw} (${min}–${max})`;
+          }
+          return raw;
+        }
+
+        return null;
+      }
+
       function direct(parent: Element, visit: (node: Node) => void) {
         walk(parent, (node) => {
           if (node.nodeType === Node.COMMENT_NODE) return false;
           if (node instanceof Element && node.matches(citationSelector)) {
+            visit(node);
+            return false;
+          }
+          if (
+            node instanceof Element &&
+            !isTurnAction(node) &&
+            isSupportedWidgetControl(node)
+          ) {
             visit(node);
             return false;
           }
@@ -347,8 +490,39 @@ export function captureChatGPTDocument(
         );
       }
 
-      function codeText(element: Element) {
+      function extractCodeLanguage(
+        ...elements: readonly (Element | null | undefined)[]
+      ): string | undefined {
+        const languages = new Set<string>();
+        for (const el of elements) {
+          if (!el) continue;
+          const value = count(el.getAttribute("data-language"));
+          if (value) languages.add(value);
+          const classes = count(el.getAttribute("class"));
+          for (const match of classes?.matchAll(
+            /(?:^|\s)language-([^\s]+)/gu,
+          ) ?? [])
+            if (match[1]) languages.add(match[1]);
+        }
+        const [declared] = languages;
+        const supported =
+          languages.size === 1 &&
+          Boolean(declared) &&
+          /^[a-z0-9+#._-]{1,32}$/iu.test(declared!);
+        if (languages.size && !supported)
+          issue(
+            "unsupported-metadata",
+            "Code language metadata was ambiguous or invalid.",
+          );
+        return supported ? declared : undefined;
+      }
+
+      function codeText(element: Element): {
+        value: string;
+        hadUnsupported: boolean;
+      } {
         const parts: string[] = [];
+        let hadUnsupported = false;
         walk(element, (node) => {
           if (node.nodeType === Node.TEXT_NODE)
             parts.push(count(node.nodeValue) ?? "");
@@ -357,13 +531,153 @@ export function captureChatGPTDocument(
           if (node.matches("br")) parts.push("\n");
           if (!opaque(node) && node.matches("br, code, span, time"))
             return true;
+          hadUnsupported = true;
           issue(
             "unsupported-content",
             "Structured content inside code was omitted.",
           );
           return false;
         });
-        return parts.join("");
+        return { value: parts.join(""), hadUnsupported };
+      }
+
+      function findWrappedCodeElement(pre: Element): Element | null {
+        const codes = [...pre.querySelectorAll("code")].filter(
+          (c) => !c.parentElement?.closest("code"),
+        );
+        if (codes.length !== 1) return null;
+        const codeEl = codes[0]!;
+        if (codeEl.parentElement === pre) return null;
+        // Verify every ancestor between pre and codeEl is a benign container (div/span)
+        let cur: Element | null = codeEl.parentElement;
+        while (cur && cur !== pre) {
+          if (opaque(cur) || !cur.matches("div, span")) return null;
+          cur = cur.parentElement;
+        }
+        if (cur !== pre) return null;
+        // Verify siblings outside the codeEl chain are only whitespace, copy controls, or a short language/header bar
+        let valid = true;
+        const ancestors = new Set<Element>();
+        for (
+          let a: Element | null = codeEl;
+          a && a !== pre;
+          a = a.parentElement
+        ) {
+          ancestors.add(a);
+        }
+        function checkSiblings(container: Element) {
+          for (const child of container.childNodes) {
+            if (child === codeEl) continue;
+            if (child instanceof Element && ancestors.has(child)) {
+              checkSiblings(child);
+              continue;
+            }
+            if (child.nodeType === Node.TEXT_NODE) {
+              if (/[^\t\r\n\f ]/u.test(child.nodeValue ?? "")) {
+                valid = false;
+                return;
+              }
+              continue;
+            }
+            if (!(child instanceof Element)) continue;
+            if (isTurnAction(child)) continue;
+            if (opaque(child)) {
+              valid = false;
+              return;
+            }
+            // Allow benign code header bars (short language label + copy button/toolbar)
+            const hasCopyControl = Boolean(
+              child.matches("button, [role=button], [role=toolbar]") ||
+              child.querySelector("button, [role=button], [role=toolbar]"),
+            );
+            const strippedText = (child.textContent ?? "")
+              .replace(/copy(?:\s+code)?/giu, "")
+              .trim();
+            if (hasCopyControl && strippedText.length <= 32) continue;
+            if (
+              strippedText.length <= 32 &&
+              /^[a-z0-9+#._ -]*$/iu.test(strippedText)
+            ) {
+              continue;
+            }
+            valid = false;
+            return;
+          }
+        }
+        checkSiblings(pre);
+        return valid ? codeEl : null;
+      }
+
+      function findCodeMirrorContent(element: Element): Element | null {
+        if (element.matches(".cm-content")) {
+          return element.querySelector(":scope > .cm-line") ? element : null;
+        }
+        if (element.matches(".cm-editor")) {
+          const contents = [...element.querySelectorAll(".cm-content")];
+          if (
+            contents.length === 1 &&
+            contents[0]!.querySelector(":scope > .cm-line")
+          ) {
+            return contents[0]!;
+          }
+        }
+        return null;
+      }
+
+      function extractCodeMirrorText(cmContent: Element): {
+        value: string;
+        hadUnsupported: boolean;
+      } {
+        const lines: string[] = [];
+        let hadUnsupported = false;
+        const lineEls = [...cmContent.children].filter((c) =>
+          c.matches(".cm-line"),
+        );
+        for (const lineEl of lineEls) {
+          // CodeMirror represents blank lines as <div class="cm-line"><br></div>
+          const meaningfulChildren = [...lineEl.childNodes].filter(
+            (n) => n.nodeType !== Node.COMMENT_NODE,
+          );
+          if (
+            meaningfulChildren.length === 1 &&
+            meaningfulChildren[0] instanceof Element &&
+            meaningfulChildren[0].matches("br")
+          ) {
+            lines.push("");
+            continue;
+          }
+          const res = codeText(lineEl);
+          if (res.hadUnsupported) hadUnsupported = true;
+          lines.push(res.value);
+        }
+        return { value: lines.join("\n"), hadUnsupported };
+      }
+
+      function isStandaloneBlockCode(
+        codeEl: Element,
+        parent: Element,
+      ): boolean {
+        if (!codeEl.matches("code")) return false;
+        if (!parent.matches("div, section, article")) return false;
+        // Must be the sole meaningful child of its block container
+        for (const sibling of parent.childNodes) {
+          if (sibling === codeEl) continue;
+          if (sibling.nodeType === Node.COMMENT_NODE) continue;
+          if (sibling.nodeType === Node.TEXT_NODE) {
+            if (/[^\t\r\n\f ]/u.test(sibling.nodeValue ?? "")) return false;
+            continue;
+          }
+          if (sibling instanceof Element && isTurnAction(sibling)) continue;
+          return false;
+        }
+        const hasLang = Boolean(
+          codeEl.getAttribute("data-language") ||
+          /(?:^|\s)language-[^\s]+/u.test(codeEl.getAttribute("class") ?? ""),
+        );
+        const hasNewline =
+          (codeEl.textContent ?? "").includes("\n") ||
+          Boolean(codeEl.querySelector("br"));
+        return hasLang || hasNewline;
       }
 
       function inline(
@@ -443,7 +757,7 @@ export function captureChatGPTDocument(
         }
         if (node.matches("br")) return [{ type: "break" }];
         if (node.matches("code")) {
-          const value = codeText(node);
+          const { value } = codeText(node);
           if (node.hasAttribute("lang") || node.hasAttribute("dir"))
             issue(
               "unsupported-metadata",
@@ -458,6 +772,24 @@ export function captureChatGPTDocument(
                 },
               ]
             : [];
+        }
+        if (isSupportedWidgetControl(node) && !node.matches("form, output")) {
+          const stateText = readAccessibleWidgetState(node);
+          if (stateText) {
+            return [
+              {
+                type: "text",
+                value: stateText,
+                ...(inherited.length ? { marks: inherited } : {}),
+                ...attributes(parent),
+              },
+            ];
+          }
+          issue(
+            "unsupported-content",
+            "An embedded message control was omitted.",
+          );
+          return [];
         }
 
         const mark = marks.get(node.localName);
@@ -485,7 +817,7 @@ export function captureChatGPTDocument(
             "unsafe-link",
             "An unsafe or invalid link destination was omitted. Its label was kept.",
           );
-        } else if (!mark && !node.matches("span, time")) {
+        } else if (!mark && !node.matches("span, time, label, output")) {
           const tag = node.localName.toLowerCase();
           const losslessWrapper =
             tag === "kbd" ||
@@ -598,18 +930,71 @@ export function captureChatGPTDocument(
             pending.push(...inline(node, parent, []));
           } else if (
             node instanceof Element &&
+            !opaque(node) &&
+            findCodeMirrorContent(node)
+          ) {
+            flush();
+            const cmContent = findCodeMirrorContent(node)!;
+            const origin = base(node);
+            const language = extractCodeLanguage(
+              node,
+              cmContent,
+              node.parentElement,
+            );
+            const { value, hadUnsupported } = extractCodeMirrorText(cmContent);
+            if (!value && hadUnsupported) {
+              children.push(
+                unsupported(
+                  node,
+                  "Structured content inside code was omitted.",
+                ),
+              );
+            } else {
+              children.push({
+                ...origin,
+                type: "code",
+                value,
+                ...(language ? { language } : {}),
+              });
+            }
+          } else if (
+            node instanceof Element &&
+            !opaque(node) &&
+            isStandaloneBlockCode(node, parent)
+          ) {
+            flush();
+            const origin = base(node);
+            const language = extractCodeLanguage(node, parent);
+            const { value, hadUnsupported } = codeText(node);
+            if (!value && hadUnsupported) {
+              children.push(
+                unsupported(
+                  node,
+                  "Structured content inside code was omitted.",
+                ),
+              );
+            } else {
+              children.push({
+                ...origin,
+                type: "code",
+                value,
+                ...(language ? { language } : {}),
+              });
+            }
+          } else if (
+            node instanceof Element &&
             (opaque(node) ||
               headings.has(node.localName) ||
               (traversal?.assets && node.matches("figure")) ||
               (traversal?.onRegion && node.matches("details, summary")) ||
               node.matches(
-                "p, pre, ol, ul, dl, table, blockquote, hr, div, section, article",
+                "p, pre, ol, ul, dl, table, blockquote, hr, div, section, article, form",
               ))
           ) {
             flush();
             if (
               !opaque(node) &&
-              (node.matches("div, section, article") ||
+              (node.matches("div, section, article, form") ||
                 (traversal?.onRegion && node.matches("details[open], summary")))
             )
               children.push(...body(node));
@@ -800,35 +1185,31 @@ export function captureChatGPTDocument(
         if (element.matches("blockquote"))
           return { ...origin, type: "blockquote", children: nonempty(element) };
         if (element.matches("pre")) {
-          const languages = new Set<string>();
-          function language(node: Element) {
-            const value = count(node.getAttribute("data-language"));
-            if (value) languages.add(value);
-            const classes = count(node.getAttribute("class"));
-            for (const match of classes?.matchAll(
-              /(?:^|\s)language-([^\s]+)/gu,
-            ) ?? [])
-              if (match[1]) languages.add(match[1]);
+          const wrappedCode = findWrappedCodeElement(element);
+          const directCodes: Element[] = [];
+          if (!wrappedCode) {
+            direct(element, (node) => {
+              if (node instanceof Element && node.matches("code"))
+                directCodes.push(node);
+            });
           }
-          language(element);
-          direct(element, (node) => {
-            if (node instanceof Element && node.matches("code")) language(node);
-          });
-          const [declared] = languages;
-          const supported =
-            languages.size === 1 &&
-            declared &&
-            /^[a-z0-9+#._-]{1,32}$/iu.test(declared);
-          if (languages.size && !supported)
-            issue(
-              "unsupported-metadata",
-              "Code language metadata was ambiguous or invalid.",
+          const language = extractCodeLanguage(
+            element,
+            wrappedCode,
+            ...directCodes,
+          );
+          const { value, hadUnsupported } = codeText(wrappedCode ?? element);
+          if (!value && hadUnsupported) {
+            return unsupported(
+              element,
+              "Structured content inside code was omitted.",
             );
+          }
           return {
             ...origin,
             type: "code",
-            value: codeText(element),
-            ...(supported ? { language: declared } : {}),
+            value,
+            ...(language ? { language } : {}),
           };
         }
         if (element.matches("ol, ul")) {

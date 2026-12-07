@@ -27,19 +27,54 @@ type SwStatusResponse =
     }
   | { ok: true; status: "idle" | "active" | "failed" };
 
-function parseQuery(): {
+type PreviewQuery = {
   sessionId: string;
   documentId: string;
   jobId: string;
-} | null {
-  const params = new URLSearchParams(window.location.search);
-  const sessionId = params.get("sessionId") ?? "";
-  const documentId = params.get("documentId") ?? "";
-  const jobId = params.get("jobId") ?? "";
-  if (!ID_RE.test(sessionId) || !ID_RE.test(documentId) || !ID_RE.test(jobId)) {
-    return null;
+};
+
+function isValidQuery(candidate: unknown): candidate is PreviewQuery {
+  if (!candidate || typeof candidate !== "object") return false;
+  const { sessionId, documentId, jobId } = candidate as Record<string, unknown>;
+  return (
+    typeof sessionId === "string" &&
+    typeof documentId === "string" &&
+    typeof jobId === "string" &&
+    ID_RE.test(sessionId) &&
+    ID_RE.test(documentId) &&
+    ID_RE.test(jobId)
+  );
+}
+
+function parseQuery(): PreviewQuery | null {
+  if (window.location.search) {
+    const params = new URLSearchParams(window.location.search);
+    const parsed: PreviewQuery = {
+      sessionId: params.get("sessionId") ?? "",
+      documentId: params.get("documentId") ?? "",
+      jobId: params.get("jobId") ?? "",
+    };
+    if (!isValidQuery(parsed)) {
+      return null;
+    }
+    // Preserve validated session reference in per-tab history state (survives reload, cleared on tab close)
+    // and strip internal query identifiers from the visible URL before printing.
+    try {
+      window.history.replaceState(
+        { previewSession: parsed },
+        "",
+        window.location.pathname,
+      );
+    } catch {
+      // Ignore if history API is unavailable; query remains usable.
+    }
+    return parsed;
   }
-  return { sessionId, documentId, jobId };
+  const state = window.history.state as { previewSession?: unknown } | null;
+  if (state && isValidQuery(state.previewSession)) {
+    return state.previewSession;
+  }
+  return null;
 }
 
 type SessionVerificationResult =
@@ -374,6 +409,10 @@ export default function App() {
           Print / Save as PDF
         </button>
         <span role="status">{status}</span>
+        <span className="preview-print-tip">
+          Tip: Disable Chrome headers/footers under Print / Save as PDF → More
+          settings → Headers and footers.
+        </span>
       </header>
 
       {error && (

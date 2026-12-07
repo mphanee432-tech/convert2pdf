@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { createDocumentReader } from "../../src/document";
 import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
+import { reconstructDocumentToPrintHtml } from "../../src/exporters/pdf";
 
 test.use({ launchOptions: { chromiumSandbox: true } });
 
@@ -336,4 +337,151 @@ test("M2-07 hardening: rejects SVG <style>/relative refs, spoofed PNG magic byte
   await cleanPage.setContent(result.exportedSvgText);
   expect(outbound).toEqual([]);
   await cleanPage.close();
+});
+
+test("M4-01C (C04/C05 & Same-Snapshot): resolves SVG inheritance/viewBox/dark-bg safely and verifies same-snapshot Markdown + PDF export", async ({
+  page,
+  context,
+}) => {
+  const expectedPython = [
+    "class Agent:",
+    "    def run(self):",
+    "\treturn 'ok'",
+  ].join("\n");
+
+  const bodyHtml = `
+    <style>
+      :root { --diag-fg: rgb(17, 24, 39); }
+      .dark-panel { background-color: rgb(30, 41, 59); color: rgb(229, 231, 235); }
+      .light-panel { background-color: rgb(255, 255, 255); color: rgb(15, 23, 42); }
+    </style>
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="user" data-message-id="m4c-u1">
+        <p>Same-snapshot fidelity check [CHK-M4C-1]</p>
+      </div>
+    </article>
+    <article data-testid="conversation-turn-2">
+      <div data-message-author-role="assistant" data-message-id="m4c-a1">
+        <pre><div class="code-card"><div class="code-header"><span>python</span><button type="button" aria-label="Copy code">Copy code</button></div><div><code class="language-python">${expectedPython}</code></div></div></pre>
+        <p>Inline <code>x = 1</code> and math <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mi>a</mi><mi>b</mi></mfrac></mrow><annotation encoding="application/x-tex">\\frac{a}{b}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">a/b</span></span>.</p>
+        <p><label><input type="checkbox" checked /> Verified</label> <input type="password" value="TOP_SECRET_42" /></p>
+        <img src="/same-origin-chart.png" alt="Same-origin chart" />
+        <img src="https://cdn.other.example/blocked.png" alt="Blocked cross-origin" />
+        <div class="dark-panel">
+          <svg id="svg-dark" width="360" height="100" viewBox="0 0 360 100" aria-label="Dark diagram" xmlns="http://www.w3.org/2000/svg">
+            <rect x="8" y="8" width="344" height="84" fill="none" stroke="currentColor" stroke-width="2" />
+            <text x="180" y="55" text-anchor="middle" fill="#e5e7eb" font-size="14">Dark theme label</text>
+          </svg>
+        </div>
+        <div class="light-panel">
+          <svg id="svg-var-vb" viewBox="0 0 800 200" aria-label="ViewBox and CSS var diagram" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="10" width="200" height="80" fill="#dc2626" />
+            <rect x="240" y="10" width="200" height="80" fill="#16a34a" />
+            <text x="400" y="140" text-anchor="middle" fill="var(--diag-fg)" font-size="16">Resolved var label</text>
+          </svg>
+        </div>
+        <svg id="svg-bad" width="80" height="40" aria-label="Bad style SVG" xmlns="http://www.w3.org/2000/svg"><style>.x{fill:red}</style><rect width="10" height="10" /></svg>
+        <table>
+          <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td>Script</td><td><span lang="te">తెలుగు</span> / <span lang="ar" dir="rtl">مرحبا</span> / e\u0301 / 👨‍👩‍👧‍👦</td></tr>
+            <tr><td>Link</td><td><a href="https://example.org/spec">Spec</a> [CHK-M4C-2]</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  `;
+
+  await page.route("https://chatgpt.com/same-origin-chart.png", (route) =>
+    route.fulfill({ status: 200, contentType: "image/png", body: chartPng }),
+  );
+  await mountFixture(page, bodyHtml);
+
+  const captured = await page.evaluate(async () => {
+    const mod = await import("https://chatgpt.com/bundle/semantic.js");
+    const out = await mod.captureChatGPTDocumentWithAssets(document);
+    const blobs = {};
+    for (const [id, blob] of out.blobs.entries()) {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      blobs[id] = {
+        mime: blob.type,
+        b64: btoa(bin),
+        text: blob.type === "image/svg+xml" ? await blob.text() : null,
+      };
+    }
+    return { snapshot: out.snapshot, blobs };
+  });
+
+  expect(captured.snapshot).not.toBeNull();
+  const blobMap = new Map(
+    Object.entries(captured.blobs).map(([id, info]) => [
+      id,
+      new Blob([Buffer.from(info.b64, "base64")], { type: info.mime }),
+    ]),
+  );
+
+  // Verify C04 SVG serialization: dark background preserved without recoloring semantic fills, var() resolved, viewBox dims derived
+  const svgAssets = captured.snapshot.assets.filter(
+    (a) => a.mime === "image/svg+xml",
+  );
+  expect(svgAssets).toHaveLength(2);
+  const darkSvgText = captured.blobs[svgAssets[0].id].text;
+  const varVbSvgText = captured.blobs[svgAssets[1].id].text;
+  expect(darkSvgText).toContain("rgb(30, 41, 59)");
+  expect(darkSvgText).toContain("#e5e7eb");
+  expect(darkSvgText).not.toContain("currentColor");
+  expect(varVbSvgText).toContain('width="800"');
+  expect(varVbSvgText).toContain('height="200"');
+  expect(varVbSvgText).not.toContain("var(");
+  expect(varVbSvgText).toContain("rgb(17, 24, 39)");
+  expect(varVbSvgText).toContain("#dc2626");
+  expect(varVbSvgText).toContain("#16a34a");
+  expect(svgAssets[1].width).toBe(800);
+  expect(svgAssets[1].height).toBe(200);
+
+  // Same immutable DocumentReader feeds BOTH Markdown and PDF
+  const reader = createDocumentReader(captured.snapshot, blobMap);
+  const md = await serializeDocumentToMarkdown(reader, {
+    assetMode: "local-files",
+  });
+  const pdf = await reconstructDocumentToPrintHtml(reader, {
+    paperSize: "A4",
+    orientation: "portrait",
+    marginMm: 15,
+    resolveAssetSrc: (id) => `assets/${id}`,
+  });
+
+  expect(md.markdown).toContain(expectedPython);
+  expect(md.markdown).toContain("\\[x\\]");
+  expect(md.markdown).toContain("తెలుగు");
+  expect(md.markdown).toContain("مرحبا");
+  expect(md.markdown).toContain("CHK-M4C-1");
+  expect(md.markdown).toContain("CHK-M4C-2");
+  expect(md.markdown).not.toContain("TOP_SECRET_42");
+
+  expect(pdf.html).toContain(expectedPython.replaceAll("'", "&#39;"));
+  expect(pdf.html).toContain('data-math-kind="latex-mathml"');
+  expect(pdf.html).not.toContain("<annotation");
+  expect(pdf.html).toContain("<thead>");
+  expect(pdf.html).toContain("<tbody>");
+  expect(pdf.html).toContain("[x]");
+  expect(pdf.html).not.toContain("TOP_SECRET_42");
+
+  // Render in Chromium print media and generate actual PDF
+  const printPage = await context.newPage();
+  await printPage.setContent(pdf.html, { waitUntil: "load" });
+  await printPage.emulateMedia({ media: "print" });
+  const overflowPx = await printPage.evaluate(() =>
+    Math.max(
+      0,
+      document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    ),
+  );
+  expect(overflowPx).toBe(0);
+  const pdfBuf = await printPage.pdf({ format: "A4", printBackground: true });
+  expect(pdfBuf.toString("latin1").startsWith("%PDF-")).toBe(true);
+  await printPage.close();
 });

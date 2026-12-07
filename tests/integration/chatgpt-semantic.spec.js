@@ -568,3 +568,130 @@ test("keeps unavailable equations positioned and diagnoses unsafe, malformed, am
   expect(exported.markdown).not.toContain("<script>");
   expect(exported.markdown).toContain("Unavailable");
 });
+
+test("M4-01C (C01 & C03): preserves code variants with exact whitespace and accessible widget states while excluding sensitive inputs", async ({
+  page,
+}) => {
+  const expectedPython = [
+    "class Agent:",
+    "    def __init__(self, name):",
+    "        self.name = name  ",
+    "",
+    "    def execute(self, task):",
+    "\tif task:",
+    '            return f"తెలుగు: {task} — π"',
+    "        return None",
+  ].join("\n");
+
+  const pyHighlighted = [
+    '<span class="kw">class</span> <span class="cls">Agent</span>:',
+    '    <span class="kw">def</span> <span class="fn">__init__</span>(self, name):',
+    "        self.name = name  ",
+    "",
+    '    <span class="kw">def</span> <span class="fn">execute</span>(self, task):',
+    '\t<span class="kw">if</span> task:',
+    '            <span class="kw">return</span> f"తెలుగు: {task} — π"',
+    '        <span class="kw">return</span> None',
+  ].join("\n");
+
+  const cmLines = expectedPython
+    .split("\n")
+    .map((line) => `<div class="cm-line">${escape(line) || "<br>"}</div>`)
+    .join("");
+
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "c01-c03",
+      `
+      <pre><code class="language-python">${pyHighlighted}</code></pre>
+      <pre><div class="code-card"><div class="code-header"><span>python</span><button type="button" aria-label="Copy code">Copy code</button></div><div class="code-body"><code class="language-python">${pyHighlighted}</code></div></div></pre>
+      <div class="cm-editor" data-language="python"><div class="cm-content">${cmLines}</div></div>
+      <div class="code-wrap"><code class="language-python">${pyHighlighted}</code></div>
+      <p>Inline <code>foo()</code> stays inline.</p>
+      <div class="monospace-note" style="font-family: monospace">Ordinary prose line one\nstill prose</div>
+      <pre><table><tr><td>unsupported inside pre</td></tr></table></pre>
+      <p><label><input type="checkbox" checked /> Enable tools</label> <label><input type="checkbox" /> Dry run</label></p>
+      <p><label><input type="radio" name="tier" checked /> Pro</label> <select><option>Alpha</option><option selected>Beta</option></select></p>
+      <p><label>Steps: <input type="number" value="42" /></label> <label>Temp: <input type="range" min="0" max="100" value="75" /></label></p>
+      <p>Progress: <progress value="70" max="100">70%</progress> Meter: <meter value="3" max="5">3/5</meter> <span role="checkbox" aria-checked="true">ARIA OK</span></p>
+      <form action="/trap" onsubmit="window.trapped=true">
+        <label>Tokens: <input type="number" value="1000" /></label>
+        <output>Cost: $0.05</output>
+        <input type="password" value="SECRET_PW_999" />
+        <input type="hidden" value="SECRET_HID_999" />
+        <input type="text" value="SECRET_TXT_999" />
+        <input value="SECRET_BARE_999" />
+        <textarea>SECRET_AREA_999</textarea>
+        <button type="submit" onclick="window.trapped=true">Submit Trap</button>
+      </form>
+      <table>
+        <thead><tr><th>Check</th><th>Status</th><th>Score</th></tr></thead>
+        <tbody><tr><td>Unit</td><td><input type="checkbox" checked aria-label="Passed" /></td><td><input type="number" value="99" /></td></tr></tbody>
+      </table>`,
+    ),
+  );
+
+  const { snapshot, diagnostics } = await extract(page);
+  expect(await page.evaluate(() => window.trapped)).toBeUndefined();
+
+  const blocks = snapshot.blocks[0].children;
+  const codeBlocks = blocks.filter((b) => b.type === "code");
+  expect(codeBlocks).toHaveLength(4);
+  for (const cb of codeBlocks) {
+    expect(cb.language).toBe("python");
+    expect(cb.value).toBe(expectedPython);
+  }
+
+  // Ordinary inline code and prose remain paragraphs
+  const paragraphs = blocks.filter((b) => b.type === "paragraph");
+  expect(
+    paragraphs.some((p) =>
+      p.children.some((c) => c.type === "inline-code" && c.value === "foo()"),
+    ),
+  ).toBe(true);
+  expect(
+    paragraphs.some((p) =>
+      p.children.some(
+        (c) => c.type === "text" && c.value.includes("Ordinary prose line one"),
+      ),
+    ),
+  ).toBe(true);
+
+  // Unsupported nested table inside <pre> emits unsupported block, never silent empty code
+  expect(blocks.some((b) => b.type === "unsupported")).toBe(true);
+
+  // Export to Markdown and verify accessible widget states + zero secret leakage
+  const reader = createDocumentReader(snapshot);
+  const md = await serializeDocumentToMarkdown(reader);
+  expect(md.markdown).toContain(expectedPython);
+  expect(md.markdown).toContain("\\[x\\]");
+  expect(md.markdown).toContain("\\[ \\]");
+  expect(md.markdown).toContain("(x)");
+  expect(md.markdown).toContain("Beta");
+  expect(md.markdown).toContain("42");
+  expect(md.markdown).toContain("75 (0–100)");
+  expect(md.markdown).toContain("70/100");
+  expect(md.markdown).toContain("3/5");
+  expect(md.markdown).toContain("ARIA OK");
+  expect(md.markdown).toContain("1000");
+  expect(md.markdown).toContain("Cost: \\$0.05");
+  expect(md.markdown).toContain("99");
+
+  const serializedAll = JSON.stringify({
+    snapshot,
+    diagnostics,
+    md: md.markdown,
+  });
+  for (const secret of [
+    "SECRET_PW_999",
+    "SECRET_HID_999",
+    "SECRET_TXT_999",
+    "SECRET_BARE_999",
+    "SECRET_AREA_999",
+  ]) {
+    expect(serializedAll).not.toContain(secret);
+  }
+});
