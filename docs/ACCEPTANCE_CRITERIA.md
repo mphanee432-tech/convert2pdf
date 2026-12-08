@@ -9,7 +9,7 @@ Status: agreed qualitative targets, proposed verification mapping; all unverifie
 | AC-03 | Streaming wait/timeout, safe expand, cancel, progress and scroll restoration exercised | CAP-008–012,015–017 / FX-04–06 |
 | AC-04 | Source text and meaningful Unicode sequences exact; code whitespace exact | CNT-001–009,018–019 / FX-01,08 |
 | AC-05 | All known table rows/cells retained; spans supported or explicitly diagnosed | CNT-010–012 / FX-09 |
-| AC-06 | Accessible meaningful static visual content, source order, captions, alternative text, aspect ratio and repeated occurrences are preserved where feasible. Unsupported or inaccessible content produces explicit diagnostics. | CNT-013–017, IMG-01–18 / FX-10 |
+| AC-06 | Accessible meaningful static visual content (including AI-generated images, user-uploaded images, diagrams, charts, and mathematical graphics), source order, captions, alternative text, aspect ratio and repeated occurrences are preserved where feasible. Supplementary external web-search and recommendation-card thumbnails are excluded from V1 scope (ADR 063; associated titles, descriptions, citations, links, and truthful omission diagnostics remain required; externally hosted images are not excluded indiscriminately). Unsupported or inaccessible content produces explicit diagnostics. | CNT-013–017, IMG-01–18 / FX-10 |
 | AC-07 | Original LaTeX/MathML recovered, no duplicate renderer representations, correct math or explicit fallback | MAT-001–011,013–014 / FX-07 |
 | AC-08 | Native OMML verified structurally and editable in Word for supported equations; fallback visible/warned | MAT-012–014 / FX-07 |
 | AC-09 | ChatGPT active branch, roles, title, accessible timestamps, citations and images; excluded UI/branches absent | GPT-001–012 / FX-02 |

@@ -145,7 +145,7 @@ These V1 clarifications extend CNT, GPT, MAT, CAP and SEC traceability. Implemen
 | IMG-09 | Preserve chart, graph and diagram visuals and accessible data. |
 | IMG-10 | Preserve widget static appearance and accessible structured data. |
 | IMG-11 | Capture lazy-loaded images within approved limits. |
-| IMG-12 | Retrieve authenticated or cross-origin assets only with authorized access. |
+| IMG-12 | Retrieve authenticated or cross-origin assets only with authorized access. Supplementary external web-search and recommendation-card thumbnail images are excluded from V1 scope without adding origin permissions or cross-origin retrieval (ADR 063); associated titles, descriptions, citations, links, and truthful omission diagnostics (`IMG-18`) remain preserved, and AI-generated images, user-uploaded images, diagrams, charts, mathematical graphics, and other meaningful accessible visual content remain supported without indiscriminately excluding all externally hosted images. |
 | IMG-13 | Preserve static representations of animated images. Playback is outside scope. |
 | IMG-14 | Preserve best-effort static WebGL and 3D snapshots. |
 | IMG-15 | Preserve accessible authorized iframe and shadow DOM images on a best-effort basis. |
