@@ -907,7 +907,6 @@ export async function captureDynamicChatGPT(
   let activeReadinessRetryIds = new Set<string>();
   const persistedAssetIds = new Set<string>();
   const acknowledgedIds = new Set<string>();
-  const recoveredCodeByMsgId = new Map<string, string[]>();
   const diagnostics = new Map<string, Diagnostic>();
   const acknowledgedDiagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
@@ -2011,11 +2010,11 @@ export async function captureDynamicChatGPT(
         let windowBlocks = preRewriteBlocks;
         let effectivePreRewriteBlocks = preRewriteBlocks;
 
-        // M4-01N Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
-        // before asset resolution, readiness checks, or acknowledgment.
+        // M4-01N / M6-01 Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
+        // before asset resolution, readiness checks, or acknowledgment. Never reuses unvalidated
+        // cached code across observations or blocks so post-acknowledgment mutations are detected.
         if (result.pendingVirtualizedCode?.length) {
           const codeValueUpdates = new Map<string, string>();
-          const seenCodeIdxByMsg = new Map<string, number>();
           const replaceCodeValues = (list: Block[]): Block[] =>
             list.map((b): Block => {
               if (b.type === "code") {
@@ -2057,20 +2056,6 @@ export async function captureDynamicChatGPT(
           for (const pendingCode of result.pendingVirtualizedCode) {
             if (signal?.aborted) throw new CaptureStop("cancelled");
             const msgId = pendingCode.messageId;
-            const occIdx = msgId ? (seenCodeIdxByMsg.get(msgId) ?? 0) : 0;
-            if (msgId) seenCodeIdxByMsg.set(msgId, occIdx + 1);
-
-            if (incremental && msgId && acknowledgedIds.has(msgId)) {
-              const priorRecovered = recoveredCodeByMsgId.get(msgId)?.[occIdx];
-              if (
-                priorRecovered !== undefined &&
-                pendingCode.partialValue.length > 0 &&
-                priorRecovered.includes(pendingCode.partialValue)
-              ) {
-                codeValueUpdates.set(pendingCode.blockId, priorRecovered);
-              }
-              continue;
-            }
 
             const recovered = await recoverVirtualizedCodeMirror(
               pendingCode.cmContent,
@@ -2082,13 +2067,22 @@ export async function captureDynamicChatGPT(
               },
             );
             if (!sameSource()) throw new CaptureStop("source-lost");
+            if (recovered.hadUnsupported) {
+              const unsupDiag: Diagnostic = {
+                code: "unsupported-content",
+                message: "Structured content inside code was omitted.",
+                severity: "warning",
+              };
+              if (msgId) {
+                const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
+                list.push(unsupDiag);
+                result.diagnosticsByMessageId?.set(msgId, list);
+              } else {
+                warn(unsupDiag.code, unsupDiag.message);
+              }
+            }
             if (recovered.ok) {
               codeValueUpdates.set(pendingCode.blockId, recovered.value);
-              if (msgId) {
-                const arr = recoveredCodeByMsgId.get(msgId) ?? [];
-                arr[occIdx] = recovered.value;
-                recoveredCodeByMsgId.set(msgId, arr);
-              }
             } else {
               const diag: Diagnostic = {
                 code: "code-virtualized-incomplete",

@@ -1,6 +1,6 @@
 /**
- * M4-01N: Virtualized CodeMirror 6 detection (Stage A) and bounded nested-scroll
- * recovery (Stage B).
+ * M4-01N / M6-01: Virtualized CodeMirror 6 detection (Stage A) and verified
+ * bounded nested-scroll recovery (Stage B).
  *
  * Resource bounds (within outer job deadline & cancellation signal):
  * - maxSteps: 200 nested scroll steps per code block
@@ -8,7 +8,7 @@
  * - maxChars: 120,000 chars per code block (matches static per-operation budget)
  * - maxLines: 10,000 lines per code block
  * - maxNoProgressSteps: 4 consecutive non-advancing nested scroll ticks
- * - maxOverlapRetries: 2 smaller-step retries on disjoint nested windows
+ * - maxOverlapRetries: 2 smaller-step retries on disjoint or ambiguous windows
  */
 
 export const CODEMIRROR_RECOVERY_LIMITS = {
@@ -21,9 +21,18 @@ export const CODEMIRROR_RECOVERY_LIMITS = {
   maxOverlapRetries: 2,
 } as const;
 
+export type LineNumberToken =
+  { kind: "none" } | { kind: "valid"; value: number } | { kind: "invalid" };
+
+export type WindowLineNumberValidation =
+  | { status: "unnumbered" }
+  | { status: "numbered"; numbers: number[] }
+  | { status: "invalid"; reason: string };
+
 export type CodeMirrorLineExtraction = {
   lines: string[];
   lineNumbers: (number | null)[];
+  lineNumberTokens: LineNumberToken[];
   hasLeadingGap: boolean;
   hasIntermediateGap: boolean;
   hasTrailingGap: boolean;
@@ -37,12 +46,138 @@ export type CodeMirrorRecoveryResult =
       value: string;
       lineCount: number;
       steps: number;
+      hadUnsupported: boolean;
     }
   | {
       ok: false;
       reason: string;
       partialValue: string;
+      hadUnsupported: boolean;
     };
+
+const POSITIVE_INT_RE = /^[1-9]\d*$/u;
+
+export function parseExplicitLineNumberRaw(
+  raw: string | null,
+): LineNumberToken {
+  if (raw === null) return { kind: "none" };
+  const trimmed = raw.trim();
+  if (!POSITIVE_INT_RE.test(trimmed)) return { kind: "invalid" };
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 1) return { kind: "invalid" };
+  return { kind: "valid", value: n };
+}
+
+export function validateWindowLineNumbers(
+  tokens: readonly LineNumberToken[],
+  expectStartAtOne: boolean,
+): WindowLineNumberValidation {
+  if (tokens.length === 0) return { status: "unnumbered" };
+
+  let hasValid = false;
+  let hasNone = false;
+  const numbers: number[] = [];
+
+  for (const tok of tokens) {
+    if (tok.kind === "invalid") {
+      return {
+        status: "invalid",
+        reason:
+          "Virtualized code block contained invalid or unsafe explicit line numbers.",
+      };
+    }
+    if (tok.kind === "none") {
+      hasNone = true;
+    } else {
+      hasValid = true;
+      numbers.push(tok.value);
+    }
+  }
+
+  if (hasValid && hasNone) {
+    return {
+      status: "invalid",
+      reason:
+        "Virtualized code block contained mixed numbered and unnumbered lines.",
+    };
+  }
+  if (!hasValid) return { status: "unnumbered" };
+
+  if (expectStartAtOne && numbers[0] !== 1) {
+    return {
+      status: "invalid",
+      reason:
+        "Virtualized code block explicit line numbering did not start at line 1.",
+    };
+  }
+
+  for (let i = 1; i < numbers.length; i++) {
+    if (numbers[i]! !== numbers[i - 1]! + 1) {
+      return {
+        status: "invalid",
+        reason:
+          "Virtualized code block contained non-contiguous, descending, or duplicate line numbers.",
+      };
+    }
+  }
+
+  return { status: "numbered", numbers };
+}
+
+/**
+ * Enumerates every exact suffix-prefix overlap length `k` in `[1..min(collected, incoming)]`
+ * in strict `O(incoming.length)` time via KMP prefix function, preventing worst-case
+ * quadratic blowup on repeated lines and detecting ambiguous multi-overlap matches.
+ */
+export function findAllSuffixPrefixOverlaps(
+  collected: readonly string[],
+  incoming: readonly string[],
+): number[] {
+  const maxK = Math.min(collected.length, incoming.length);
+  if (maxK === 0) return [];
+
+  const pi = new Int32Array(maxK);
+  let k = 0;
+  for (let i = 1; i < maxK; i++) {
+    while (k > 0 && incoming[k] !== incoming[i]) {
+      k = pi[k - 1]!;
+    }
+    if (incoming[k] === incoming[i]) {
+      k++;
+    }
+    pi[i] = k;
+  }
+
+  let q = 0;
+  const start = collected.length - maxK;
+  for (let i = start; i < collected.length; i++) {
+    const line = collected[i]!;
+    while (q > 0 && (q === maxK || incoming[q] !== line)) {
+      q = pi[q - 1]!;
+    }
+    if (incoming[q] === line) {
+      q++;
+    }
+  }
+
+  const overlaps: number[] = [];
+  while (q > 0) {
+    overlaps.push(q);
+    q = pi[q - 1]!;
+  }
+  return overlaps;
+}
+
+function sameLineArray(
+  a: readonly string[] | null,
+  b: readonly string[],
+): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function isGapSpacerElement(el: Element): boolean {
   if (el.matches('.cm-gap, [class*="cm-gap"]')) return true;
@@ -60,14 +195,13 @@ function isGapSpacerElement(el: Element): boolean {
   return false;
 }
 
-function readExplicitLineNumber(lineEl: Element): number | null {
-  const raw =
-    lineEl.getAttribute("data-line-number") ??
-    lineEl.getAttribute("data-line") ??
-    lineEl.getAttribute("aria-posinset");
-  if (!raw) return null;
-  const n = Number.parseInt(raw.trim(), 10);
-  return Number.isInteger(n) && n >= 1 ? n : null;
+function readExplicitLineNumberToken(lineEl: Element): LineNumberToken {
+  for (const attr of ["data-line-number", "data-line", "aria-posinset"]) {
+    if (lineEl.hasAttribute(attr)) {
+      return parseExplicitLineNumberRaw(lineEl.getAttribute(attr));
+    }
+  }
+  return { kind: "none" };
 }
 
 export function extractCodeMirrorSnapshot(
@@ -79,6 +213,7 @@ export function extractCodeMirrorSnapshot(
 ): CodeMirrorLineExtraction {
   const lines: string[] = [];
   const lineNumbers: (number | null)[] = [];
+  const lineNumberTokens: LineNumberToken[] = [];
   let hadUnsupported = false;
   let hasLeadingGap = false;
   let hasIntermediateGap = false;
@@ -90,15 +225,17 @@ export function extractCodeMirrorSnapshot(
     if (isGapSpacerElement(child)) {
       if (!seenLine) {
         hasLeadingGap = true;
-      } else {
+      } else if (!hasIntermediateGap) {
         pendingGapAfterLine = true;
       }
       continue;
     }
     if (!child.matches(".cm-line")) continue;
-    if (pendingGapAfterLine) {
+    if (pendingGapAfterLine || hasIntermediateGap) {
+      // Never concatenate fragments across an unproven intermediate gap as if contiguous.
       hasIntermediateGap = true;
       pendingGapAfterLine = false;
+      continue;
     }
     seenLine = true;
     const meaningfulChildren = [...child.childNodes].filter(
@@ -115,7 +252,9 @@ export function extractCodeMirrorSnapshot(
       if (res.hadUnsupported) hadUnsupported = true;
       lines.push(res.value);
     }
-    lineNumbers.push(readExplicitLineNumber(child));
+    const tok = readExplicitLineNumberToken(child);
+    lineNumberTokens.push(tok);
+    lineNumbers.push(tok.kind === "valid" ? tok.value : null);
   }
 
   if (pendingGapAfterLine) {
@@ -125,6 +264,7 @@ export function extractCodeMirrorSnapshot(
   return {
     lines,
     lineNumbers,
+    lineNumberTokens,
     hasLeadingGap,
     hasIntermediateGap,
     hasTrailingGap,
@@ -134,10 +274,14 @@ export function extractCodeMirrorSnapshot(
 }
 
 function findNestedCodeScroller(cmContent: Element): Element | null {
-  const editor = cmContent.closest(".cm-editor");
+  // Strictly bound nested scroller discovery to the intended code editor container.
+  // Never walk up into outer conversation scrollers (<main>, <article>, <body>, etc.).
+  const boundary = cmContent.closest(".cm-editor") ?? cmContent.closest("pre");
+  if (!boundary) return null;
   const view = cmContent.ownerDocument?.defaultView;
   let cur: Element | null = cmContent.parentElement;
-  while (cur) {
+  while (cur && boundary.contains(cur)) {
+    if (cur.matches('main, [role="main"], article, body, html')) break;
     if (cur.matches(".cm-scroller")) return cur;
     if (view) {
       const style = view.getComputedStyle(cur);
@@ -149,7 +293,7 @@ function findNestedCodeScroller(cmContent: Element): Element | null {
         return cur;
       }
     }
-    if (editor && cur === editor) break;
+    if (cur === boundary) break;
     cur = cur.parentElement;
   }
   return null;
@@ -173,44 +317,6 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-function findLongestSuffixPrefixOverlap(
-  collected: readonly string[],
-  incoming: readonly string[],
-): number {
-  const maxK = Math.min(collected.length, incoming.length);
-  for (let k = maxK; k >= 1; k--) {
-    let match = true;
-    const offset = collected.length - k;
-    for (let i = 0; i < k; i++) {
-      if (collected[offset + i] !== incoming[i]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return k;
-  }
-  return 0;
-}
-
-function isContainedSubsequence(
-  collected: readonly string[],
-  incoming: readonly string[],
-): boolean {
-  if (incoming.length === 0 || incoming.length > collected.length) return false;
-  const startMin = Math.max(0, collected.length - incoming.length - 8);
-  for (let s = collected.length - incoming.length; s >= startMin; s--) {
-    let ok = true;
-    for (let i = 0; i < incoming.length; i++) {
-      if (collected[s + i] !== incoming[i]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return true;
-  }
-  return false;
 }
 
 export async function recoverVirtualizedCodeMirror(
@@ -241,12 +347,15 @@ export async function recoverVirtualizedCodeMirror(
 
   const initial = extractCodeMirrorSnapshot(cmContent, extractLineText);
   const partialFallback = initial.lines.join("\n");
+  let hadUnsupported = initial.hadUnsupported;
+
   if (!initial.hasAnyGap) {
     return {
       ok: true,
       value: partialFallback,
       lineCount: initial.lines.length,
       steps: 0,
+      hadUnsupported,
     };
   }
 
@@ -257,6 +366,7 @@ export async function recoverVirtualizedCodeMirror(
       reason:
         "Virtualized code block has unmaterialized lines without a scrollable code container.",
       partialValue: partialFallback,
+      hadUnsupported,
     };
   }
 
@@ -273,6 +383,9 @@ export async function recoverVirtualizedCodeMirror(
     const collected: string[] = [];
     const collectedByLineNum = new Map<number, string>();
     let useExplicitNumbers = false;
+    let maxCollectedLineNum = 0;
+    let lastWindowFirstNum = 0;
+    let prevWindowLines: string[] | null = null;
     let totalChars = 0;
     let steps = 0;
     let noProgress = 0;
@@ -289,6 +402,7 @@ export async function recoverVirtualizedCodeMirror(
           partialValue: collected.length
             ? collected.join("\n")
             : partialFallback,
+          hadUnsupported,
         };
       }
       if (performance.now() >= localDeadline) {
@@ -299,10 +413,13 @@ export async function recoverVirtualizedCodeMirror(
           partialValue: collected.length
             ? collected.join("\n")
             : partialFallback,
+          hadUnsupported,
         };
       }
 
       const snap = extractCodeMirrorSnapshot(cmContent, extractLineText);
+      if (snap.hadUnsupported) hadUnsupported = true;
+
       if (snap.hasIntermediateGap) {
         return {
           ok: false,
@@ -310,9 +427,11 @@ export async function recoverVirtualizedCodeMirror(
             "Virtualized code block contained an unrecoverable intermediate gap.",
           partialValue: collected.length
             ? collected.join("\n")
-            : partialFallback,
+            : snap.lines.join("\n") || partialFallback,
+          hadUnsupported,
         };
       }
+
       if (collected.length === 0) {
         if (snap.hasLeadingGap || snap.lines.length === 0) {
           if (noProgress < CODEMIRROR_RECOVERY_LIMITS.maxNoProgressSteps) {
@@ -330,38 +449,86 @@ export async function recoverVirtualizedCodeMirror(
             reason:
               "Virtualized code block retained an unmaterialized leading gap at top of container.",
             partialValue: snap.lines.join("\n") || partialFallback,
+            hadUnsupported,
           };
         }
-        const allNumbered =
-          snap.lineNumbers.length > 0 &&
-          snap.lineNumbers.every((n) => n !== null);
-        useExplicitNumbers = allNumbered;
+
+        const numValidation = validateWindowLineNumbers(
+          snap.lineNumberTokens,
+          true,
+        );
+        if (numValidation.status === "invalid") {
+          return {
+            ok: false,
+            reason: numValidation.reason,
+            partialValue: snap.lines.join("\n") || partialFallback,
+            hadUnsupported,
+          };
+        }
+
+        useExplicitNumbers = numValidation.status === "numbered";
         for (let i = 0; i < snap.lines.length; i++) {
           const line = snap.lines[i]!;
           collected.push(line);
           totalChars += line.length + 1;
-          if (useExplicitNumbers) {
-            collectedByLineNum.set(snap.lineNumbers[i]!, line);
+          if (numValidation.status === "numbered") {
+            const lineNum = numValidation.numbers[i]!;
+            collectedByLineNum.set(lineNum, line);
+            maxCollectedLineNum = lineNum;
           }
         }
+        if (numValidation.status === "numbered") {
+          lastWindowFirstNum = numValidation.numbers[0]!;
+        }
+        prevWindowLines = snap.lines;
         lastValidScrollTop = scroller.scrollTop;
         noProgress = 0;
       } else {
+        const numValidation = validateWindowLineNumbers(
+          snap.lineNumberTokens,
+          false,
+        );
+        if (numValidation.status === "invalid") {
+          return {
+            ok: false,
+            reason: numValidation.reason,
+            partialValue: collected.join("\n"),
+            hadUnsupported,
+          };
+        }
+
+        // Never silently switch between numbered and unnumbered observation modes.
+        if (useExplicitNumbers && numValidation.status !== "numbered") {
+          return {
+            ok: false,
+            reason:
+              "Virtualized code block transitioned from numbered to unnumbered lines during recovery.",
+            partialValue: collected.join("\n"),
+            hadUnsupported,
+          };
+        }
+        if (!useExplicitNumbers && numValidation.status === "numbered") {
+          return {
+            ok: false,
+            reason:
+              "Virtualized code block transitioned from unnumbered to numbered lines during recovery.",
+            partialValue: collected.join("\n"),
+            hadUnsupported,
+          };
+        }
+
         let added = 0;
-        if (
-          useExplicitNumbers &&
-          snap.lineNumbers.length > 0 &&
-          snap.lineNumbers.every((n) => n !== null)
-        ) {
-          const firstNum = snap.lineNumbers[0]!;
-          const maxCollectedNum = Math.max(...collectedByLineNum.keys());
-          if (firstNum > maxCollectedNum + 1) {
+        if (useExplicitNumbers && numValidation.status === "numbered") {
+          const nums = numValidation.numbers;
+          const firstNum = nums[0]!;
+          if (firstNum > maxCollectedLineNum + 1) {
             if (overlapRetries < CODEMIRROR_RECOVERY_LIMITS.maxOverlapRetries) {
               overlapRetries++;
+              const stepFraction = overlapRetries === 1 ? 0.25 : 0.15;
               const backTop = Math.min(
                 scroller.scrollTop,
                 lastValidScrollTop +
-                  Math.max(1, Math.floor(scroller.clientHeight * 0.25)),
+                  Math.max(1, Math.floor(scroller.clientHeight * stepFraction)),
               );
               scroller.scrollTo({
                 top: backTop,
@@ -376,10 +543,21 @@ export async function recoverVirtualizedCodeMirror(
               reason:
                 "Virtualized code block windows became disjoint during nested scroll recovery.",
               partialValue: collected.join("\n"),
+              hadUnsupported,
             };
           }
+          if (overlapRetries === 0 && firstNum < lastWindowFirstNum) {
+            return {
+              ok: false,
+              reason:
+                "Virtualized code block explicit line numbering restarted unexpectedly during recovery.",
+              partialValue: collected.join("\n"),
+              hadUnsupported,
+            };
+          }
+
           for (let i = 0; i < snap.lines.length; i++) {
-            const num = snap.lineNumbers[i]!;
+            const num = nums[i]!;
             const line = snap.lines[i]!;
             const existing = collectedByLineNum.get(num);
             if (existing !== undefined) {
@@ -389,53 +567,103 @@ export async function recoverVirtualizedCodeMirror(
                   reason:
                     "Virtualized code block content conflicted during nested scroll recovery.",
                   partialValue: collected.join("\n"),
+                  hadUnsupported,
                 };
               }
             } else {
+              if (num !== maxCollectedLineNum + 1) {
+                return {
+                  ok: false,
+                  reason:
+                    "Virtualized code block line numbering had a non-contiguous jump during recovery.",
+                  partialValue: collected.join("\n"),
+                  hadUnsupported,
+                };
+              }
               collectedByLineNum.set(num, line);
               collected.push(line);
+              maxCollectedLineNum = num;
               totalChars += line.length + 1;
               added++;
             }
           }
+          lastWindowFirstNum = firstNum;
           overlapRetries = 0;
           lastValidScrollTop = scroller.scrollTop;
+          prevWindowLines = snap.lines;
         } else {
-          const overlap = findLongestSuffixPrefixOverlap(collected, snap.lines);
-          if (overlap > 0) {
-            const toAppend = snap.lines.slice(overlap);
-            for (const line of toAppend) {
-              collected.push(line);
-              totalChars += line.length + 1;
-              added++;
-            }
-            overlapRetries = 0;
-            lastValidScrollTop = scroller.scrollTop;
-          } else if (isContainedSubsequence(collected, snap.lines)) {
+          // Unnumbered mode: require a unique verified suffix-prefix overlap.
+          const scrollUnchanged =
+            Math.abs(scroller.scrollTop - lastValidScrollTop) < 0.5;
+          if (scrollUnchanged && sameLineArray(prevWindowLines, snap.lines)) {
             overlapRetries = 0;
           } else {
-            if (overlapRetries < CODEMIRROR_RECOVERY_LIMITS.maxOverlapRetries) {
-              overlapRetries++;
-              const retryStep = Math.max(
-                1,
-                Math.floor(scroller.clientHeight * 0.25),
-              );
-              scroller.scrollTo({
-                top: lastValidScrollTop + retryStep,
-                left: originalLeft,
-                behavior: "instant",
-              });
-              await sleepAbortable(settleMs, signal);
-              continue;
+            const overlaps = findAllSuffixPrefixOverlaps(collected, snap.lines);
+            if (overlaps.length === 1) {
+              const overlap = overlaps[0]!;
+              const toAppend = snap.lines.slice(overlap);
+              for (const line of toAppend) {
+                collected.push(line);
+                totalChars += line.length + 1;
+                added++;
+              }
+              overlapRetries = 0;
+              lastValidScrollTop = scroller.scrollTop;
+              prevWindowLines = snap.lines;
+            } else if (overlaps.length > 1) {
+              if (
+                overlapRetries < CODEMIRROR_RECOVERY_LIMITS.maxOverlapRetries
+              ) {
+                overlapRetries++;
+                const stepFraction = overlapRetries === 1 ? 0.25 : 0.15;
+                const retryStep = Math.max(
+                  1,
+                  Math.floor(scroller.clientHeight * stepFraction),
+                );
+                scroller.scrollTo({
+                  top: lastValidScrollTop + retryStep,
+                  left: originalLeft,
+                  behavior: "instant",
+                });
+                await sleepAbortable(settleMs, signal);
+                continue;
+              }
+              return {
+                ok: false,
+                reason:
+                  "Virtualized code block contained ambiguous repeated-line overlap that could not be verified without risking silent line loss.",
+                partialValue: collected.join("\n"),
+                hadUnsupported,
+              };
+            } else {
+              if (
+                overlapRetries < CODEMIRROR_RECOVERY_LIMITS.maxOverlapRetries
+              ) {
+                overlapRetries++;
+                const stepFraction = overlapRetries === 1 ? 0.25 : 0.15;
+                const retryStep = Math.max(
+                  1,
+                  Math.floor(scroller.clientHeight * stepFraction),
+                );
+                scroller.scrollTo({
+                  top: lastValidScrollTop + retryStep,
+                  left: originalLeft,
+                  behavior: "instant",
+                });
+                await sleepAbortable(settleMs, signal);
+                continue;
+              }
+              return {
+                ok: false,
+                reason:
+                  "Virtualized code block windows had no verifiable overlap during nested scroll recovery.",
+                partialValue: collected.join("\n"),
+                hadUnsupported,
+              };
             }
-            return {
-              ok: false,
-              reason:
-                "Virtualized code block windows had no verifiable overlap during nested scroll recovery.",
-              partialValue: collected.join("\n"),
-            };
           }
         }
+
         if (added > 0) noProgress = 0;
         else noProgress++;
       }
@@ -449,6 +677,7 @@ export async function recoverVirtualizedCodeMirror(
           reason:
             "Virtualized code block exceeded bounded character or line recovery limit.",
           partialValue: collected.join("\n"),
+          hadUnsupported,
         };
       }
 
@@ -463,6 +692,7 @@ export async function recoverVirtualizedCodeMirror(
           value: collected.join("\n"),
           lineCount: collected.length,
           steps,
+          hadUnsupported,
         };
       }
 
@@ -472,6 +702,7 @@ export async function recoverVirtualizedCodeMirror(
           reason:
             "Virtualized code block stopped making progress before trailing lines materialized.",
           partialValue: collected.join("\n"),
+          hadUnsupported,
         };
       }
 
@@ -496,6 +727,7 @@ export async function recoverVirtualizedCodeMirror(
       reason:
         "Virtualized code recovery exceeded bounded step limit before reaching the end of the code block.",
       partialValue: collected.length ? collected.join("\n") : partialFallback,
+      hadUnsupported,
     };
   } finally {
     if (scroller.isConnected) {
