@@ -1643,6 +1643,66 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
     )
     .toContain("size: Letter landscape;");
 
+  // M4-01I: Default theme is light; repeated Light <-> Dark switches preserve paper/orientation,
+  // update print CSS & preview shell, hide toolbar under @media print, and keep blob images intact
+  expect(
+    await previewPage.locator('select[aria-label="Theme"]').inputValue(),
+  ).toBe("light");
+  await previewPage.selectOption('select[aria-label="Theme"]', "dark");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("color-scheme: dark;");
+  const darkCheck = await previewPage.evaluate(() => {
+    const css =
+      document.querySelector("style[data-pdf-print-style]")?.textContent ?? "";
+    const img = document.querySelector(".preview-sheet img");
+    return {
+      shellTheme:
+        document.querySelector(".preview-shell")?.getAttribute("data-theme") ??
+        "",
+      hasLetterLandscape: css.includes("size: Letter landscape;"),
+      hasDarkPageBg: css.includes("background: #0f172a;"),
+      tipText: document.querySelector(".preview-print-tip")?.textContent ?? "",
+      imgLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      imgIsBlob: Boolean(img && img.src.startsWith("blob:")),
+    };
+  });
+  expect(darkCheck.shellTheme).toBe("dark");
+  expect(darkCheck.hasLetterLandscape).toBe(true);
+  expect(darkCheck.hasDarkPageBg).toBe(true);
+  expect(darkCheck.tipText).toContain("Background graphics");
+  expect(darkCheck.imgLoaded).toBe(true);
+  expect(darkCheck.imgIsBlob).toBe(true);
+
+  await previewPage.emulateMedia({ media: "print" });
+  const toolbarDisplayInPrint = await previewPage.evaluate(
+    () => getComputedStyle(document.querySelector(".preview-toolbar")).display,
+  );
+  expect(toolbarDisplayInPrint).toBe("none");
+  await previewPage.emulateMedia({ media: "screen" });
+
+  // Switch back to light and then dark again to verify repeated theme switching stability
+  await previewPage.selectOption('select[aria-label="Theme"]', "light");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("color-scheme: light;");
+  await previewPage.selectOption('select[aria-label="Theme"]', "dark");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("color-scheme: dark;");
+
   // Stub window.print() -> verify native print invoked and status does NOT claim PDF was saved
   await previewPage.evaluate(() => {
     window.__printCalls = 0;

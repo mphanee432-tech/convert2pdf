@@ -167,6 +167,7 @@ test("M4-01-AC-01/02: reconstructs all UDM structures, 16-case Unicode corpus, n
     orientation: "landscape",
     marginMm: 20,
     includeMetadataHeader: true,
+    theme: "light",
   });
   expect(res.css).toContain("size: Letter landscape;");
   expect(res.css).toContain("margin: 20mm;");
@@ -579,4 +580,181 @@ test("M4-01C (C05): emits semantic <thead> for valid leading header rows while p
     tableMatches[4]!.indexOf("MidHead1"),
   );
   expect(tableMatches[5]).not.toContain("<thead>");
+});
+
+test("M4-01I (THEME-01–10): normalizes theme options, generates light/dark print CSS, protects dark-label SVGs without mutating UDM/assets, and leaves raster images untouched", async () => {
+  // Default and invalid theme values normalize safely to "light"
+  expect(normalizePdfPrintOptions().theme).toBe("light");
+  expect(normalizePdfPrintOptions({ theme: "dark" }).theme).toBe("dark");
+  expect(
+    normalizePdfPrintOptions({
+      theme: "sepia" as unknown as "light",
+    }).theme,
+  ).toBe("light");
+  expect(
+    normalizePdfPrintOptions({
+      theme: "" as unknown as "light",
+    }).theme,
+  ).toBe("light");
+
+  const opaqueDarkSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160" width="400" height="160"><rect x="0" y="0" width="400" height="160" fill="rgb(24, 35, 51)"/><text x="20" y="80" fill="#EDEDED">Dark Flow</text></svg>';
+  const transparentLightLabelSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160" width="400" height="160"><rect x="10" y="20" width="120" height="40" fill="#2563eb"/><text x="70" y="45" fill="#f8fafc">Light Text</text></svg>';
+  const transparentDarkLabelSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 180" width="420" height="180"><rect x="40" y="40" width="60" height="100" fill="#2563eb"/><rect x="140" y="70" width="60" height="70" fill="#10b981"/><text x="70" y="160" fill="rgb(30, 41, 59)">Search</text></svg>';
+  const rasterBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  let order = 0;
+  const p = () => ({ sourceOrder: order++ });
+  const snapshot = makeSnapshot(
+    [
+      {
+        id: "m-theme",
+        provenance: p(),
+        type: "conversation-message",
+        role: "assistant",
+        children: [
+          {
+            id: "img-dark-opaque",
+            provenance: p(),
+            type: "image",
+            assetId: "a-dark-opaque",
+            alt: "Opaque dark flowchart",
+          },
+          {
+            id: "img-light-text",
+            provenance: p(),
+            type: "image",
+            assetId: "a-light-text",
+            alt: "Transparent light-label diagram",
+          },
+          {
+            id: "img-dark-text",
+            provenance: p(),
+            type: "image",
+            assetId: "a-dark-text",
+            alt: "Transparent dark-label bar chart",
+          },
+          {
+            id: "img-raster",
+            provenance: p(),
+            type: "image",
+            assetId: "a-raster",
+            alt: "Raster chart",
+          },
+        ],
+      },
+    ],
+    {
+      assets: [
+        {
+          id: "a-dark-opaque",
+          kind: "svg",
+          mime: "image/svg+xml",
+          bytes: opaqueDarkSvg.length,
+          sha256: "a".repeat(64),
+          width: 400,
+          height: 160,
+        },
+        {
+          id: "a-light-text",
+          kind: "svg",
+          mime: "image/svg+xml",
+          bytes: transparentLightLabelSvg.length,
+          sha256: "b".repeat(64),
+          width: 400,
+          height: 160,
+        },
+        {
+          id: "a-dark-text",
+          kind: "svg",
+          mime: "image/svg+xml",
+          bytes: transparentDarkLabelSvg.length,
+          sha256: "c".repeat(64),
+          width: 420,
+          height: 180,
+        },
+        {
+          id: "a-raster",
+          kind: "raster",
+          mime: "image/png",
+          bytes: rasterBytes.byteLength,
+          sha256: "d".repeat(64),
+          width: 320,
+          height: 200,
+        },
+      ],
+    },
+  );
+
+  const blobs = new Map<string, Blob>([
+    ["a-dark-opaque", new Blob([opaqueDarkSvg], { type: "image/svg+xml" })],
+    [
+      "a-light-text",
+      new Blob([transparentLightLabelSvg], { type: "image/svg+xml" }),
+    ],
+    [
+      "a-dark-text",
+      new Blob([transparentDarkLabelSvg], { type: "image/svg+xml" }),
+    ],
+    ["a-raster", new Blob([rasterBytes], { type: "image/png" })],
+  ]);
+
+  const beforeJson = JSON.stringify(snapshot);
+  const reader = createDocumentReader(snapshot, blobs);
+
+  const lightRes = await reconstructDocumentToPrintHtml(reader, {
+    theme: "light",
+    resolveAssetSrc: (id) => `assets/${id}`,
+  });
+  const darkRes = await reconstructDocumentToPrintHtml(reader, {
+    theme: "dark",
+    resolveAssetSrc: (id) => `assets/${id}`,
+  });
+  const lightAgain = await reconstructDocumentToPrintHtml(reader, {
+    theme: "light",
+    resolveAssetSrc: (id) => `assets/${id}`,
+  });
+
+  // Immutable UDM and stored assets untouched across repeated theme switches
+  expect(JSON.stringify(snapshot)).toBe(beforeJson);
+  expect(await (await reader.getAsset("a-dark-text"))!.text()).toBe(
+    transparentDarkLabelSvg,
+  );
+  expect(lightAgain.html).toBe(lightRes.html);
+
+  // Light vs Dark CSS tokens & print-color-adjust
+  expect(lightRes.css).toContain("color-scheme: light;");
+  expect(lightRes.css).toContain("--pdf-bg: #ffffff;");
+  expect(lightRes.css).toContain("background: #ffffff;");
+  expect(lightRes.bodyHtml).toContain('data-theme="light"');
+  expect(lightRes.bodyHtml).not.toContain("pdf-svg-light-surface");
+
+  expect(darkRes.css).toContain("color-scheme: dark;");
+  expect(darkRes.css).toContain("--pdf-bg: #0f172a;");
+  expect(darkRes.css).toContain("--pdf-fg: #f1f5f9;");
+  expect(darkRes.css).toContain("background: #0f172a;");
+  expect(darkRes.css).toContain("print-color-adjust: exact;");
+  expect(darkRes.css).not.toContain("filter:");
+  expect(darkRes.bodyHtml).toContain('data-theme="dark"');
+
+  // Option A adapts transparent dark-label bar chart natively for dark pages (no artificial white box),
+  // preserves chromatic bars (#2563eb, #10b981), and keeps raster images untouched
+  expect(darkRes.bodyHtml).toContain(
+    '<img class="pdf-image pdf-svg-diagram" src="assets/a-dark-opaque"',
+  );
+  expect(darkRes.bodyHtml).toContain(
+    '<img class="pdf-image pdf-svg-diagram" src="assets/a-light-text"',
+  );
+  expect(darkRes.bodyHtml).toContain(
+    '<img class="pdf-image pdf-svg-diagram" src="assets/a-dark-text"',
+  );
+  expect(darkRes.adaptedSvgs["a-dark-text"]).toContain('fill="#f8fafc"');
+  expect(darkRes.adaptedSvgs["a-dark-text"]).toContain('fill="#2563eb"');
+  expect(darkRes.adaptedSvgs["a-dark-text"]).toContain('fill="#10b981"');
+  // Raster image never gets SVG light surface or diagram class
+  expect(darkRes.bodyHtml).toContain(
+    '<img class="pdf-image" src="assets/a-raster"',
+  );
 });

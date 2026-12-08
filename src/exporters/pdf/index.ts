@@ -9,4 +9,12 @@ export {
   type PdfPrintOptions,
   type PdfReconstructOptions,
   type PdfReconstructionResult,
+  type PdfTheme,
 } from "./reconstruct";
+export {
+  adaptSvgForPdfTheme,
+  computeContrastRatio,
+  parseSvgColor,
+  type RgbColor,
+  type SvgThemeAdaptationResult,
+} from "./svg-theme";

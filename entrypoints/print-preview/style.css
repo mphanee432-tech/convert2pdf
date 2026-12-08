@@ -12,6 +12,11 @@ body {
 
 .preview-shell {
   min-height: 100vh;
+  background: #e2e8f0;
+}
+
+.preview-shell[data-theme="dark"] {
+  background: #020617;
 }
 
 .preview-toolbar {
@@ -93,19 +98,31 @@ body {
   max-width: 220mm;
   margin: 16px auto 32px auto;
   padding: 16mm;
-  background: #ffffff;
+  background: var(--pdf-bg, #ffffff);
+  color: var(--pdf-fg, #111827);
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14);
 }
 
 @media print {
+  html,
   body {
-    background: #ffffff;
+    background: var(--pdf-bg, #ffffff);
+    color: var(--pdf-fg, #111827);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .preview-shell,
+  .preview-shell[data-theme="dark"] {
+    background: var(--pdf-bg, #ffffff);
+    min-height: auto;
   }
 
   .preview-sheet {
     max-width: none;
     margin: 0;
     padding: 0;
+    background: var(--pdf-bg, #ffffff);
     box-shadow: none;
   }
 }

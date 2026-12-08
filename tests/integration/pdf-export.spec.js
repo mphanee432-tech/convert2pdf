@@ -436,3 +436,410 @@ test("M4-01-AC-09: hostile HTML/MathML/URL/remote-asset UDM executes zero script
   expect(xss).toBe(false);
   expect(outbound).toEqual([]);
 });
+
+test("M4-01I (THEME-01–13): renders Light and Dark A4 PDFs with legible text/code/tables/math/warnings, preserved diagram sizing, transparent & opaque SVG contrast, and unchanged raster images", async ({
+  page,
+}, info) => {
+  const opaqueDarkFlowSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 220" width="560" height="220"><rect x="0" y="0" width="560" height="220" fill="rgb(24, 35, 51)"/><rect x="30" y="65" width="170" height="80" rx="8" fill="#eff6ff" stroke="#93c5fd"/><text x="115" y="110" fill="#EDEDED" font-size="18" text-anchor="middle">Core Agent</text><line x1="200" y1="105" x2="350" y2="105" stroke="#5eead4" stroke-width="4"/><rect x="350" y="65" width="180" height="80" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/><text x="440" y="110" fill="#EDEDED" font-size="18" text-anchor="middle">Export Flow</text></svg>';
+  const transparentLightLabelSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 140" width="480" height="140"><rect x="20" y="30" width="140" height="56" rx="6" fill="#3b82f6"/><text x="90" y="64" fill="#f8fafc" font-size="16" text-anchor="middle">Router</text><line x1="160" y1="58" x2="300" y2="58" stroke="#cbd5e1" stroke-width="3"/><rect x="300" y="30" width="140" height="56" rx="6" fill="#10b981"/><text x="370" y="64" fill="#f8fafc" font-size="16" text-anchor="middle">Tool</text></svg>';
+  const transparentDarkBarChartSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 180" width="460" height="180"><path d="M40 20V140H420" stroke="rgb(30, 41, 59)" stroke-width="2" fill="none"/><rect x="80" y="50" width="70" height="90" fill="#2563eb"/><rect x="200" y="80" width="70" height="60" fill="#10b981"/><rect x="320" y="35" width="70" height="105" fill="#f59e0b"/><text x="115" y="164" fill="rgb(30, 41, 59)" font-size="15" text-anchor="middle">Search</text><text x="235" y="164" fill="rgb(30, 41, 59)" font-size="15" text-anchor="middle">Export</text><text x="355" y="164" fill="rgb(30, 41, 59)" font-size="15" text-anchor="middle">Verify</text></svg>';
+
+  let order = 0;
+  const p = (sourceId) => ({
+    sourceOrder: order++,
+    ...(sourceId ? { sourceId } : {}),
+  });
+
+  const snapshot = {
+    header: {
+      schemaVersion: UDM_SCHEMA_VERSION,
+      id: "123e4567-e89b-42d3-a456-426614174599",
+      metadata: {
+        title: "M4-01I Light vs Dark PDF Theme Verification",
+        lang: "en",
+        dir: "ltr",
+        capturedAt: "2026-12-08T01:20:00.000Z",
+      },
+      source: {
+        adapterId: "chatgpt",
+        safeUrl: "https://chatgpt.com/c/m4-01i-theme",
+        scope: "entire",
+      },
+      coverage: "unknown",
+      stopReason: "unproven-edge",
+    },
+    blocks: [
+      {
+        id: "t-u1",
+        provenance: p("u-1"),
+        type: "conversation-message",
+        role: "user",
+        children: [
+          {
+            id: "t-p1",
+            provenance: p(),
+            type: "paragraph",
+            children: [
+              {
+                type: "text",
+                value: "Compare Light and Dark PDF export readability with ",
+              },
+              { type: "inline-code", value: "print-color-adjust: exact" },
+              { type: "text", value: " and " },
+              {
+                type: "link",
+                href: "https://example.org/theme",
+                children: [{ type: "text", value: "reference docs" }],
+              },
+              { type: "text", value: " " },
+              {
+                type: "citation",
+                label: "[1]",
+                href: "https://example.org/cite-1",
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: "t-a1",
+        provenance: p("a-1"),
+        type: "conversation-message",
+        role: "assistant",
+        children: [
+          {
+            id: "t-h1",
+            provenance: p(),
+            type: "heading",
+            level: 2,
+            children: [{ type: "text", value: "Structured Content & Visuals" }],
+          },
+          {
+            id: "t-bq",
+            provenance: p(),
+            type: "blockquote",
+            children: [
+              {
+                id: "t-bqp",
+                provenance: p(),
+                type: "paragraph",
+                children: [
+                  {
+                    type: "text",
+                    value:
+                      "Blockquote contrast must remain clear in both themes.",
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            id: "t-code",
+            provenance: p(),
+            type: "code",
+            language: "ts",
+            value:
+              "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+          },
+          {
+            id: "t-tbl",
+            provenance: p(),
+            type: "table",
+            caption: [{ type: "text", value: "Theme Metrics" }],
+            rows: [
+              [
+                {
+                  header: true,
+                  children: [
+                    {
+                      id: "th-1",
+                      provenance: p(),
+                      type: "paragraph",
+                      children: [{ type: "text", value: "Element" }],
+                    },
+                  ],
+                },
+                {
+                  header: true,
+                  children: [
+                    {
+                      id: "th-2",
+                      provenance: p(),
+                      type: "paragraph",
+                      children: [{ type: "text", value: "Status" }],
+                    },
+                  ],
+                },
+              ],
+              [
+                {
+                  children: [
+                    {
+                      id: "td-1",
+                      provenance: p(),
+                      type: "paragraph",
+                      children: [{ type: "text", value: "Flow & Bar Charts" }],
+                    },
+                  ],
+                },
+                {
+                  children: [
+                    {
+                      id: "td-2",
+                      provenance: p(),
+                      type: "paragraph",
+                      children: [{ type: "text", value: "Verified" }],
+                    },
+                  ],
+                },
+              ],
+            ],
+          },
+          {
+            id: "t-eq-mml",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "mathml",
+              originalMathml:
+                '<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mfrac><mi>a</mi><mi>b</mi></mfrac><mo>=</mo><msqrt><mi>c</mi></msqrt></math>',
+              displayMode: true,
+            },
+          },
+          {
+            id: "t-eq-tex",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "latex",
+              originalLatex: "\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+              displayMode: true,
+            },
+          },
+          {
+            id: "t-unsup",
+            provenance: p(),
+            type: "unsupported",
+            reason: "External cross-origin image omitted.",
+          },
+          {
+            id: "t-svg-dark",
+            provenance: p(),
+            type: "image",
+            assetId: "svg-dark-opaque",
+            alt: "Opaque dark flowchart",
+            caption: [
+              { type: "text", value: "Figure 1: Opaque dark flowchart" },
+            ],
+          },
+          {
+            id: "t-svg-light-lbl",
+            provenance: p(),
+            type: "image",
+            assetId: "svg-light-lbl",
+            alt: "Transparent light-label diagram",
+          },
+          {
+            id: "t-svg-bar",
+            provenance: p(),
+            type: "image",
+            assetId: "svg-dark-bar",
+            alt: "Multicolour bar chart with dark labels",
+            caption: [
+              { type: "text", value: "Figure 2: Multicolour bar chart" },
+            ],
+          },
+          {
+            id: "t-raster",
+            provenance: p(),
+            type: "image",
+            assetId: "png-raster",
+            alt: "Synthetic raster chart",
+          },
+        ],
+      },
+    ],
+    assets: [
+      {
+        id: "svg-dark-opaque",
+        kind: "svg",
+        mime: "image/svg+xml",
+        bytes: Buffer.byteLength(opaqueDarkFlowSvg),
+        sha256: "1".repeat(64),
+        width: 560,
+        height: 220,
+      },
+      {
+        id: "svg-light-lbl",
+        kind: "svg",
+        mime: "image/svg+xml",
+        bytes: Buffer.byteLength(transparentLightLabelSvg),
+        sha256: "2".repeat(64),
+        width: 480,
+        height: 140,
+      },
+      {
+        id: "svg-dark-bar",
+        kind: "svg",
+        mime: "image/svg+xml",
+        bytes: Buffer.byteLength(transparentDarkBarChartSvg),
+        sha256: "3".repeat(64),
+        width: 460,
+        height: 180,
+      },
+      {
+        id: "png-raster",
+        kind: "raster",
+        mime: "image/png",
+        bytes: chartPng.byteLength,
+        sha256: "4".repeat(64),
+        width: 640,
+        height: 360,
+      },
+    ],
+    diagnostics: [],
+  };
+
+  const blobMap = new Map([
+    [
+      "svg-dark-opaque",
+      new Blob([opaqueDarkFlowSvg], { type: "image/svg+xml" }),
+    ],
+    [
+      "svg-light-lbl",
+      new Blob([transparentLightLabelSvg], { type: "image/svg+xml" }),
+    ],
+    [
+      "svg-dark-bar",
+      new Blob([transparentDarkBarChartSvg], { type: "image/svg+xml" }),
+    ],
+    ["png-raster", new Blob([chartPng], { type: "image/png" })],
+  ]);
+
+  const assetDataUrls = new Map([
+    [
+      "svg-dark-opaque",
+      `data:image/svg+xml;base64,${Buffer.from(opaqueDarkFlowSvg).toString("base64")}`,
+    ],
+    [
+      "svg-light-lbl",
+      `data:image/svg+xml;base64,${Buffer.from(transparentLightLabelSvg).toString("base64")}`,
+    ],
+    [
+      "svg-dark-bar",
+      `data:image/svg+xml;base64,${Buffer.from(transparentDarkBarChartSvg).toString("base64")}`,
+    ],
+    ["png-raster", `data:image/png;base64,${chartPng.toString("base64")}`],
+  ]);
+
+  const reader = createDocumentReader(snapshot, blobMap);
+  const results = {};
+
+  for (const theme of ["light", "dark"]) {
+    const reconstructed = await reconstructDocumentToPrintHtml(reader, {
+      paperSize: "A4",
+      orientation: "portrait",
+      marginMm: 15,
+      theme,
+      resolveAssetSrc: (id) => `assets/${id}`,
+    });
+    let html = reconstructed.html;
+    for (const [id, dataUrl] of assetDataUrls.entries()) {
+      const themedSvg = reconstructed.adaptedSvgs[id];
+      const effectiveUrl = themedSvg
+        ? `data:image/svg+xml;base64,${Buffer.from(themedSvg).toString("base64")}`
+        : dataUrl;
+      html = html.replaceAll(`assets/${id}`, effectiveUrl);
+    }
+
+    await page.setViewportSize({ width: 794, height: 1123 });
+    await page.setContent(html, { waitUntil: "load" });
+    await page.emulateMedia({ media: "print" });
+
+    const domMetrics = await page.evaluate(() => {
+      const bodyStyle = getComputedStyle(document.body);
+      const imgs = [...document.querySelectorAll("img")].map((img) => ({
+        alt: img.alt,
+        cls: img.className,
+        complete: img.complete,
+        width: Math.round(img.getBoundingClientRect().width),
+        height: Math.round(img.getBoundingClientRect().height),
+        bg: getComputedStyle(img).backgroundColor,
+        filter: getComputedStyle(img).filter,
+      }));
+      return {
+        bodyBg: bodyStyle.backgroundColor,
+        bodyFg: bodyStyle.color,
+        overflowPx:
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+        imgs,
+      };
+    });
+
+    const pdfBuf = await page.pdf({
+      format: "A4",
+      printBackground: true,
+    });
+    await page.screenshot({
+      path: info.outputPath(`${theme}-theme-print.png`),
+      fullPage: true,
+    });
+
+    results[theme] = {
+      domMetrics,
+      pdf: inspectPdfBytes(pdfBuf),
+    };
+  }
+
+  // Light vs Dark page colors
+  expect(results.light.domMetrics.bodyBg).toBe("rgb(255, 255, 255)");
+  expect(results.light.domMetrics.bodyFg).toBe("rgb(17, 24, 39)");
+  expect(results.dark.domMetrics.bodyBg).toBe("rgb(15, 23, 42)");
+  expect(results.dark.domMetrics.bodyFg).toBe("rgb(241, 245, 249)");
+
+  // Zero horizontal clipping & valid real PDFs in both themes
+  for (const theme of ["light", "dark"]) {
+    expect(results[theme].domMetrics.overflowPx).toBeLessThanOrEqual(1);
+    expect(results[theme].pdf.headerOk).toBe(true);
+    expect(results[theme].pdf.eofOk).toBe(true);
+    expect(results[theme].pdf.pageCount).toBeGreaterThanOrEqual(1);
+    expect(results[theme].pdf.fontCount).toBeGreaterThan(0);
+    expect(results[theme].pdf.imageCount).toBeGreaterThanOrEqual(1);
+    expect(results[theme].pdf.mediaBox[0]).toBeGreaterThanOrEqual(594);
+    expect(results[theme].pdf.mediaBox[0]).toBeLessThanOrEqual(597);
+    expect(results[theme].pdf.mediaBox[1]).toBeGreaterThanOrEqual(841);
+    expect(results[theme].pdf.mediaBox[1]).toBeLessThanOrEqual(844);
+    for (const img of results[theme].domMetrics.imgs) {
+      expect(img.complete).toBe(true);
+      expect(img.filter).toBe("none");
+    }
+  }
+
+  // THEME-05: Diagram sizing unchanged between Light and Dark themes
+  expect(results.dark.domMetrics.imgs.map((i) => i.width)).toEqual(
+    results.light.domMetrics.imgs.map((i) => i.width),
+  );
+  expect(results.dark.domMetrics.imgs.map((i) => i.height)).toEqual(
+    results.light.domMetrics.imgs.map((i) => i.height),
+  );
+
+  // THEME-06/08 & SVG-THEME-01–05: Option A adapts transparent dark-label bar chart natively
+  // for dark pages (no artificial white box) while keeping raster image untouched
+  const darkImgs = Object.fromEntries(
+    results.dark.domMetrics.imgs.map((i) => [i.alt, i]),
+  );
+  expect(darkImgs["Opaque dark flowchart"].bg).toBe("rgba(0, 0, 0, 0)");
+  expect(darkImgs["Transparent light-label diagram"].bg).toBe(
+    "rgba(0, 0, 0, 0)",
+  );
+  expect(darkImgs["Multicolour bar chart with dark labels"].bg).toBe(
+    "rgba(0, 0, 0, 0)",
+  );
+  expect(darkImgs["Synthetic raster chart"].bg).toBe("rgba(0, 0, 0, 0)");
+
+  console.log("M4-01I_THEME_PDF_METRICS", JSON.stringify(results));
+});

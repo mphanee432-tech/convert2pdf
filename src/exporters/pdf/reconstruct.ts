@@ -10,15 +10,18 @@ import type {
   TableCell,
 } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
+import { adaptSvgForPdfTheme } from "./svg-theme";
 
 export type PdfPaperSize = "A4" | "Letter";
 export type PdfOrientation = "portrait" | "landscape";
+export type PdfTheme = "light" | "dark";
 
 export type PdfPrintOptions = {
   paperSize: PdfPaperSize;
   orientation: PdfOrientation;
   marginMm: number;
   includeMetadataHeader: boolean;
+  theme: PdfTheme;
 };
 
 export type PdfReconstructOptions = Partial<PdfPrintOptions> & {
@@ -38,6 +41,7 @@ export type PdfReconstructionResult = {
   coverage: CoverageStatus;
   hasWarnings: boolean;
   referencedAssetIds: string[];
+  adaptedSvgs: Readonly<Record<string, string>>;
 };
 
 const ALLOWED_ASSET_MIMES = new Set([
@@ -140,7 +144,8 @@ export function normalizePdfPrintOptions(
       : 15;
   const marginMm = Math.min(40, Math.max(5, parsedMargin));
   const includeMetadataHeader = raw.includeMetadataHeader ?? true;
-  return { paperSize, orientation, marginMm, includeMetadataHeader };
+  const theme: PdfTheme = raw.theme === "dark" ? "dark" : "light";
+  return { paperSize, orientation, marginMm, includeMetadataHeader, theme };
 }
 
 export function escapeHtml(value: string): string {
@@ -373,6 +378,7 @@ function wrapMarks(content: string, marks?: readonly Mark[]): string {
 }
 
 export function buildPdfPrintCss(options: PdfPrintOptions): string {
+  const isDark = options.theme === "dark";
   const pageSize =
     options.orientation === "landscape"
       ? `${options.paperSize} landscape`
@@ -385,39 +391,105 @@ export function buildPdfPrintCss(options: PdfPrintOptions): string {
     (options.orientation === "portrait" ? dims[0] : dims[1]) -
     2 * options.marginMm;
 
+  const vars = isDark
+    ? `:root {
+  color-scheme: dark;
+  --pdf-bg: #0f172a;
+  --pdf-fg: #f1f5f9;
+  --pdf-heading: #f8fafc;
+  --pdf-muted: #94a3b8;
+  --pdf-border: #334155;
+  --pdf-border-strong: #475569;
+  --pdf-role-user-bg: #0c4a6e;
+  --pdf-role-user-fg: #bae6fd;
+  --pdf-role-assistant-bg: #1e293b;
+  --pdf-role-assistant-fg: #e2e8f0;
+  --pdf-role-other-bg: #1f2937;
+  --pdf-role-other-fg: #d1d5db;
+  --pdf-quote-border: #64748b;
+  --pdf-quote-fg: #cbd5e1;
+  --pdf-inline-code-bg: #1e293b;
+  --pdf-code-bg: #1e293b;
+  --pdf-code-border: #334155;
+  --pdf-table-border: #475569;
+  --pdf-table-head-bg: #1e293b;
+  --pdf-table-caption: #cbd5e1;
+  --pdf-warn-bg: #422006;
+  --pdf-warn-border: #f59e0b;
+  --pdf-warn-fg: #fef3c7;
+  --pdf-link: #60a5fa;
+  --pdf-svg-surface-bg: #f8fafc;
+  --pdf-svg-surface-border: #334155;
+}`
+    : `:root {
+  color-scheme: light;
+  --pdf-bg: #ffffff;
+  --pdf-fg: #111827;
+  --pdf-heading: #0f172a;
+  --pdf-muted: #475569;
+  --pdf-border: #e2e8f0;
+  --pdf-border-strong: #cbd5e1;
+  --pdf-role-user-bg: #e0f2fe;
+  --pdf-role-user-fg: #0369a1;
+  --pdf-role-assistant-bg: #f1f5f9;
+  --pdf-role-assistant-fg: #1e293b;
+  --pdf-role-other-bg: #f3f4f6;
+  --pdf-role-other-fg: #374151;
+  --pdf-quote-border: #94a3b8;
+  --pdf-quote-fg: #334155;
+  --pdf-inline-code-bg: #f1f5f9;
+  --pdf-code-bg: #f8fafc;
+  --pdf-code-border: #cbd5e1;
+  --pdf-table-border: #94a3b8;
+  --pdf-table-head-bg: #f1f5f9;
+  --pdf-table-caption: #334155;
+  --pdf-warn-bg: #fffbeb;
+  --pdf-warn-border: #b45309;
+  --pdf-warn-fg: #78350f;
+  --pdf-link: #1d4ed8;
+  --pdf-svg-surface-bg: transparent;
+  --pdf-svg-surface-border: transparent;
+}`;
+
   return `@page {
   size: ${pageSize};
   margin: ${options.marginMm}mm;
+  background: ${isDark ? "#0f172a" : "#ffffff"};
 }
+${vars}
 *, *::before, *::after {
   box-sizing: border-box;
 }
 html, body {
   margin: 0;
   padding: 0;
-  background: #ffffff;
-  color: #111827;
+  background: var(--pdf-bg);
+  color: var(--pdf-fg);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 10.5pt;
   line-height: 1.55;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-document {
   max-width: ${contentWidthMm}mm;
   margin: 0 auto;
   padding: 0;
+  background: var(--pdf-bg);
+  color: var(--pdf-fg);
 }
 .pdf-generated-header {
-  border-bottom: 1.5px solid #cbd5e1;
+  border-bottom: 1.5px solid var(--pdf-border-strong);
   padding-bottom: 8pt;
   margin-bottom: 14pt;
   font-size: 9pt;
-  color: #475569;
+  color: var(--pdf-muted);
 }
 .pdf-generated-header h1 {
   margin: 0 0 6pt 0;
   font-size: 16pt;
   line-height: 1.25;
-  color: #0f172a;
+  color: var(--pdf-heading);
 }
 .pdf-generated-meta {
   display: flex;
@@ -427,7 +499,7 @@ html, body {
 .pdf-message {
   margin: 0 0 14pt 0;
   padding: 0 0 10pt 0;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid var(--pdf-border);
 }
 .pdf-message:last-child {
   border-bottom: none;
@@ -443,30 +515,32 @@ html, body {
   border-radius: 3pt;
   break-after: avoid;
   page-break-after: avoid;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-role-user > .pdf-speaker-label {
-  background: #e0f2fe;
-  color: #0369a1;
+  background: var(--pdf-role-user-bg);
+  color: var(--pdf-role-user-fg);
 }
 .pdf-role-assistant > .pdf-speaker-label {
-  background: #f1f5f9;
-  color: #1e293b;
+  background: var(--pdf-role-assistant-bg);
+  color: var(--pdf-role-assistant-fg);
 }
 .pdf-role-other > .pdf-speaker-label {
-  background: #f3f4f6;
-  color: #374151;
+  background: var(--pdf-role-other-bg);
+  color: var(--pdf-role-other-fg);
 }
 .pdf-timestamp {
   font-weight: 400;
   text-transform: none;
   letter-spacing: 0;
   margin-left: 6pt;
-  color: #64748b;
+  color: var(--pdf-muted);
 }
 .pdf-heading {
   margin: 12pt 0 6pt 0;
   line-height: 1.3;
-  color: #0f172a;
+  color: var(--pdf-heading);
   break-after: avoid;
   page-break-after: avoid;
 }
@@ -477,12 +551,12 @@ html, body {
 .pdf-blockquote {
   margin: 8pt 0;
   padding: 4pt 0 4pt 10pt;
-  border-left: 3px solid #94a3b8;
-  color: #334155;
+  border-left: 3px solid var(--pdf-quote-border);
+  color: var(--pdf-quote-fg);
 }
 .pdf-hr {
   border: 0;
-  border-top: 1px solid #cbd5e1;
+  border-top: 1px solid var(--pdf-border-strong);
   margin: 12pt 0;
 }
 .pdf-inline-code {
@@ -490,22 +564,28 @@ html, body {
   overflow-wrap: anywhere;
   font-family: Consolas, "Courier New", monospace;
   font-size: 0.92em;
-  background: #f1f5f9;
+  background: var(--pdf-inline-code-bg);
+  color: var(--pdf-fg);
   padding: 1pt 3pt;
   border-radius: 2pt;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-code {
   font-family: Consolas, "Courier New", monospace;
   font-size: 9pt;
   line-height: 1.45;
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
+  background: var(--pdf-code-bg);
+  color: var(--pdf-fg);
+  border: 1px solid var(--pdf-code-border);
   border-radius: 3pt;
   padding: 8pt;
   margin: 8pt 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-list {
   margin: 6pt 0 10pt 0;
@@ -529,18 +609,21 @@ html, body {
   text-align: left;
   font-weight: 600;
   margin-bottom: 4pt;
-  color: #334155;
+  color: var(--pdf-table-caption);
 }
 .pdf-table th, .pdf-table td {
-  border: 1px solid #94a3b8;
+  border: 1px solid var(--pdf-table-border);
   padding: 4pt 6pt;
   text-align: left;
   vertical-align: top;
   overflow-wrap: anywhere;
 }
 .pdf-table th {
-  background: #f1f5f9;
+  background: var(--pdf-table-head-bg);
+  color: var(--pdf-heading);
   font-weight: 600;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-table thead {
   display: table-header-group;
@@ -565,6 +648,13 @@ html, body {
   height: auto;
   object-fit: contain;
 }
+.pdf-svg-light-surface {
+  background: var(--pdf-svg-surface-bg);
+  border: 1px solid var(--pdf-svg-surface-border);
+  border-radius: 4pt;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
 .pdf-inline-image {
   display: inline-block;
   max-width: 100%;
@@ -573,7 +663,7 @@ html, body {
 }
 .pdf-figure figcaption {
   font-size: 9pt;
-  color: #475569;
+  color: var(--pdf-muted);
   margin-top: 4pt;
 }
 .pdf-equation {
@@ -585,6 +675,7 @@ html, body {
 .pdf-math-native {
   font-size: 12pt;
   line-height: 1.7;
+  color: var(--pdf-fg);
 }
 .pdf-math-inline {
   display: inline-block;
@@ -593,11 +684,13 @@ html, body {
 .pdf-math-fallback {
   font-family: Consolas, "Courier New", monospace;
   font-size: 9.5pt;
-  background: #fffbeb;
-  border: 1px dashed #b45309;
-  color: #78350f;
+  background: var(--pdf-warn-bg);
+  border: 1px dashed var(--pdf-warn-border);
+  color: var(--pdf-warn-fg);
   padding: 2pt 5pt;
   border-radius: 2pt;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-equation.pdf-math-fallback {
   display: block;
@@ -608,21 +701,29 @@ html, body {
 .pdf-placeholder {
   margin: 8pt 0;
   padding: 6pt 8pt;
-  border: 1px dashed #b45309;
-  background: #fffbeb;
-  color: #78350f;
+  border: 1px dashed var(--pdf-warn-border);
+  background: var(--pdf-warn-bg);
+  color: var(--pdf-warn-fg);
   font-size: 9.5pt;
   overflow-wrap: anywhere;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 .pdf-citation {
   font-size: 0.9em;
 }
 a {
-  color: #1d4ed8;
+  color: var(--pdf-link);
   text-decoration: underline;
   overflow-wrap: anywhere;
 }
 @media print {
+  html, body {
+    background: var(--pdf-bg);
+    color: var(--pdf-fg);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
   .pdf-no-print {
     display: none !important;
   }
@@ -658,6 +759,34 @@ export async function reconstructDocumentToPrintHtml(
 
   const assetRefsById = new Map(reader.assets.map((ref) => [ref.id, ref]));
   const referencedAssetIds = new Set<string>();
+  const svgLightSurfaceIds = new Set<string>();
+  const adaptedSvgs: Record<string, string> = {};
+
+  for (const ref of reader.assets) {
+    signal?.throwIfAborted();
+    if (ref.kind !== "svg" || ref.mime !== "image/svg+xml") continue;
+    let blob: Blob | undefined;
+    try {
+      blob = await reader.getAsset(ref.id);
+    } catch {
+      blob = undefined;
+    }
+    if (!blob) {
+      if (options.theme === "dark") {
+        svgLightSurfaceIds.add(ref.id);
+      }
+      continue;
+    }
+    const rawSvg = await blob.text();
+    const adapted = adaptSvgForPdfTheme(rawSvg, options.theme);
+    adaptedSvgs[ref.id] = adapted.svgText;
+    if (adapted.needsLightSurface) {
+      svgLightSurfaceIds.add(ref.id);
+    }
+    if (adapted.fallbackReason) {
+      warn("pdf-svg-theme-fallback", adapted.fallbackReason);
+    }
+  }
 
   function renderAssetImage(
     assetId: string,
@@ -698,11 +827,14 @@ export async function reconstructDocumentToPrintHtml(
       ((ref.width ?? 0) >= 120 ||
         (ref.height ?? 0) >= 80 ||
         (ref.width === undefined && ref.height === undefined));
-    const cls = inline
+    const baseCls = inline
       ? "pdf-inline-image"
       : isBlockDiagram
         ? "pdf-image pdf-svg-diagram"
         : "pdf-image";
+    const cls = svgLightSurfaceIds.has(assetId)
+      ? `${baseCls} pdf-svg-light-surface`
+      : baseCls;
     const dims =
       ref.width && ref.height
         ? ` width="${ref.width}" height="${ref.height}"`
@@ -1007,7 +1139,7 @@ export async function reconstructDocumentToPrintHtml(
     reader.header.metadata.lang,
     reader.header.metadata.dir,
   );
-  const bodyHtml = `<article class="pdf-document" data-schema-version="${escapeHtml(reader.header.schemaVersion)}" data-document-id="${escapeHtml(reader.header.id)}"${docLangDir}>\n${metaHeader}\n<main data-source-content="true">\n${renderedBlocks.join("\n")}\n</main>\n</article>`;
+  const bodyHtml = `<article class="pdf-document pdf-theme-${options.theme}" data-theme="${options.theme}" data-schema-version="${escapeHtml(reader.header.schemaVersion)}" data-document-id="${escapeHtml(reader.header.id)}"${docLangDir}>\n${metaHeader}\n<main data-source-content="true">\n${renderedBlocks.join("\n")}\n</main>\n</article>`;
   const css = buildPdfPrintCss(options);
   const html = `<!doctype html>\n<html${docLangDir || ' lang="en"'}>\n<head>\n<meta charset="utf-8" />\n<meta name="viewport" content="width=device-width, initial-scale=1" />\n<title>${escapeHtml(reader.header.metadata.title)}</title>\n<style>\n${css}\n</style>\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 
@@ -1022,5 +1154,6 @@ export async function reconstructDocumentToPrintHtml(
       (d) => d.severity === "warning" || d.severity === "error",
     ),
     referencedAssetIds: [...referencedAssetIds],
+    adaptedSvgs,
   };
 }

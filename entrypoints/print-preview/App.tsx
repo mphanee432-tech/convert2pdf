@@ -5,9 +5,11 @@ import {
   openPersistentDocumentReader,
 } from "../../src/infrastructure/storage";
 import {
+  adaptSvgForPdfTheme,
   reconstructDocumentToPrintHtml,
   type PdfOrientation,
   type PdfPaperSize,
+  type PdfTheme,
 } from "../../src/exporters/pdf";
 import type { CoverageStatus } from "../../src/document";
 
@@ -136,6 +138,7 @@ export default function App() {
   const [paperSize, setPaperSize] = useState<PdfPaperSize>("A4");
   const [orientation, setOrientation] = useState<PdfOrientation>("portrait");
   const [marginMm, setMarginMm] = useState<number>(15);
+  const [theme, setTheme] = useState<PdfTheme>("light");
   const [status, setStatus] = useState("Loading local capture session…");
   const [error, setError] = useState<string | null>(null);
   const [coverage, setCoverage] = useState<CoverageStatus | null>(null);
@@ -259,12 +262,22 @@ export default function App() {
         if (cancelled) return;
 
         // Resolve local binary assets into trusted extension-owned blob: URLs.
+        // For SVGs, create an export-only theme-adapted Blob copy without mutating stored assets.
         const assetUrlMap = new Map<string, string>();
         const createdUrls: string[] = [];
         for (const ref of reader.assets) {
           const blob = await reader.getAsset(ref.id);
           if (blob && blob.size === ref.bytes) {
-            const url = URL.createObjectURL(blob);
+            let renderBlob = blob;
+            if (ref.kind === "svg" && ref.mime === "image/svg+xml") {
+              const adapted = adaptSvgForPdfTheme(await blob.text(), theme);
+              if (adapted.transformed) {
+                renderBlob = new Blob([adapted.svgText], {
+                  type: "image/svg+xml",
+                });
+              }
+            }
+            const url = URL.createObjectURL(renderBlob);
             createdUrls.push(url);
             assetUrlMap.set(ref.id, url);
           }
@@ -278,6 +291,7 @@ export default function App() {
           paperSize,
           orientation,
           marginMm,
+          theme,
           includeMetadataHeader: true,
           resolveAssetSrc: (assetId) => assetUrlMap.get(assetId),
         });
@@ -368,6 +382,7 @@ export default function App() {
     paperSize,
     orientation,
     marginMm,
+    theme,
     clearRenderedPreview,
     revokeAllObjectUrls,
     verifyFinalizedSession,
@@ -403,9 +418,21 @@ export default function App() {
   }
 
   return (
-    <div className="preview-shell">
+    <div className="preview-shell" data-theme={theme}>
       <header className="preview-toolbar pdf-no-print">
         <h1>GPT to PDF · Print Preview</h1>
+        <label>
+          Theme
+          <select
+            aria-label="Theme"
+            value={theme}
+            onChange={(e) => setTheme(e.target.value as PdfTheme)}
+            disabled={!ready}
+          >
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
         <label>
           Paper
           <select
@@ -452,8 +479,9 @@ export default function App() {
         </button>
         <span role="status">{status}</span>
         <span className="preview-print-tip">
-          Tip: Disable Chrome headers/footers under Print / Save as PDF → More
-          settings → Headers and footers.
+          {theme === "dark"
+            ? "Tip: For Dark PDFs, enable Background graphics under Print / Save as PDF → More settings → Options (and disable Headers and footers if desired)."
+            : "Tip: Under Print / Save as PDF → More settings, enable Background graphics for dark diagrams and disable Headers and footers if desired."}
         </span>
       </header>
 
