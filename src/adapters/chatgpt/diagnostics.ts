@@ -28,6 +28,7 @@ export const KNOWN_OMISSION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "data-limit",
   "loading-timeout",
   "stream-timeout",
+  "readiness-stalled",
   "missing-identity",
   "ordering-conflict",
   "ordering-detail",

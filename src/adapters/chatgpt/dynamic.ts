@@ -75,6 +75,79 @@ type Stop =
 type GapKind = "disjoint" | "internal-hole";
 type InsertionKind = "prepend" | "interior" | "tail-drop";
 
+const IGNORED_MUTATION_ANCESTOR_SELECTOR =
+  'form, textarea, [data-testid^="composer"], [role="tooltip"], [role="status"], [role="progressbar"], nav, header, footer';
+const TURN_CONTAINER_SELECTOR =
+  "article, [data-virtualized-turn], [data-turn-key], [data-message-id], [data-message-author-role]";
+const INITIAL_LOADING_INDICATOR_SELECTOR =
+  '[role="progressbar"], [aria-busy="true"], [data-testid*="loading"], .animate-pulse';
+
+type ReadinessProgressSnapshot = {
+  stateKey: string;
+  visibleIds: readonly string[];
+  turnCount: number;
+  nonEmptyCount: number;
+  totalChars: number;
+  mediaCount: number;
+  readyImageCount: number;
+  knownCount: number;
+  acknowledgedCount: number;
+};
+
+function measureReadinessProgress(
+  root: Element | undefined,
+  visibleIds: readonly string[],
+  knownCount: number,
+  acknowledgedCount: number,
+): ReadinessProgressSnapshot {
+  let turnCount = 0;
+  let nonEmptyCount = 0;
+  let totalChars = 0;
+  let mediaCount = 0;
+  let readyImageCount = 0;
+  if (root) {
+    const nodes = root.querySelectorAll(
+      '[data-message-id], article[data-testid^="conversation-turn-"], [data-virtualized-turn], [data-turn-key]',
+    );
+    const limit = Math.min(nodes.length, 200);
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i]!;
+      turnCount++;
+      const textLen = (el.textContent ?? "").trim().length;
+      const media = el.querySelectorAll("img, svg, canvas, math");
+      totalChars += textLen;
+      mediaCount += media.length;
+      if (textLen > 0 || media.length > 0) {
+        nonEmptyCount++;
+      }
+      const imgs = el.querySelectorAll("img");
+      for (const img of imgs) {
+        const src = (img.currentSrc || img.getAttribute("src") || "").trim();
+        if (src && img.complete) {
+          readyImageCount++;
+        }
+      }
+    }
+  }
+  const stateKey = `${visibleIds.join("\0")}|${turnCount}|${nonEmptyCount}|${totalChars}|${mediaCount}|${readyImageCount}|${knownCount}|${acknowledgedCount}`;
+  return {
+    stateKey,
+    visibleIds,
+    turnCount,
+    nonEmptyCount,
+    totalChars,
+    mediaCount,
+    readyImageCount,
+    knownCount,
+    acknowledgedCount,
+  };
+}
+
+function hasInitialLoadingIndicator(root: Element | undefined): boolean {
+  if (!root) return false;
+  return Boolean(root.querySelector(INITIAL_LOADING_INDICATOR_SELECTOR));
+}
+
 const active = new WeakSet<Document>();
 class CaptureStop extends Error {
   constructor(
@@ -894,6 +967,7 @@ export async function captureDynamicChatGPT(
   >();
   let region: Element | undefined;
   let host: Element | undefined;
+  let hostBoundFromTurn = false;
   let original: { top: number; left: number } | undefined;
   let observer: MutationObserver | undefined;
   let departed = false;
@@ -1063,7 +1137,117 @@ export async function captureDynamicChatGPT(
     let direction = -1;
     let priorEdge: string | undefined;
     let waitingSince: number | undefined;
+    let lastProgressAt: number | undefined;
+    let waitProgressResets = 0;
+    const seenWaitStates = new Set<string>();
+    const seenWaitIds = new Set<string>();
+    let peakWaitTurns = 0;
+    let peakWaitNonEmpty = 0;
+    let peakWaitChars = 0;
+    let peakWaitMedia = 0;
+    let peakWaitReadyImages = 0;
+    let peakWaitKnown = 0;
+    let peakWaitAck = 0;
     const encoder = new TextEncoder();
+
+    function resetWaitWatchdog() {
+      waitingSince = undefined;
+      lastProgressAt = undefined;
+      seenWaitStates.clear();
+      seenWaitIds.clear();
+      peakWaitTurns = 0;
+      peakWaitNonEmpty = 0;
+      peakWaitChars = 0;
+      peakWaitMedia = 0;
+      peakWaitReadyImages = 0;
+      peakWaitKnown = 0;
+      peakWaitAck = 0;
+    }
+
+    function evaluateWaitWatchdog(
+      now: number,
+      visibleIds: readonly string[],
+    ): { stalled: boolean; stallElapsedMs: number; remainingMs: number } {
+      const snap = measureReadinessProgress(
+        region,
+        visibleIds,
+        ordered.length,
+        persistedSequence,
+      );
+      if (waitingSince === undefined || lastProgressAt === undefined) {
+        waitingSince = now;
+        lastProgressAt = now;
+        seenWaitStates.clear();
+        seenWaitStates.add(snap.stateKey);
+        seenWaitIds.clear();
+        for (const id of snap.visibleIds) {
+          if (seenWaitIds.size < 512) seenWaitIds.add(id);
+        }
+        peakWaitTurns = snap.turnCount;
+        peakWaitNonEmpty = snap.nonEmptyCount;
+        peakWaitChars = snap.totalChars;
+        peakWaitMedia = snap.mediaCount;
+        peakWaitReadyImages = snap.readyImageCount;
+        peakWaitKnown = snap.knownCount;
+        peakWaitAck = snap.acknowledgedCount;
+        return {
+          stalled: false,
+          stallElapsedMs: 0,
+          remainingMs: limits.waitMs,
+        };
+      }
+
+      const hasNewVisibleId = snap.visibleIds.some(
+        (id) => !seenWaitIds.has(id),
+      );
+      const isForwardProgress =
+        !seenWaitStates.has(snap.stateKey) &&
+        (hasNewVisibleId ||
+          snap.turnCount > peakWaitTurns ||
+          snap.nonEmptyCount > peakWaitNonEmpty ||
+          snap.totalChars > peakWaitChars ||
+          snap.mediaCount > peakWaitMedia ||
+          snap.readyImageCount > peakWaitReadyImages ||
+          snap.knownCount > peakWaitKnown ||
+          snap.acknowledgedCount > peakWaitAck);
+
+      if (isForwardProgress) {
+        if (seenWaitStates.size < 256) seenWaitStates.add(snap.stateKey);
+        for (const id of snap.visibleIds) {
+          if (seenWaitIds.size < 512) seenWaitIds.add(id);
+        }
+        peakWaitTurns = Math.max(peakWaitTurns, snap.turnCount);
+        peakWaitNonEmpty = Math.max(peakWaitNonEmpty, snap.nonEmptyCount);
+        peakWaitChars = Math.max(peakWaitChars, snap.totalChars);
+        peakWaitMedia = Math.max(peakWaitMedia, snap.mediaCount);
+        peakWaitReadyImages = Math.max(
+          peakWaitReadyImages,
+          snap.readyImageCount,
+        );
+        peakWaitKnown = Math.max(peakWaitKnown, snap.knownCount);
+        peakWaitAck = Math.max(peakWaitAck, snap.acknowledgedCount);
+        lastProgressAt = now;
+        waitProgressResets++;
+      }
+
+      const stallElapsedMs = Math.max(0, now - lastProgressAt);
+      return {
+        stalled: stallElapsedMs >= limits.waitMs,
+        stallElapsedMs: Math.round(stallElapsedMs),
+        remainingMs: Math.max(0, limits.waitMs - stallElapsedMs),
+      };
+    }
+
+    function diagnoseReadinessStall(
+      phaseLabel: "top-positioning" | "downward-traversal",
+      missingEvidence: string,
+      stallElapsedMs: number,
+    ) {
+      warn(
+        "readiness-stalled",
+        `Capture stalled during ${phaseLabel} (${missingEvidence}) after ${stallElapsedMs} ms without validated progress (limit ${limits.waitMs} ms, progressResets ${waitProgressResets}, known ${ordered.length}, acknowledged ${persistedSequence}).`,
+      );
+    }
 
     let conflictRetries = 0;
     let gapRecoveryAttempts = 0;
@@ -1114,6 +1298,9 @@ export async function captureDynamicChatGPT(
       let windowUnsettled = false;
       let windowStreaming = false;
       let windowBusy = false;
+      let windowAwaitingAsset = false;
+      let windowAwaitingInitial = false;
+      let windowVisibleIds: readonly string[] = [];
       let windowGapRetry = false;
       let windowReadinessRetry = false;
       const maxJobBatches = limits.messages * 4;
@@ -1128,20 +1315,35 @@ export async function captureDynamicChatGPT(
         if (!candidate || turns.some((turn) => scrollHost(turn) !== candidate))
           throw new CaptureStop("invalid-source");
         if (host && host !== candidate) {
-          if (tracer) {
-            tracer.record({
-              kind: "scroll-container",
-              candidateCount: countScrollCandidates(turns[0] ?? main),
-              containerId: tracer.aliasContainer(candidate),
-              category: classifyScrollContainer(candidate, source),
-              changed: true,
-              reason: "container-changed",
-              scrollTop: Math.round(candidate.scrollTop * 10) / 10,
-              scrollHeight: Math.round(candidate.scrollHeight),
-              clientHeight: Math.round(candidate.clientHeight),
-            });
+          if (!hostBoundFromTurn && turns.length > 0 && ordered.length === 0) {
+            scrollEvents?.removeEventListener("scroll", scrolled);
+            host = candidate;
+            hostBoundFromTurn = true;
+            scrollEvents =
+              candidate === source.scrollingElement ? source : candidate;
+            scrollEvents.addEventListener("scroll", scrolled);
+            original = { top: host.scrollTop, left: host.scrollLeft };
+            lastValidatedScrollTop = host.scrollTop;
+            lastValidatedScrollHeight = host.scrollHeight;
+          } else {
+            if (tracer) {
+              tracer.record({
+                kind: "scroll-container",
+                candidateCount: countScrollCandidates(turns[0] ?? main),
+                containerId: tracer.aliasContainer(candidate),
+                category: classifyScrollContainer(candidate, source),
+                changed: true,
+                reason: "container-changed",
+                scrollTop: Math.round(candidate.scrollTop * 10) / 10,
+                scrollHeight: Math.round(candidate.scrollHeight),
+                clientHeight: Math.round(candidate.clientHeight),
+              });
+            }
+            throw new CaptureStop("source-lost");
           }
-          throw new CaptureStop("source-lost");
+        }
+        if (turns.length > 0) {
+          hostBoundFromTurn = true;
         }
         if (!region) {
           region = main;
@@ -1166,25 +1368,51 @@ export async function captureDynamicChatGPT(
           lastValidatedScrollTop = host.scrollTop;
           lastValidatedScrollHeight = host.scrollHeight;
           observer = new MutationObserver((records) => {
+            const hasTurns =
+              visibleTurnCount > 0 ||
+              Boolean(main.querySelector(TURN_CONTAINER_SELECTOR));
             const meaningful = records.some((rec) => {
               const targetEl =
                 rec.target instanceof Element
                   ? rec.target
                   : rec.target.parentElement;
-              if (
-                targetEl?.closest(
-                  'form, textarea, [data-testid^="composer"], [role="tooltip"]',
-                )
-              ) {
+              if (targetEl?.closest(IGNORED_MUTATION_ANCESTOR_SELECTOR)) {
                 return false;
               }
-              if (
-                rec.type === "attributes" &&
-                targetEl?.closest("button") &&
-                !targetEl.closest(
-                  "article, [data-virtualized-turn], [data-turn-key]",
-                )
-              ) {
+              if (rec.type === "attributes") {
+                const attrName = rec.attributeName?.toLowerCase() ?? "";
+                if (!targetEl?.closest(TURN_CONTAINER_SELECTOR)) {
+                  return attrName === "aria-busy";
+                }
+                if (
+                  attrName === "class" ||
+                  attrName === "style" ||
+                  attrName === "tabindex" ||
+                  attrName === "data-state" ||
+                  attrName.startsWith("data-hover")
+                ) {
+                  return false;
+                }
+                return true;
+              }
+              if (hasTurns && !targetEl?.closest(TURN_CONTAINER_SELECTOR)) {
+                if (rec.type === "childList") {
+                  const touchesTurn = (list: NodeList) => {
+                    for (const node of list) {
+                      if (
+                        node instanceof Element &&
+                        (node.matches(TURN_CONTAINER_SELECTOR) ||
+                          Boolean(node.querySelector(TURN_CONTAINER_SELECTOR)))
+                      ) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  };
+                  return (
+                    touchesTurn(rec.addedNodes) || touchesTurn(rec.removedNodes)
+                  );
+                }
                 return false;
               }
               return true;
@@ -1267,39 +1495,54 @@ export async function captureDynamicChatGPT(
             fastPathSkipped: false,
           });
         }
-        if (streaming || busy || unsettled) {
+        const awaitingInitialContent =
+          ordered.length === 0 &&
+          visibleTurnCount === 0 &&
+          (Boolean(busy) || streaming || hasInitialLoadingIndicator(region));
+        if (streaming || busy || unsettled || awaitingInitialContent) {
           const hiddenSchedulingOnly =
-            source.visibilityState === "hidden" && !streaming && !busy;
+            source.visibilityState === "hidden" &&
+            !streaming &&
+            !busy &&
+            !awaitingInitialContent;
+          let remainingMs = limits.sampleMs;
           if (hiddenSchedulingOnly) {
-            waitingSince = undefined;
+            resetWaitWatchdog();
           } else {
-            waitingSince ??= now;
-          }
-          progress(true);
-          if (
-            !hiddenSchedulingOnly &&
-            waitingSince !== undefined &&
-            now - waitingSince >= limits.waitMs
-          )
-            throw new CaptureStop(
-              streaming ? "stream-timeout" : "loading-timeout",
+            const waitEval = evaluateWaitWatchdog(
+              now,
+              obs.visibleMessageIds ?? [],
             );
+            remainingMs = waitEval.remainingMs;
+            progress(true);
+            if (waitEval.stalled) {
+              const missingEvidence = streaming
+                ? "waiting for streaming completion"
+                : awaitingInitialContent
+                  ? "waiting for initial conversation content"
+                  : busy
+                    ? "waiting for busy indicator to clear"
+                    : "waiting for DOM stabilization";
+              diagnoseReadinessStall(
+                "top-positioning",
+                missingEvidence,
+                waitEval.stallElapsedMs,
+              );
+              throw new CaptureStop(
+                streaming ? "stream-timeout" : "loading-timeout",
+              );
+            }
+          }
+          if (hiddenSchedulingOnly) {
+            progress(true);
+          }
           await pause(
-            Math.max(
-              0,
-              Math.min(
-                limits.sampleMs,
-                deadline - now,
-                waitingSince !== undefined
-                  ? limits.waitMs - (now - waitingSince)
-                  : limits.sampleMs,
-              ),
-            ),
+            Math.max(0, Math.min(limits.sampleMs, deadline - now, remainingMs)),
             signal,
           );
           continue;
         }
-        waitingSince = undefined;
+        resetWaitWatchdog();
         for (const { code } of obs.diagnostics) {
           if (
             code === "ambiguous-order" ||
@@ -1432,7 +1675,7 @@ export async function captureDynamicChatGPT(
           probe.detection === "conversation" &&
           (probe.visibleMessageIds ?? []).join("\0") === lastValidatedIdsKey
         ) {
-          waitingSince = undefined;
+          resetWaitWatchdog();
           skipExtraction = true;
           if (host) {
             lastValidatedScrollTop = host.scrollTop;
@@ -1684,10 +1927,21 @@ export async function captureDynamicChatGPT(
           scrollPending ||
           expandedThisSample ||
           now - Math.max(changedAt, movedAt) < limits.sampleMs;
+        const awaitingInitialContent =
+          ordered.length === 0 &&
+          visibleTurnCount === 0 &&
+          (Boolean(busy) || streaming || hasInitialLoadingIndicator(region));
         const awaitingAsset =
           assetCollector?.hasPendingImageWithoutSource() &&
-          (waitingSince === undefined || now - waitingSince < limits.waitMs);
-        if (streaming || busy || unsettled || awaitingAsset) {
+          (lastProgressAt === undefined ||
+            now - lastProgressAt < limits.waitMs);
+        if (
+          streaming ||
+          busy ||
+          unsettled ||
+          awaitingAsset ||
+          awaitingInitialContent
+        ) {
           if (tracer) {
             const visIds = result.visibleMessageIds ?? [];
             const maxScroll = Math.max(
@@ -1705,7 +1959,8 @@ export async function captureDynamicChatGPT(
               mutationCount,
               streaming,
               busy: Boolean(busy),
-              unsettled: unsettled || Boolean(awaitingAsset),
+              unsettled:
+                unsettled || Boolean(awaitingAsset) || awaitingInitialContent,
               atEdge:
                 direction < 0
                   ? host.scrollTop <= EDGE_TOLERANCE_PX
@@ -1727,9 +1982,12 @@ export async function captureDynamicChatGPT(
           windowUnsettled = true;
           windowStreaming = streaming;
           windowBusy = Boolean(busy);
+          windowAwaitingAsset = Boolean(awaitingAsset);
+          windowAwaitingInitial = awaitingInitialContent;
+          windowVisibleIds = result.visibleMessageIds ?? [];
           break;
         }
-        waitingSince = undefined;
+        resetWaitWatchdog();
         for (const { code } of result.diagnostics) {
           if (
             code === "ambiguous-order" ||
@@ -1958,8 +2216,8 @@ export async function captureDynamicChatGPT(
                         const nowCheck = performance.now();
                         if (
                           (!src || Boolean(img && !img.complete)) &&
-                          (waitingSince === undefined ||
-                            nowCheck - waitingSince < limits.waitMs)
+                          (lastProgressAt === undefined ||
+                            nowCheck - lastProgressAt < limits.waitMs)
                         ) {
                           awaitingAckImage = true;
                           break;
@@ -1984,6 +2242,8 @@ export async function captureDynamicChatGPT(
                 }
                 if (awaitingAckImage) {
                   windowUnsettled = true;
+                  windowAwaitingAsset = true;
+                  windowVisibleIds = result.visibleMessageIds ?? [];
                   break;
                 }
                 if (assetMatches) {
@@ -2602,33 +2862,40 @@ export async function captureDynamicChatGPT(
         const hiddenSchedulingOnly =
           source.visibilityState === "hidden" &&
           !windowStreaming &&
-          !windowBusy;
+          !windowBusy &&
+          !windowAwaitingInitial;
+        let remainingMs = limits.sampleMs;
         if (hiddenSchedulingOnly) {
-          waitingSince = undefined;
+          resetWaitWatchdog();
+          progress(true);
+          maybeHeartbeat();
         } else {
-          waitingSince ??= now;
+          const waitEval = evaluateWaitWatchdog(now, windowVisibleIds);
+          remainingMs = waitEval.remainingMs;
+          progress(true);
+          maybeHeartbeat();
+          if (waitEval.stalled) {
+            const missingEvidence = windowStreaming
+              ? "waiting for streaming completion"
+              : windowAwaitingInitial
+                ? "waiting for initial conversation content"
+                : windowAwaitingAsset
+                  ? "waiting for accessible visual assets"
+                  : windowBusy
+                    ? "waiting for busy indicator to clear"
+                    : "waiting for DOM stabilization";
+            diagnoseReadinessStall(
+              "downward-traversal",
+              missingEvidence,
+              waitEval.stallElapsedMs,
+            );
+            throw new CaptureStop(
+              windowStreaming ? "stream-timeout" : "loading-timeout",
+            );
+          }
         }
-        progress(true);
-        maybeHeartbeat();
-        if (
-          !hiddenSchedulingOnly &&
-          waitingSince !== undefined &&
-          now - waitingSince >= limits.waitMs
-        )
-          throw new CaptureStop(
-            windowStreaming ? "stream-timeout" : "loading-timeout",
-          );
         await pause(
-          Math.max(
-            0,
-            Math.min(
-              limits.sampleMs,
-              deadline - now,
-              waitingSince !== undefined
-                ? limits.waitMs - (now - waitingSince)
-                : limits.sampleMs,
-            ),
-          ),
+          Math.max(0, Math.min(limits.sampleMs, deadline - now, remainingMs)),
           signal,
         );
         continue;

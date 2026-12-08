@@ -34,6 +34,7 @@ describe("M2-08D-COV-FIX diagnostic impact and dynamic coverage classification",
       "unsafe-link",
       "math-malformed",
       "missing-content",
+      "readiness-stalled",
     ]) {
       expect(classifyDiagnosticImpact(code)).toBe("omission");
     }
