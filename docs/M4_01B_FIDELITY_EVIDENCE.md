@@ -632,3 +632,18 @@ Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7
   - Directly inspected both rendered A4 PDFs (`129,119 B` Light, `129,116 B` Dark, `1` page each, `0` outbound requests, `0 px` overflow, searchable text layer confirmed): inline quadratic, integral, 3×3 `bmatrix` (full-height stretched `[ ]`), column vector `pmatrix` (full-height stretched `( )`), 2×2 `vmatrix`, piecewise `cases` (full-height stretched `{`), `aligned` simultaneous equations, table-cell Softmax, and safe escaped fallback boxes for invalid (`\unknowncommand{x} + 1`) and hostile (`\href{javascript:...}{bad}`) TeX all rendered crisply in both themes.
   - *Honest visual note:* KaTeX MathML emits U+2223 (`∣`) for `vmatrix` vertical bars, which Cambria Math renders at single-line height rather than vertically stretched; the 2×2 determinant grid and bars remain aligned, legible, and searchable.
 - **Full ADR 043 verification (`187/187`, Node.js 26.8.1, `0` retries):** `pnpm typecheck` (`0`), `pnpm lint` (`0`), **`76/76` Vitest** (`15/15` files, `3.84 s`), **`1.11 MB`** build (`permissions: ["activeTab", "scripting"]`), **`80/80` Chromium integration** (`2.6 m`, preflight RAM `1,208.9 MiB`), **`31/31` `pnpm test:e2e`** (`6.4 m`, preflight RAM `1,202.1 MiB`), and `git diff --check` (`0`). Live Windows Chrome verification on *Explain Agentic AI* and all open V1/P0 items (`verify_gemini.py`, M4-01N overlap/cache concerns, unsupported bar chart, `IMG-12` 5 external images, citations, multilingual verification, DOCX, and all V1 release gates) remain preserved.
+
+### Working Checkpoint B02 & Owner Manual M4-02 PDF Verification (2026-12-08)
+
+- **Working Checkpoint B02:** Branch `feature/m4-pdf-export`, commit `bf64b7e21582bac09758dcd851c6b9f47ac7d337` (`1.11 MB` build, `187/187` automated tests, `permissions: ["activeTab", "scripting"]`), **retaining Protected Baseline B01** (`3d7f0e2d2606bc695c00a1dc46114e129c137203`, `842.54 kB`, `181/181`).
+- **Owner manual Light-mode PDF verification (*Explain Agentic AI*):**
+  - **Page count:** `80` pages.
+  - **Completeness & baseline integrity:** All `9` expected message headers, all `12` long-content checkpoints, and the generated raster image are preserved.
+  - **Math improvements confirmed:** Determinant, piecewise function, and aligned equations now render as formatted mathematics.
+  - **Remaining math defect:** The combined 3×3 matrix and column vector on page 14 still render as raw LaTeX.
+- **Deferred open P1 issue (`M4-02A / DEF-01`):** Registered as an **open P1 issue**, deferred by owner for later review during advanced content fidelity work.
+- **Retained technical concerns:**
+  1. **Determinant delimiter height:** KaTeX MathML emits U+2223 (`∣`) for `vmatrix` bars, which Cambria Math renders at single-line height rather than stretched to full matrix height.
+  2. **KaTeX strictness:** `strict: false` permits permissive TeX constructs without strict-mode diagnostics and should be reviewed during `M4-02A` / advanced fidelity work.
+  3. **Rendering budgets:** Per-equation (`8,192` chars, brace depth `48`, sanitized MathML `32,768` chars) and per-document (`500` equations, `2,000,000` aggregate chars) ceilings remain provisional and unbenchmarked at 1,000-page scale.
+- **Acceptance criteria & release gates:** **`AC-07` and all other unverified acceptance criteria remain open.** All outstanding P0 issues (`verify_gemini.py`, M4-01N overlap/cache integrity concerns, unsupported SVG bar chart, `IMG-12` 5 external images, citations, multilingual verification, DOCX, generic adapter, and all V1 release gates) remain preserved.
