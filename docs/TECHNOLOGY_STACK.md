@@ -8,7 +8,7 @@ Baseline choices: TypeScript strict, WXT + React, Vite through WXT, MV3, pnpm, N
 | Mozilla Readability | generic main content | no loss of equations/tables; use clone, fallback |
 | DOMPurify | HTML/SVG sanitization | malicious markup and safe math/media fixtures |
 | unified/remark + remark-gfm/math | Markdown | correct escaping, nested content, LaTeX/HTML fallbacks |
-| KaTeX / MathJax | local equation rendering | complex math, safety, fonts, SVG fallbacks |
+| KaTeX (`katex@0.19.1`, MIT) | approved offline MathML-only PDF math fallback (ADR 062; MathJax not introduced in production) | complex math, strict MathML sanitization, zero remote fonts/CDNs, bounded resources, print-preview-only chunk (`+~260 kB`) |
 | docx.js | OOXML and OMML | actual Word editable math, native tables, valid package |
 | PDFKit + fontkit | archived direct PDF experiment, deferred for V1 | reconsider only with verified fonts, shaping, layout and resource evidence |
 | pdf-lib | PDF merge/manipulation candidate | measured fidelity, no primary layout assumption |

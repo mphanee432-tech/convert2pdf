@@ -122,6 +122,16 @@ function buildRepresentativeSnapshot() {
             },
           },
           {
+            id: "eq-tex-fallback",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "latex",
+              originalLatex: "\\unsupportedtexcmd{x}",
+              displayMode: true,
+            },
+          },
+          {
             id: "code-wide",
             provenance: p(),
             type: "code",

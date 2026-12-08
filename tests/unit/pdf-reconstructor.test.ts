@@ -263,6 +263,16 @@ test("M4-01-AC-03/04/09: enforces strict HTML escaping, URL/asset validation, Ma
             },
           },
           {
+            id: "eq-latex-unsupported",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "latex",
+              originalLatex: "\\unsupportedtexcmd{x}",
+              displayMode: true,
+            },
+          },
+          {
             id: "img-ok",
             provenance: p(),
             type: "image",
@@ -441,7 +451,7 @@ test("M4-01C (C02): strips safe <annotation> inside <semantics> for native MathM
           math: {
             sourceKind: "latex",
             displayMode: true,
-            originalLatex: "\\alpha + \\beta",
+            originalLatex: "\\unsupportedmacro{x}",
           },
         },
       ],
@@ -454,7 +464,7 @@ test("M4-01C (C02): strips safe <annotation> inside <semantics> for native MathM
   expect(res.html).toContain('data-math-kind="latex-mathml"');
   expect(res.html).not.toContain("<annotation");
   expect(res.html).toContain('data-math-kind="latex-fallback"');
-  expect(res.html).toContain("\\alpha + \\beta");
+  expect(res.html).toContain("\\unsupportedmacro{x}");
   const fallbackDiags = res.diagnostics.filter(
     (d) => d.code === "pdf-latex-fallback",
   );

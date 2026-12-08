@@ -10,6 +10,10 @@ import type {
   TableCell,
 } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
+import {
+  createKatexRenderBudget,
+  renderLatexToSafeMathML,
+} from "./math-render";
 import { adaptSvgForPdfTheme } from "./svg-theme";
 
 export type PdfPaperSize = "A4" | "Letter";
@@ -95,6 +99,7 @@ const SAFE_MATHML_TAGS = new Set([
   "mfenced",
   "mstyle",
   "mpadded",
+  "mphantom",
   "menclose",
   "mmultiscripts",
   "mprescripts",
@@ -114,6 +119,14 @@ const SAFE_MATHML_ATTRS = new Set([
   "rowalign",
   "columnspan",
   "rowspan",
+  "rowspacing",
+  "columnspacing",
+  "rowlines",
+  "columnlines",
+  "equalrows",
+  "equalcolumns",
+  "frame",
+  "framespacing",
   "accent",
   "accentunder",
   "displaystyle",
@@ -126,6 +139,12 @@ const SAFE_MATHML_ATTRS = new Set([
   "open",
   "close",
   "separators",
+  "symmetric",
+  "maxsize",
+  "minsize",
+  "movablelimits",
+  "form",
+  "largeop",
 ]);
 
 const SAFE_MATHML_ATTR_VAL = /^[a-zA-Z0-9._%+: /\-(),[\]{}|]+$/u;
@@ -197,7 +216,7 @@ export function sanitizePresentationMathML(markup: string): string | null {
   const trimmed = markup.trim();
   if (
     !trimmed ||
-    trimmed.length > 16_384 ||
+    trimmed.length > 32_768 ||
     !/^<math(?:\s[^<>]*)?>/iu.test(trimmed) ||
     !/<\/math>$/iu.test(trimmed)
   ) {
@@ -671,11 +690,21 @@ html, body {
   padding: 4pt 0;
   text-align: center;
   overflow-wrap: anywhere;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 .pdf-math-native {
-  font-size: 12pt;
+  font-size: 11.5pt;
   line-height: 1.7;
   color: var(--pdf-fg);
+}
+.pdf-math-native math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", math, serif;
+  max-width: 100%;
+}
+.pdf-table .pdf-math-native {
+  font-size: 10pt;
+  line-height: 1.5;
 }
 .pdf-math-inline {
   display: inline-block;
@@ -761,6 +790,7 @@ export async function reconstructDocumentToPrintHtml(
   const referencedAssetIds = new Set<string>();
   const svgLightSurfaceIds = new Set<string>();
   const adaptedSvgs: Record<string, string> = {};
+  const katexBudget = createKatexRenderBudget();
 
   for (const ref of reader.assets) {
     signal?.throwIfAborted();
@@ -870,11 +900,31 @@ export async function reconstructDocumentToPrintHtml(
           return `<${tag} class="${baseCls} pdf-math-native" data-math-kind="latex-mathml" data-math-source="${escapeHtml(math.originalLatex)}">${safeDerived}</${tag}>`;
         }
       }
-      warn(
-        "pdf-latex-fallback",
-        "LaTeX equation without safely renderable MathML rendered as verbatim LaTeX source fallback in M4-01.",
-        blockId,
+      // Priority 2 (M4-02): Offline bounded KaTeX MathML fallback with strict sanitization.
+      const katexOut = renderLatexToSafeMathML(
+        math.originalLatex,
+        display,
+        sanitizePresentationMathML,
+        katexBudget,
+        signal,
       );
+      if (katexOut.ok) {
+        return `<${tag} class="${baseCls} pdf-math-native" data-math-kind="katex-mathml" data-math-source="${escapeHtml(math.originalLatex)}">${katexOut.mathml}</${tag}>`;
+      }
+      if (math.fallbackAssetId) {
+        warn(
+          "pdf-math-visual-fallback",
+          "LaTeX equation could not be rendered as MathML; visual fallback used.",
+          blockId,
+        );
+        return renderAssetImage(
+          math.fallbackAssetId,
+          "Mathematical equation",
+          blockId,
+          !display,
+        );
+      }
+      warn("pdf-latex-fallback", katexOut.reason, blockId);
       return `<${tag} class="${baseCls} pdf-math-fallback" data-math-kind="latex-fallback">${escapeHtml(math.originalLatex)}</${tag}>`;
     }
 
