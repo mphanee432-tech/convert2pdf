@@ -152,3 +152,11 @@ These V1 clarifications extend CNT, GPT, MAT, CAP and SEC traceability. Implemen
 | IMG-16 | Handle large images within validated resource limits. |
 | IMG-17 | Preserve mathematical visual fallbacks and retain original source where available. |
 | IMG-18 | Diagnose inaccessible or unsupported images explicitly. |
+
+## First PDF release vs. deferred feature scope (ADR 064)
+
+All requirement IDs above remain preserved for traceability; none are deleted or marked passed when deferred.
+
+- **Applicable to first ChatGPT-to-PDF release (full or ChatGPT/PDF-scoped):** `CAP-001` (ChatGPT conversation), `CAP-002` (ChatGPT main content), `CAP-003–018`, `CNT-001–020`, `MAT-001–011`, `MAT-013–014`, `GPT-001–012`, `EXP-001`, `EXP-005–006`, `EXP-010` (same-session PDF re-export), `EXP-011`, `EXP-013`, `FMT-001–007`, `FMT-011`, `UI-001`, `UI-003–010`, `UI-012` (only if ever approved; currently unused), `SEC-001–013`, `IMG-01–18` (with ADR 063 exclusion for supplementary external search/recommendation thumbnails).
+- **Deferred to subsequent releases (exclusively DOCX, generic websites, or multi-format export-all):** `EXP-002` (DOCX), `EXP-004` (multi-format export-all), `MAT-012` (native Word OMML), and generic-website portions of `CAP-001–002`. (`EXP-014` direct PDF remains deferred per ADR 035.)
+- **Requires explicit owner decision for first release:** First-release UI visibility of existing Markdown export (`EXP-003`, `EXP-007–008`; implementation and tests preserved), manual intermediate JSON (`EXP-009`), downloadable conversion report (`EXP-012`), native-print header/footer/page-number/TOC expectations (`FMT-008–010`), standalone Settings page (`UI-002`), and strict-mode unknown-coverage blocking policy (`UI-011`).
