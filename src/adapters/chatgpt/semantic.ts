@@ -16,7 +16,19 @@ import type {
 import { observeChatGPT, type ExtractionBatch } from "./static";
 import { mathRoot, readMath } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
+import { extractCodeMirrorSnapshot } from "./codemirror";
 import type { AssetReference } from "../../document";
+
+export type PendingVirtualizedCode = {
+  blockId: string;
+  messageId?: string;
+  cmContent: Element;
+  partialValue: string;
+  extractLineText: (lineEl: Element) => {
+    value: string;
+    hadUnsupported: boolean;
+  };
+};
 
 export type VisualOccurrenceDescriptor = {
   kind: "image" | "svg" | "canvas";
@@ -134,6 +146,7 @@ export function captureChatGPTDocument(
     assets?: AssetCollector;
     batch?: ExtractionBatch;
     acknowledgedIds?: ReadonlySet<string>;
+    deferVirtualizedCodeRecovery?: boolean;
   },
 ) {
   const blocks: Block[] = [];
@@ -141,6 +154,7 @@ export function captureChatGPTDocument(
   const diagnosticsByMessageId = new Map<string, Diagnostic[]>();
   const scopedDiagKeys = new Set<string>();
   const emptyMessageIds = new Set<string>();
+  const pendingVirtualizedCode: PendingVirtualizedCode[] = [];
   const documentId = crypto.randomUUID();
   const capturedAt = new Date().toISOString();
   let order = 0;
@@ -664,36 +678,32 @@ export function captureChatGPTDocument(
             return contents[0]!;
           }
         }
+        if (element.matches("pre")) {
+          const editors = [...element.querySelectorAll(".cm-editor")];
+          if (editors.length === 1) {
+            const contents = [...editors[0]!.querySelectorAll(".cm-content")];
+            if (
+              contents.length === 1 &&
+              contents[0]!.querySelector(":scope > .cm-line")
+            ) {
+              return contents[0]!;
+            }
+          }
+        }
         return null;
       }
 
       function extractCodeMirrorText(cmContent: Element): {
         value: string;
         hadUnsupported: boolean;
+        hasAnyGap: boolean;
       } {
-        const lines: string[] = [];
-        let hadUnsupported = false;
-        const lineEls = [...cmContent.children].filter((c) =>
-          c.matches(".cm-line"),
-        );
-        for (const lineEl of lineEls) {
-          // CodeMirror represents blank lines as <div class="cm-line"><br></div>
-          const meaningfulChildren = [...lineEl.childNodes].filter(
-            (n) => n.nodeType !== Node.COMMENT_NODE,
-          );
-          if (
-            meaningfulChildren.length === 1 &&
-            meaningfulChildren[0] instanceof Element &&
-            meaningfulChildren[0].matches("br")
-          ) {
-            lines.push("");
-            continue;
-          }
-          const res = codeText(lineEl);
-          if (res.hadUnsupported) hadUnsupported = true;
-          lines.push(res.value);
-        }
-        return { value: lines.join("\n"), hadUnsupported };
+        const snap = extractCodeMirrorSnapshot(cmContent, codeText);
+        return {
+          value: snap.lines.join("\n"),
+          hadUnsupported: snap.hadUnsupported,
+          hasAnyGap: snap.hasAnyGap,
+        };
       }
 
       function isStandaloneBlockCode(
@@ -988,7 +998,8 @@ export function captureChatGPTDocument(
               cmContent,
               node.parentElement,
             );
-            const { value, hadUnsupported } = extractCodeMirrorText(cmContent);
+            const { value, hadUnsupported, hasAnyGap } =
+              extractCodeMirrorText(cmContent);
             if (!value && hadUnsupported) {
               children.push(
                 unsupported(
@@ -997,6 +1008,23 @@ export function captureChatGPTDocument(
                 ),
               );
             } else {
+              if (hasAnyGap) {
+                pendingVirtualizedCode.push({
+                  blockId: origin.id,
+                  ...(metadata.sourceId
+                    ? { messageId: metadata.sourceId }
+                    : {}),
+                  cmContent,
+                  partialValue: value,
+                  extractLineText: codeText,
+                });
+                if (!traversal?.deferVirtualizedCodeRecovery) {
+                  issue(
+                    "code-virtualized-incomplete",
+                    "A virtualized code block had unmaterialized lines that could not be recovered.",
+                  );
+                }
+              }
               children.push({
                 ...origin,
                 type: "code",
@@ -1239,6 +1267,43 @@ export function captureChatGPTDocument(
         if (element.matches("blockquote"))
           return { ...origin, type: "blockquote", children: nonempty(element) };
         if (element.matches("pre")) {
+          const preCmContent = findCodeMirrorContent(element);
+          if (preCmContent) {
+            const language = extractCodeLanguage(
+              element,
+              preCmContent,
+              preCmContent.closest(".cm-editor"),
+            );
+            const { value, hadUnsupported, hasAnyGap } =
+              extractCodeMirrorText(preCmContent);
+            if (!value && hadUnsupported) {
+              return unsupported(
+                element,
+                "Structured content inside code was omitted.",
+              );
+            }
+            if (hasAnyGap) {
+              pendingVirtualizedCode.push({
+                blockId: origin.id,
+                ...(metadata.sourceId ? { messageId: metadata.sourceId } : {}),
+                cmContent: preCmContent,
+                partialValue: value,
+                extractLineText: codeText,
+              });
+              if (!traversal?.deferVirtualizedCodeRecovery) {
+                issue(
+                  "code-virtualized-incomplete",
+                  "A virtualized code block had unmaterialized lines that could not be recovered.",
+                );
+              }
+            }
+            return {
+              ...origin,
+              type: "code",
+              value,
+              ...(language ? { language } : {}),
+            };
+          }
           const wrappedCode = findWrappedCodeElement(element);
           const directCodes: Element[] = [];
           if (!wrappedCode) {
@@ -1450,6 +1515,7 @@ export function captureChatGPTDocument(
       diagnosticsByMessageId,
       unscopedDiagnostics,
       emptyMessageIds,
+      pendingVirtualizedCode,
       totalVisibleMessages: observed.totalVisibleMessages,
       visibleMessageIds: observed.visibleMessageIds,
       visualsByMessageId,
@@ -1471,6 +1537,7 @@ export function captureChatGPTDocument(
     diagnosticsByMessageId,
     unscopedDiagnostics,
     emptyMessageIds,
+    pendingVirtualizedCode,
     totalVisibleMessages: observed.totalVisibleMessages,
     visibleMessageIds: observed.visibleMessageIds,
   };

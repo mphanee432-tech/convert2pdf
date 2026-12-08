@@ -21,6 +21,7 @@ import {
 import { observeChatGPT } from "./static";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
+import { recoverVirtualizedCodeMirror } from "./codemirror";
 import {
   CaptureTraceRecorder,
   classifyScrollContainer,
@@ -906,6 +907,7 @@ export async function captureDynamicChatGPT(
   let activeReadinessRetryIds = new Set<string>();
   const persistedAssetIds = new Set<string>();
   const acknowledgedIds = new Set<string>();
+  const recoveredCodeByMsgId = new Map<string, string[]>();
   const diagnostics = new Map<string, Diagnostic>();
   const acknowledgedDiagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
@@ -1842,6 +1844,7 @@ export async function captureDynamicChatGPT(
         }
         const result = captureChatGPTDocument(source, signal, {
           assets: assetCollector,
+          deferVirtualizedCodeRecovery: true,
           ...(incremental
             ? {
                 batch: {
@@ -2006,6 +2009,107 @@ export async function captureDynamicChatGPT(
         const preRewriteBlocks = result.snapshot.blocks;
         const visualsByMessageId = result.visualsByMessageId;
         let windowBlocks = preRewriteBlocks;
+        let effectivePreRewriteBlocks = preRewriteBlocks;
+
+        // M4-01N Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
+        // before asset resolution, readiness checks, or acknowledgment.
+        if (result.pendingVirtualizedCode?.length) {
+          const codeValueUpdates = new Map<string, string>();
+          const seenCodeIdxByMsg = new Map<string, number>();
+          const replaceCodeValues = (list: Block[]): Block[] =>
+            list.map((b): Block => {
+              if (b.type === "code") {
+                const updated = codeValueUpdates.get(b.id);
+                return updated !== undefined ? { ...b, value: updated } : b;
+              }
+              if (b.type === "conversation-message") {
+                return { ...b, children: replaceCodeValues(b.children) };
+              }
+              if (b.type === "blockquote") {
+                return { ...b, children: replaceCodeValues(b.children) };
+              }
+              if (b.type === "figure") {
+                return { ...b, children: replaceCodeValues(b.children) };
+              }
+              if (b.type === "widget") {
+                return { ...b, children: replaceCodeValues(b.children) };
+              }
+              if (b.type === "list") {
+                return {
+                  ...b,
+                  items: b.items.map((item) => replaceCodeValues(item)),
+                };
+              }
+              if (b.type === "table") {
+                return {
+                  ...b,
+                  rows: b.rows.map((row) =>
+                    row.map((cell) => ({
+                      ...cell,
+                      children: replaceCodeValues(cell.children),
+                    })),
+                  ),
+                };
+              }
+              return b;
+            });
+
+          for (const pendingCode of result.pendingVirtualizedCode) {
+            if (signal?.aborted) throw new CaptureStop("cancelled");
+            const msgId = pendingCode.messageId;
+            const occIdx = msgId ? (seenCodeIdxByMsg.get(msgId) ?? 0) : 0;
+            if (msgId) seenCodeIdxByMsg.set(msgId, occIdx + 1);
+
+            if (incremental && msgId && acknowledgedIds.has(msgId)) {
+              const priorRecovered = recoveredCodeByMsgId.get(msgId)?.[occIdx];
+              if (
+                priorRecovered !== undefined &&
+                pendingCode.partialValue.length > 0 &&
+                priorRecovered.includes(pendingCode.partialValue)
+              ) {
+                codeValueUpdates.set(pendingCode.blockId, priorRecovered);
+              }
+              continue;
+            }
+
+            const recovered = await recoverVirtualizedCodeMirror(
+              pendingCode.cmContent,
+              pendingCode.extractLineText,
+              {
+                signal,
+                deadline,
+                maxChars: Math.min(120_000, limits.characters),
+              },
+            );
+            if (!sameSource()) throw new CaptureStop("source-lost");
+            if (recovered.ok) {
+              codeValueUpdates.set(pendingCode.blockId, recovered.value);
+              if (msgId) {
+                const arr = recoveredCodeByMsgId.get(msgId) ?? [];
+                arr[occIdx] = recovered.value;
+                recoveredCodeByMsgId.set(msgId, arr);
+              }
+            } else {
+              const diag: Diagnostic = {
+                code: "code-virtualized-incomplete",
+                message: recovered.reason,
+                severity: "warning",
+              };
+              if (msgId) {
+                const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
+                list.push(diag);
+                result.diagnosticsByMessageId?.set(msgId, list);
+              } else {
+                warn(diag.code, diag.message);
+              }
+            }
+          }
+
+          if (codeValueUpdates.size > 0) {
+            effectivePreRewriteBlocks = replaceCodeValues(preRewriteBlocks);
+            windowBlocks = effectivePreRewriteBlocks;
+          }
+        }
         const sourceOrigin =
           URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
         const windowAssetDiags: Diagnostic[] = [];
@@ -2053,7 +2157,7 @@ export async function captureDynamicChatGPT(
             }
           }
           // Only rewrite unacknowledged blocks; acknowledged blocks use comparison-only placeholders.
-          windowBlocks = preRewriteBlocks.map((blk) => {
+          windowBlocks = effectivePreRewriteBlocks.map((blk) => {
             const msgId = blk.provenance.sourceId;
             if (incremental && msgId && acknowledgedIds.has(msgId)) return blk;
             return rewriteBlockAssetIds(
@@ -2147,7 +2251,7 @@ export async function captureDynamicChatGPT(
         for (let idx = 0; idx < windowBlocks.length; idx++) {
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const block = windowBlocks[idx]!;
-          const preBlock = preRewriteBlocks[idx]!;
+          const preBlock = effectivePreRewriteBlocks[idx]!;
           const id = block.provenance.sourceId;
           if (!id) throw new CaptureStop("missing-identity");
           if (windowIds.has(id))

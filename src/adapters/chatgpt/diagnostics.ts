@@ -49,6 +49,7 @@ export const KNOWN_OMISSION_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "duplicate-identity",
   "unsupported-content",
   "missing-content",
+  "code-virtualized-incomplete",
   "unsafe-link",
   "document-title-required",
   // Asset omissions
