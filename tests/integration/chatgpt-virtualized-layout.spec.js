@@ -866,6 +866,16 @@ test("M2-08D5: recovers from transient pre-persistence hydration and brief ackno
         <div data-final-response=""><div data-response-body=""><div data-dil-response="" data-dil-message-id="m-a-1"><p>Original reply</p></div></div></div>
       </div>
     </div></div></main>`;
+    document
+      .getElementById("sc")
+      .firstElementChild.insertAdjacentHTML(
+        "beforeend",
+        Array.from(
+          { length: 4 },
+          (_, i) =>
+            `<article data-testid="conversation-turn-${i + 2}"><div data-message-author-role="user" data-message-id="extra-${i}"><p>Extra turn</p></div></article>`,
+        ).join(""),
+      );
     let didMutate = false;
     const mutated = await dyn.captureDynamicChatGPT(document, {
       allowDetailsExpansion: false,
@@ -1657,7 +1667,7 @@ test("M2-08D-ST-FIX2 (REG-07–REG-11): short conversation, retained-tail assets
 
     // REG-10: Late insertion into already-acknowledged prefix still hard-fails with insertionKind
     scroller.innerHTML =
-      [1, 2, 3, 4]
+      [1, 2, 3, 4, 5, 6]
         .map(
           (n) =>
             `<article data-testid="conversation-turn-${n}" style="min-height: 260px;"><div data-message-author-role="user" data-message-id="ack-${n}"><p>Ack ${n}</p></div></article>`,
@@ -2034,17 +2044,14 @@ test("M2-08D-LIVE-DIAG (DIAG-LIVE-01–07): bounded privacy-safe trace for windo
       mk("canary-raw-msg-id-77-5", "CANARY_SECRET_BODY_99 tail five", "user"),
     ].join("");
     scroller.scrollTop = 0;
-    let gapTicks = 0;
+    let persisted = false;
     const onGap = () => {
-      if (scroller.scrollTop > 0) {
-        gapTicks++;
-        if (gapTicks >= 2) {
-          list1.innerHTML = mk(
-            "canary-raw-msg-id-77-99",
-            "CANARY_ALT_55 post-gap secret",
-            "assistant",
-          );
-        }
+      if (scroller.scrollTop > 0 && persisted) {
+        list1.innerHTML = mk(
+          "canary-raw-msg-id-77-99",
+          "CANARY_ALT_55 post-gap secret",
+          "assistant",
+        );
       }
     };
     scroller.addEventListener("scroll", onGap);
@@ -2054,7 +2061,9 @@ test("M2-08D-LIVE-DIAG (DIAG-LIVE-01–07): bounded privacy-safe trace for windo
       scope: "entire",
       trace: true,
       limits: { sampleMs: 20, waitMs: 500, timeMs: 8000, steps: 40 },
-      async onPersistBlock() {},
+      async onPersistBlock() {
+        persisted = true;
+      },
     });
     scroller.removeEventListener("scroll", onGap);
 
@@ -3927,6 +3936,9 @@ test("M2-08D-OMF-H05 (H05 / HARDEN-12–13): directly measures bounded diagnosti
       makeSvgTurn(1) +
       makeSvgTurn(2) +
       makeSvgTurn(3) +
+      makeSvgTurn(4) +
+      makeSvgTurn(5) +
+      makeSvgTurn(6) +
       `<div style="height: 1400px;"></div>`;
     scroller.scrollTop = 0;
     let conflictMutated = false;

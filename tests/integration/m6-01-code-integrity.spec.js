@@ -17,6 +17,16 @@ test.beforeAll(async () => {
   const built = await build({
     configFile: false,
     logLevel: "silent",
+    plugins: [
+      {
+        name: "expose-recovery-in-test-bundle",
+        transform(code, id) {
+          if (id.endsWith("/src/adapters/chatgpt/dynamic.ts")) {
+            return code + "\nexport { recoverVirtualizedCodeMirror };";
+          }
+        },
+      },
+    ],
     build: {
       write: false,
       lib: {
@@ -78,7 +88,7 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
   await mountShell(page, "M6-01 Recovery Hardening");
 
   const out = await page.evaluate(async () => {
-    const { captureDynamicChatGPT } =
+    const { captureDynamicChatGPT, recoverVirtualizedCodeMirror } =
       await import("https://chatgpt.com/bundle/dynamic.js");
     const outerScroller = document.getElementById("scroller");
     const win = document.getElementById("win");
@@ -135,26 +145,30 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
     // Window A (scrollTop=0): ["start()", "pass", "pass"] + trailing gap
     // Window B (scrollTop>0): leading gap + ["pass", "pass", "end()"]
     // Both k=2 and k=1 match! Must NEVER silently collapse 3 "pass" lines into 2.
-    const ambiguousRepeat = await runSingle(
-      `<div class="cm-editor" data-language="python"><div class="cm-scroller" id="amb-sc" style="height:60px;overflow-y:auto"><div class="cm-content" id="amb-c"></div></div></div>`,
-      () => {
-        const sc = document.getElementById("amb-sc");
-        const c = document.getElementById("amb-c");
-        const render = () => {
-          if (sc.scrollTop === 0) {
-            c.innerHTML =
-              renderLines(["start()", "pass", "pass"]) +
-              '<div class="cm-gap" style="height:40px"></div>';
-          } else {
-            c.innerHTML =
-              '<div class="cm-gap" style="height:40px"></div>' +
-              renderLines(["pass", "pass", "end()"]);
-          }
-        };
-        sc.addEventListener("scroll", render);
-        render();
-      },
-    );
+    const runAmbiguous = (repeated) =>
+      runSingle(
+        `<div class="cm-editor" data-language="python"><div class="cm-scroller" id="amb-sc" style="height:60px;overflow-y:auto"><div class="cm-content" id="amb-c"></div></div></div>`,
+        () => {
+          const sc = document.getElementById("amb-sc");
+          const c = document.getElementById("amb-c");
+          const render = () => {
+            if (sc.scrollTop === 0) {
+              c.innerHTML =
+                renderLines(["start()", repeated, repeated]) +
+                '<div class="cm-gap" style="height:40px"></div>';
+            } else {
+              c.innerHTML =
+                '<div class="cm-gap" style="height:40px"></div>' +
+                renderLines([repeated, repeated, "end()"]);
+            }
+          };
+          sc.addEventListener("scroll", render);
+          render();
+        },
+      );
+
+    const ambiguousRepeat = await runAmbiguous("pass");
+    const ambiguousBlank = await runAmbiguous("");
 
     // 2. M6-01-AC02: Same 5-line ground truth WITH trustworthy explicit line numbers (1..5)
     // MUST recover all 3 "pass" lines faithfully!
@@ -216,18 +230,39 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
       `<div class="cm-editor" data-language="python"><div class="cm-scroller" id="inv-sc" style="height:60px;overflow-y:auto"><div class="cm-content" id="inv-c">${renderLines(["l1", "l2"], ["1", "2px"])}<div class="cm-gap" style="height:40px"></div></div></div></div>`,
     );
 
-    // 7. M6-01-AC09: Detached .cm-content WITHOUT .cm-editor MUST NOT walk up and scroll outer #scroller!
-    let outerScrollMutations = 0;
+    const invalidNumbers = [];
+    for (const numbers of [
+      [1, 1],
+      [1, "1.5"],
+      [1, "9007199254740992"],
+      [2, 3],
+    ]) {
+      invalidNumbers.push(
+        await runSingle(
+          `<div class="cm-editor"><div class="cm-scroller"><div class="cm-content">${renderLines(["a", "b"], numbers)}<div class="cm-gap" style="height:40px"></div></div></div></div>`,
+        ),
+      );
+    }
+
+    // Compare direct recovery with capture so ordinary conversation traversal cannot mask an editor scroll.
     const noEditorBoundary = await runSingle(
       `<div style="height:600px"><div class="cm-content"><div class="cm-line">only_line</div><div class="cm-gap" style="height:400px"></div></div></div>`,
-      () => {
-        outerScroller.scrollTop = 50;
-        outerScroller.addEventListener("scroll", () => {
-          outerScrollMutations++;
-        });
-      },
+      undefined,
       { initialOuterScroll: 50 },
     );
+    const originalOuterTop = outerScroller.scrollTop;
+    let outerRecoveryScrolls = 0;
+    const outerScrollTo = outerScroller.scrollTo.bind(outerScroller);
+    outerScroller.scrollTo = (options) => {
+      outerRecoveryScrolls++;
+      outerScrollTo(options);
+    };
+    const directNoBoundary = await recoverVirtualizedCodeMirror(
+      win.querySelector(".cm-content"),
+      (line) => ({ value: line.textContent, hadUnsupported: false }),
+    );
+    delete outerScroller.scrollTo;
+    const outerTopUnchanged = outerScroller.scrollTop === originalOuterTop;
 
     // 8. Intermediate gap MUST NOT concatenate "line 1" and "line 99" as if contiguous
     const intermediateNoConcat = await runSingle(
@@ -236,17 +271,17 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
 
     // 9. Unsupported child element (<iframe>) inside a virtualized .cm-line -> MUST emit warning (never silently drop)
     const unsupportedInLine = await runSingle(
-      `<div class="cm-editor" data-language="python"><div class="cm-scroller" id="unsup-sc" style="height:60px;overflow-y:auto"><div class="cm-content" id="unsup-c"></div></div></div>`,
+      `<div class="cm-editor" data-language="python"><div class="cm-scroller" id="unsup-sc" style="height:40px;overflow-y:auto"><div class="cm-content" id="unsup-c"></div></div></div>`,
       () => {
         const sc = document.getElementById("unsup-sc");
         const c = document.getElementById("unsup-c");
         const render = () => {
           if (sc.scrollTop === 0) {
             c.innerHTML =
-              '<div class="cm-line">a = 1</div><div class="cm-line">b = 2</div><div class="cm-gap" style="height:40px"></div>';
+              '<div class="cm-line">a = 1</div><div class="cm-line">b = 2</div><div class="cm-gap" style="height:20px"></div>';
           } else {
             c.innerHTML =
-              '<div class="cm-gap" style="height:40px"></div><div class="cm-line">b = 2</div><div class="cm-line">c = 3<iframe src="about:blank"></iframe></div>';
+              '<div class="cm-gap" style="height:20px"></div><div class="cm-line">b = 2</div><div class="cm-line">c = 3<iframe src="about:blank" style="position:absolute;width:0;height:0;border:0"></iframe></div>';
           }
         };
         sc.addEventListener("scroll", render);
@@ -283,13 +318,17 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
 
     return {
       ambiguousRepeat,
+      ambiguousBlank,
       numberedRepeat,
       nonContiguousNums,
       descendingNums,
       mixedNumTransition,
       invalidNumAttr,
+      invalidNumbers,
       noEditorBoundary,
-      outerScrollMutations,
+      directNoBoundary,
+      outerRecoveryScrolls,
+      outerTopUnchanged,
       intermediateNoConcat,
       unsupportedInLine,
       allIdentical,
@@ -304,6 +343,10 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
   );
   expect(out.ambiguousRepeat.codeValue).not.toBe("start()\npass\npass\nend()");
 
+  expect(out.ambiguousBlank.coverage).toBe("incomplete");
+  expect(out.ambiguousBlank.diagCodes).toContain("code-virtualized-incomplete");
+  expect(out.ambiguousBlank.codeValue).not.toBe("start()\n\n\nend()");
+
   // M6-01-AC02: Trustworthy explicit line numbers recover all 3 "pass" lines exactly
   expect(out.numberedRepeat.diagCodes).toEqual([]);
   expect(out.numberedRepeat.codeValue).toBe("start()\npass\npass\npass\nend()");
@@ -314,6 +357,7 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
     out.descendingNums,
     out.mixedNumTransition,
     out.invalidNumAttr,
+    ...out.invalidNumbers,
   ]) {
     expect(r.coverage).toBe("incomplete");
     expect(r.diagCodes).toContain("code-virtualized-incomplete");
@@ -324,6 +368,9 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
   expect(out.noEditorBoundary.diagCodes).toContain(
     "code-virtualized-incomplete",
   );
+  expect(out.directNoBoundary).toMatchObject({ ok: false });
+  expect(out.outerRecoveryScrolls).toBe(0);
+  expect(out.outerTopUnchanged).toBe(true);
 
   // Intermediate gap: never concatenates "line 99" onto "line 1"
   expect(out.intermediateNoConcat.coverage).toBe("incomplete");
@@ -334,6 +381,7 @@ test("M6-01-AC02/03/04/05/08/09: rejects ambiguous repeated-line overlap, valida
 
   // Unsupported child element inside virtualized .cm-line must be diagnosed
   expect(out.unsupportedInLine.diagCodes).toContain("unsupported-content");
+  expect(out.unsupportedInLine.codeValue).toBe("a = 1\nb = 2\nc = 3");
 
   // Worst-case all-identical lines rejected explicitly and fast (< 2s)
   expect(out.allIdentical.coverage).toBe("incomplete");
@@ -347,46 +395,48 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
 }, info) => {
   await mountShell(page, "M6-01 Cache & Mutation Integrity");
 
-  // Part A: Same-length mutation OUTSIDE the currently mounted slice of an acknowledged virtualized code block
-  // MUST be caught as an ordering/content conflict instead of silently reusing cached code via .includes()!
-  const mutationResult = await page.evaluate(async () => {
-    const { captureDynamicChatGPT } =
-      await import("https://chatgpt.com/bundle/dynamic.js");
-    const outerScroller = document.getElementById("scroller");
-    const win = document.getElementById("win");
+  // A hidden change must surface uncertainty; a visible change must conflict.
+  for (const mode of ["hidden", "visible", "remount"]) {
+    const mutationResult = await page.evaluate(async (mode) => {
+      const { captureDynamicChatGPT } =
+        await import("https://chatgpt.com/bundle/dynamic.js");
+      const outerScroller = document.getElementById("scroller");
+      const win = document.getElementById("win");
 
-    const origLines = [
-      "def alpha():",
-      "    step_1 = 'shared_prefix'",
-      "    step_2 = 'shared_prefix'",
-      "    step_3 = 'line_three'",
-      "    step_4 = 'line_four'",
-      "    return 'ORIGINAL_END'",
-    ];
-    let activeLines = [...origLines];
+      const origLines = [
+        "def alpha():",
+        "    step_1 = 'shared_prefix'",
+        "    step_2 = 'shared_prefix'",
+        "    step_3 = 'line_three'",
+        "    step_4 = 'line_four'",
+        "    return 'ORIGINAL_END'",
+      ];
+      let activeLines = [...origLines];
 
-    function renderCm(sc, c) {
-      const first = Math.max(
-        0,
-        Math.min(activeLines.length - 3, Math.floor(sc.scrollTop / 20)),
-      );
-      const topH = first * 20;
-      const botH = (activeLines.length - (first + 3)) * 20;
-      c.innerHTML =
-        (topH > 0
-          ? `<div class="cm-gap" style="height:${topH}px"></div>`
-          : "") +
-        activeLines
-          .slice(first, first + 3)
-          .map(
-            (l, i) =>
-              `<div class="cm-line" data-line-number="${first + i + 1}">${l}</div>`,
-          )
-          .join("") +
-        (botH > 0 ? `<div class="cm-gap" style="height:${botH}px"></div>` : "");
-    }
+      function renderCm(sc, c) {
+        const first = Math.max(
+          0,
+          Math.min(activeLines.length - 3, Math.floor(sc.scrollTop / 20)),
+        );
+        const topH = first * 20;
+        const botH = (activeLines.length - (first + 3)) * 20;
+        c.innerHTML =
+          (topH > 0
+            ? `<div class="cm-gap" style="height:${topH}px"></div>`
+            : "") +
+          activeLines
+            .slice(first, first + 3)
+            .map(
+              (l, i) =>
+                `<div class="cm-line" data-line-number="${first + i + 1}">${l}</div>`,
+            )
+            .join("") +
+          (botH > 0
+            ? `<div class="cm-gap" style="height:${botH}px"></div>`
+            : "");
+      }
 
-    win.innerHTML = `
+      win.innerHTML = `
       <article data-testid="conversation-turn-1" style="min-height:240px">
         <div data-message-author-role="assistant" data-message-id="mut-a1">
           <p>Turn 1 with virtualized code</p>
@@ -404,96 +454,122 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
         <div data-message-author-role="assistant" data-message-id="mut-a3"><p>Turn 3</p></div>
       </article>
     `;
-    const mutSc = document.getElementById("mut-sc");
-    const mutC = document.getElementById("mut-c");
-    mutSc.addEventListener("scroll", () => renderCm(mutSc, mutC));
-    renderCm(mutSc, mutC);
-    outerScroller.scrollTop = 0;
+      const mutSc = document.getElementById("mut-sc");
+      const mutC = document.getElementById("mut-c");
+      mutSc.addEventListener("scroll", () => renderCm(mutSc, mutC));
+      renderCm(mutSc, mutC);
+      outerScroller.scrollTop = 0;
 
-    let mutated = false;
-    const res = await captureDynamicChatGPT(document, {
-      allowDetailsExpansion: false,
-      limits: { sampleMs: 40, waitMs: 1_500, timeMs: 8_000, steps: 40 },
-      async onPersistBlock(entry) {
-        // Right after mut-a1 is acknowledged/persisted, mutate line 6 (OUTSIDE mounted slice 1..3!)
-        // with the EXACT same length!
-        if (entry.block.provenance?.sourceId === "mut-a1" && !mutated) {
-          mutated = true;
-          activeLines = [...origLines];
-          activeLines[5] = "    return 'MUTATED__END'";
-          // Keep scrollTop at 0 so mounted slice (lines 1..3) is STILL a substring of origLines!
-          mutSc.scrollTop = 0;
-          renderCm(mutSc, mutC);
-        }
-      },
+      let mutated = false;
+      let nestedCallsAfterAcknowledgment = 0;
+      const scrollTo = mutSc.scrollTo.bind(mutSc);
+      mutSc.scrollTo = (options) => {
+        if (mutated) nestedCallsAfterAcknowledgment++;
+        scrollTo(options);
+      };
+      let persistedCode;
+      const res = await captureDynamicChatGPT(document, {
+        allowDetailsExpansion: false,
+        limits: { sampleMs: 40, waitMs: 1_500, timeMs: 8_000, steps: 40 },
+        async onPersistBlock(entry) {
+          if (entry.block.provenance?.sourceId === "mut-a1" && !mutated) {
+            persistedCode = entry.block.children.find(
+              (block) => block.type === "code",
+            )?.value;
+            mutated = true;
+            activeLines = [...origLines];
+            if (mode === "hidden") activeLines[5] = "    return 'MUTATED__END'";
+            if (mode === "visible") activeLines[0] = "def bravo():";
+            mutSc.scrollTop = 0;
+            renderCm(mutSc, mutC);
+            if (mode === "remount") {
+              mutC.replaceWith(mutC.cloneNode(true));
+            }
+          }
+        },
+      });
+      return {
+        mutated,
+        exactAtAcknowledgment: persistedCode === origLines.join("\n"),
+        sameLength:
+          activeLines.join("\n").length === origLines.join("\n").length,
+        nestedCallsAfterAcknowledgment,
+        reason: res.reason,
+        coverage: res.coverage,
+        diagCodes: res.diagnostics.map((d) => d.code),
+      };
+    }, mode);
+
+    expect(mutationResult).toMatchObject({
+      mutated: true,
+      exactAtAcknowledgment: true,
+      sameLength: true,
+      nestedCallsAfterAcknowledgment: 0,
+      reason: mode === "visible" ? "ordering-conflict" : "unproven-edge",
+      coverage: "incomplete",
     });
-    return {
-      mutated,
-      reason: res.reason,
-      coverage: res.coverage,
-      diagCodes: res.diagnostics.map((d) => d.code),
-    };
-  });
-
-  // Because mut-a1 was still visible in the overlap window when mutated outside its mounted slice,
-  // removing stale .includes() cache reuse ensures the genuine mutation IS detected (ordering-conflict)!
-  expect(mutationResult.mutated).toBe(true);
-  expect(mutationResult.reason).toBe("ordering-conflict");
-  expect(mutationResult.coverage).toBe("incomplete");
+    expect(mutationResult.diagCodes).toContain(
+      mode === "visible" ? "ordering-detail" : "code-virtualized-incomplete",
+    );
+  }
 
   // Part B: Multiple distinct code blocks with shared prefixes/suffixes + interleaved static block
   // + exact source-to-UDM, source-to-Markdown, and saved Chromium PDF verification (AC06/10/11)
   const block1Lines = [
     "# Shared prefix header",
-    "def compute_one():",
+    "def compute():",
     "    x = 1",
-    "    return x + 100  # BLOCK_ONE_UNIQUE",
+    "    return x + 100  # BLOCK_ONE_UNIQUE π",
+    "",
     "# Shared suffix footer",
   ];
   const staticBlock = "static_between = True  # STATIC_MID";
   const block2Lines = [
     "# Shared prefix header",
-    "def compute_two():",
-    "    y = 2",
-    "    return y + 200  # BLOCK_TWO_UNIQUE",
+    "def compute():",
+    "    x = 1",
+    "    return x + 200  # BLOCK_TWO_UNIQUE β",
+    "",
     "# Shared suffix footer",
   ];
 
-  const multiOut = await page.evaluate(
-    async ({ b1, sMid, b2 }) => {
-      const { captureDynamicChatGPT } =
-        await import("https://chatgpt.com/bundle/dynamic.js");
-      const outerScroller = document.getElementById("scroller");
-      const win = document.getElementById("win");
+  const multiResults = {};
+  for (const mode of ["original", "reorder", "replace"]) {
+    multiResults[mode] = await page.evaluate(
+      async ({ b1, sMid, b2, mode }) => {
+        const { captureDynamicChatGPT, recoverVirtualizedCodeMirror } =
+          await import("https://chatgpt.com/bundle/dynamic.js");
+        const outerScroller = document.getElementById("scroller");
+        const win = document.getElementById("win");
 
-      function attach(sc, c, lines) {
-        const render = () => {
-          const first = Math.max(
-            0,
-            Math.min(lines.length - 3, Math.floor(sc.scrollTop / 20)),
-          );
-          const topH = first * 20;
-          const botH = (lines.length - (first + 3)) * 20;
-          c.innerHTML =
-            (topH > 0
-              ? `<div class="cm-gap" style="height:${topH}px"></div>`
-              : "") +
-            lines
-              .slice(first, first + 3)
-              .map(
-                (l, i) =>
-                  `<div class="cm-line" data-line-number="${first + i + 1}">${l}</div>`,
-              )
-              .join("") +
-            (botH > 0
-              ? `<div class="cm-gap" style="height:${botH}px"></div>`
-              : "");
-        };
-        sc.addEventListener("scroll", render);
-        render();
-      }
+        function attach(sc, c, lines) {
+          const render = () => {
+            const first = Math.max(
+              0,
+              Math.min(lines.length - 3, Math.floor(sc.scrollTop / 20)),
+            );
+            const topH = first * 20;
+            const botH = (lines.length - (first + 3)) * 20;
+            c.innerHTML =
+              (topH > 0
+                ? `<div class="cm-gap" style="height:${topH}px"></div>`
+                : "") +
+              lines
+                .slice(first, first + 3)
+                .map(
+                  (l, i) =>
+                    `<div class="cm-line" data-line-number="${first + i + 1}">${l}</div>`,
+                )
+                .join("") +
+              (botH > 0
+                ? `<div class="cm-gap" style="height:${botH}px"></div>`
+                : "");
+          };
+          sc.addEventListener("scroll", render);
+          render();
+        }
 
-      win.innerHTML = `
+        win.innerHTML = `
         <article data-testid="conversation-turn-1" style="min-height:380px">
           <div data-message-author-role="assistant" data-message-id="multi-a1">
             <p>Two virtualized blocks with shared prefix/suffix and an interleaved static block:</p>
@@ -514,36 +590,124 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
           <div data-message-author-role="user" data-message-id="multi-u2"><p>Done</p></div>
         </article>
       `;
-      attach(
-        document.getElementById("b1-sc"),
-        document.getElementById("b1-c"),
-        b1,
-      );
-      attach(
-        document.getElementById("b2-sc"),
-        document.getElementById("b2-c"),
-        b2,
-      );
-      outerScroller.scrollTop = 0;
+        const left = document.getElementById("b1-sc");
+        const right = document.getElementById("b2-sc");
+        attach(left, document.getElementById("b1-c"), b1);
+        attach(right, document.getElementById("b2-c"), b2);
+        const recovered = [];
+        if (mode === "original") {
+          for (const scroller of [left, right]) {
+            const result = await recoverVirtualizedCodeMirror(
+              scroller.querySelector(".cm-content"),
+              (line) => ({ value: line.textContent, hadUnsupported: false }),
+            );
+            recovered.push(result);
+          }
+        }
+        if (mode !== "original") {
+          win.insertAdjacentHTML(
+            "beforeend",
+            [3, 4, 5, 6]
+              .map(
+                (n) =>
+                  `<article data-testid="conversation-turn-${n}" style="min-height:260px"><div data-message-author-role="user" data-message-id="multi-u${n}"><p>Turn ${n}</p></div></article>`,
+              )
+              .join(""),
+          );
+        }
+        outerScroller.scrollTop = 0;
+        let changed = false;
+        let nestedCallsAfterAcknowledgment = 0;
+        for (const scroller of [left, right]) {
+          const scrollTo = scroller.scrollTo.bind(scroller);
+          scroller.scrollTo = (options) => {
+            if (changed) nestedCallsAfterAcknowledgment++;
+            scrollTo(options);
+          };
+        }
+        const blocks = [];
+        const res = await captureDynamicChatGPT(document, {
+          allowDetailsExpansion: false,
+          limits: { sampleMs: 30, waitMs: 1_500, timeMs: 8_000, steps: 40 },
+          async onPersistBlock({ block }) {
+            blocks.push(block);
+            if (
+              mode === "original" ||
+              changed ||
+              block.provenance.sourceId !== "multi-a1"
+            )
+              return;
+            changed = true;
+            if (mode === "reorder") {
+              const marker = document.createComment("original code slot");
+              left.parentElement.before(marker);
+              right.parentElement.before(left.parentElement);
+              marker.replaceWith(right.parentElement);
+            } else {
+              const replacement = left.parentElement.cloneNode(true);
+              left.parentElement.replaceWith(replacement);
+              const scroller = replacement.querySelector(".cm-scroller");
+              const replacementLines = [...b2];
+              replacementLines[3] = "    return x + 300  # BLOCK_REPLACED";
+              attach(
+                scroller,
+                replacement.querySelector(".cm-content"),
+                replacementLines,
+              );
+              scroller.scrollTo = (options) => {
+                nestedCallsAfterAcknowledgment++;
+                Element.prototype.scrollTo.call(scroller, options);
+              };
+            }
+          },
+        });
+        return {
+          header: res.header,
+          recovered,
+          changed,
+          nestedCallsAfterAcknowledgment,
+          reason: res.reason,
+          coverage: res.coverage,
+          diagnostics: res.diagnostics,
+          blocks,
+        };
+      },
+      { b1: block1Lines, sMid: staticBlock, b2: block2Lines, mode },
+    );
+  }
+  for (const mode of ["reorder", "replace"]) {
+    const result = multiResults[mode];
+    expect(result).toMatchObject({
+      changed: true,
+      nestedCallsAfterAcknowledgment: 0,
+      reason: "unproven-edge",
+      coverage: "incomplete",
+    });
+    expect(result.diagnostics.map(({ code }) => code)).toContain(
+      "code-virtualized-incomplete",
+    );
+    expect(
+      result.blocks[0].children
+        .filter(({ type }) => type === "code")
+        .map(({ value }) => value),
+    ).toEqual([block1Lines.join("\n"), staticBlock, block2Lines.join("\n")]);
+    expect(
+      result.blocks.filter(
+        ({ provenance }) => provenance.sourceId === "multi-a1",
+      ),
+    ).toHaveLength(1);
+  }
 
-      const blocks = [];
-      const res = await captureDynamicChatGPT(document, {
-        allowDetailsExpansion: false,
-        limits: { sampleMs: 30, waitMs: 1_500, timeMs: 8_000, steps: 40 },
-        onPersistBlock: async ({ block }) => blocks.push(block),
-      });
-      return {
-        header: res.header,
-        reason: res.reason,
-        coverage: res.coverage,
-        diagnostics: res.diagnostics,
-        blocks,
-      };
-    },
-    { b1: block1Lines, sMid: staticBlock, b2: block2Lines },
-  );
-
+  const multiOut = multiResults.original;
   expect(multiOut.diagnostics).toEqual([]);
+  expect(multiOut.recovered).toMatchObject(
+    [block1Lines, block2Lines].map((lines) => ({
+      ok: true,
+      value: lines.join("\n"),
+      hadUnsupported: false,
+      lineCount: lines.length,
+    })),
+  );
   const codes = multiOut.blocks[0].children
     .filter((c) => c.type === "code")
     .map((c) => c.value);
@@ -572,6 +736,12 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
   expect(md.markdown).toContain(block1Lines.join("\n"));
   expect(md.markdown).toContain(staticBlock);
   expect(md.markdown).toContain(block2Lines.join("\n"));
+  const markdownCode = [
+    ...md.markdown.matchAll(
+      /^\x60\x60\x60python\n([\s\S]*?)\n\x60\x60\x60$/gmu,
+    ),
+  ].map((match) => match[1]);
+  expect(markdownCode).toEqual(codes);
 
   const pdfOut = await reconstructDocumentToPrintHtml(reader, {
     paperSize: "A4",
@@ -583,6 +753,19 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
   await printPage.setViewportSize({ width: 794, height: 1123 });
   await printPage.setContent(pdfOut.html, { waitUntil: "load" });
   await printPage.emulateMedia({ media: "print" });
+  const htmlCode = await printPage
+    .locator("pre.pdf-code > code")
+    .allTextContents();
+  expect(htmlCode).toEqual(codes);
+  for (const values of [markdownCode, htmlCode]) {
+    expect(values.map(sha256)).toEqual(codes.map(sha256));
+    expect(values.map((value) => Buffer.byteLength(value, "utf8"))).toEqual(
+      codes.map((value) => Buffer.byteLength(value, "utf8")),
+    );
+    expect(values.map((value) => value.split("\n").length)).toEqual(
+      codes.map((value) => value.split("\n").length),
+    );
+  }
   const overflowPx = await printPage.evaluate(
     () =>
       document.documentElement.scrollWidth -
@@ -595,5 +778,15 @@ test("M6-01-AC06/07/10/11/12: prevents cross-block cache reuse and stale same-le
     printBackground: true,
   });
   expect(pdfBuf.toString("latin1").startsWith("%PDF-")).toBe(true);
+  console.log(
+    "R4C_CODE_FIDELITY",
+    JSON.stringify(
+      codes.map((value) => ({
+        bytes: Buffer.byteLength(value, "utf8"),
+        lines: value.split("\n").length,
+        sha256: sha256(value),
+      })),
+    ),
+  );
   await printPage.close();
 });

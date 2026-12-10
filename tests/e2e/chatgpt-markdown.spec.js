@@ -637,6 +637,18 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   expect(unexpected).toEqual([]);
 });
 
+async function expectPersistedPrefix(popup, count) {
+  // The service worker publishes this count after appendChunkAtomic commits.
+  await expect
+    .poll(() =>
+      popup.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })"),
+    )
+    .toMatchObject({
+      status: "active",
+      progress: { chunksPersisted: count },
+    });
+}
+
 test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtualized ChatGPT DOM without legacy attributes", async ({
   page,
   context,
@@ -717,15 +729,22 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
     const scroller = document.createElement("div");
     scroller.style.cssText = "height: 200px; overflow-y: auto";
     const track = document.createElement("div");
-    track.style.height = "800px";
-    track.append(main.firstElementChild);
+    track.style.height = "12000px";
+    const firstTurn = main.firstElementChild;
+    track.append(firstTurn);
+    // Three observed turns provide six messages, so Rule A can confirm during traversal.
+    for (const suffix of ["-second", "-third"]) {
+      const turn = firstTurn.cloneNode(true);
+      for (const element of [turn, ...turn.querySelectorAll("*")]) {
+        for (const { name, value } of [...element.attributes]) {
+          if (value.startsWith("live-"))
+            element.setAttribute(name, value + suffix);
+        }
+      }
+      track.append(turn);
+    }
     scroller.append(track);
     main.append(scroller);
-    scroller.addEventListener("scroll", () => {
-      // Mutate message 1 after the first downward step confirms and acknowledges it (scrollTop > 180).
-      if (scroller.scrollTop > 180)
-        track.querySelector("p").textContent = "Mutated fixture prompt";
-    });
   });
 
   const retry = await helper.openPopup();
@@ -740,10 +759,17 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
     .find(b => b.textContent === 'Export ChatGPT to Markdown').click()`);
   const status = () =>
     retry.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })");
+  // The six-message window holds back only its last message.
+  await expectPersistedPrefix(retry, 5);
+  await page.evaluate(() => {
+    document.querySelector(
+      '[data-accepted-prompt-id="live-u1"] p',
+    ).textContent = "Mutated fixture prompt";
+  });
   await expect.poll(status).toMatchObject({
     status: "failed",
     code: "ordering-conflict",
-    message: expect.stringContaining("acknowledged 1"),
+    message: expect.stringMatching(/\backnowledged 5\b/u),
   });
   const failure = await status();
   expect(failure.message).toContain("content-changed");
@@ -999,7 +1025,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
 }) => {
   const gapHtml = `<!doctype html>
   <html lang="en"><head><meta charset="utf-8"><title>Partial Gap Chat</title></head>
-  <body><main><div id="scroller" style="height: 360px; overflow-y: auto;">
+  <body><main><div id="scroller" style="height: 360px; overflow-y: auto; overflow-anchor: none;">
     <div id="list">
       <article data-testid="conversation-turn-1" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-1"><p>First verified prompt</p></div></article>
       <article data-testid="conversation-turn-2" style="min-height: 220px;"><div data-message-author-role="assistant" data-message-id="g-2"><p>First verified reply</p></div></article>
@@ -1007,20 +1033,19 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
       <article data-testid="conversation-turn-4" style="min-height: 220px;"><div data-message-author-role="assistant" data-message-id="g-4"><p>Second verified reply</p></div></article>
       <article data-testid="conversation-turn-5" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-5"><p>Held back tail</p></div></article>
     </div>
-    <div style="height: 1400px;"></div>
+    <div style="height: 12000px;"></div>
   </div></main>
   <script>
     const sc = document.getElementById('scroller');
     const list = document.getElementById('list');
-    let ticks = 0;
-    sc.addEventListener('scroll', () => {
-      if (sc.scrollTop > 0) {
-        ticks++;
-        if (ticks >= 2) {
-          list.innerHTML = '<article data-testid="conversation-turn-9" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-9"><p>Unverified post-gap message</p></div></article>';
-        }
-      }
-    });
+    window.showDisjointWindow = () => {
+      list.innerHTML = '<article data-testid="conversation-turn-9" style="min-height: 220px;"><div data-message-author-role="user" data-message-id="g-9"><p>Unverified post-gap message</p></div></article>';
+    };
+    if (new URL(location.href).searchParams.has('before-persistence')) {
+      sc.addEventListener('scroll', () => {
+        if (sc.scrollTop > 0) window.showDisjointWindow();
+      });
+    }
   </script></body></html>`;
 
   await context.route("https://chatgpt.com/**", (route) => {
@@ -1049,16 +1074,44 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
     return route.fulfill({ status: 404, body: "Not found" });
   });
 
-  // 1. FIX3-AC-12: Permanent window-gap finalizes incomplete, blocks auto-download, shows badge "!", requires explicit click.
-  await page.goto("https://chatgpt.com/c/fix3-gap");
+  // A disjoint window before acknowledgment has no eligible partial export.
+  await page.goto("https://chatgpt.com/c/fix3-gap?before-persistence");
   const helper = await createPopupHelper(context, page, profile);
   let popup = await helper.openPopup();
+  const startCapture = () =>
+    popup.evaluate(`
+    [...document.querySelectorAll('button')]
+      .find(b => b.textContent === 'Export ChatGPT to Markdown').click()
+  `);
+  await startCapture();
+  await expect
+    .poll(() =>
+      popup.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })"),
+    )
+    .toMatchObject({ status: "failed", code: "window-gap" });
+  expect(
+    await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:trace' }).then(r => r.trace.summary.acknowledgedCount)",
+    ),
+  ).toBe(0);
+  expect(helper.downloads).toHaveLength(0);
+  expect(
+    await popup.evaluate(
+      "[...document.querySelectorAll('button')].some(b => b.textContent === 'Download partial export anyway')",
+    ),
+  ).toBe(false);
+
+  // 1. FIX3-AC-12: A durable prefix remains eligible for explicitly confirmed partial export.
+  await page.goto("https://chatgpt.com/c/fix3-gap");
+  popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
       btn.click();
     })()
   `);
+  await expectPersistedPrefix(popup, 4);
+  await page.evaluate(() => window.showDisjointWindow());
   await expect
     .poll(
       () =>
@@ -1107,6 +1160,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   expect(e2eTraceRes?.ok).toBe(true);
   expect(e2eTraceRes?.trace?.header?.buildId).toBe("M2-08D-LIVE-DIAG");
   expect(e2eTraceRes?.trace?.summary?.stopReason).toBe("window-gap");
+  expect(e2eTraceRes?.trace?.summary?.acknowledgedCount).toBe(4);
   expect(e2eTraceRes?.trace?.summary?.firstUnresolvedGap?.gapKind).toBe(
     "disjoint",
   );
@@ -1169,6 +1223,25 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
       ),
     )
     .toBe(true);
+  await expectPersistedPrefix(popup, 4);
+  await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const scroller = document.getElementById("scroller");
+        let previous = scroller.scrollTop;
+        const onScroll = () => {
+          const position = scroller.scrollTop;
+          // Ordinary downward traversal cannot move backward in this fixture.
+          if (position < previous) {
+            scroller.removeEventListener("scroll", onScroll);
+            resolve();
+          }
+          previous = position;
+        };
+        scroller.addEventListener("scroll", onScroll);
+        window.showDisjointWindow();
+      }),
+  );
   await popup.evaluate(`
     (() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel');

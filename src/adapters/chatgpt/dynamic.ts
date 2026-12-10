@@ -196,6 +196,7 @@ type Record = {
   block?: Block;
   contentHash: string;
   semanticContinuityHash: string;
+  mountedCodeContinuityHash?: string;
   categories: CategoryFingerprints;
   serializedBytes: number;
   visualDescriptors?: VisualOccurrenceDescriptor[];
@@ -642,13 +643,27 @@ function merge(
   onMismatch?: (
     mismatch: ContentMismatch,
   ) => "accept-updated" | "retry" | "fail",
+  persistedVirtualGap?: {
+    allowFullConversationOnly: boolean;
+    durablyPersistedIds: ReadonlySet<string>;
+  },
 ) {
-  if (!ordered.length) return { ordered: window, duplicates: 0, retry: false };
+  if (!ordered.length) {
+    return {
+      ordered: window,
+      duplicates: 0,
+      retry: false,
+      hadInteriorInsertion: false,
+      persistedVirtualGapCount: 0,
+    };
+  }
   const positions = new Map(ordered.map((record, index) => [record.id, index]));
   const next: Record[] = [];
   let previous = -1;
   let pending: Record[] = [];
   let duplicates = 0;
+  let hadInteriorInsertion = false;
+  let persistedVirtualGapCount = 0;
   for (const record of window) {
     const index = positions.get(record.id);
     if (index === undefined) {
@@ -693,7 +708,13 @@ function merge(
       };
       const decision = onMismatch?.(mismatchInfo) ?? "fail";
       if (decision === "retry") {
-        return { ordered, duplicates: 0, retry: true };
+        return {
+          ordered,
+          duplicates: 0,
+          retry: true,
+          hadInteriorInsertion: false,
+          persistedVirtualGapCount: 0,
+        };
       }
       if (decision === "accept-updated" && !affectsProcessed) {
         chosen = {
@@ -723,9 +744,38 @@ function merge(
           insertionKind,
         );
       }
+      if (previous >= 0) {
+        hadInteriorInsertion = true;
+      }
     }
-    if (previous >= 0 && gap.length)
-      throw new CaptureStop("window-gap", "internal-hole");
+    if (previous >= 0 && gap.length) {
+      // M6-01R3 Rule B (strictly narrowed): Allow preserving an interior DOM absence ONLY when:
+      // 1) Full-conversation incremental capture (never selected-message capture),
+      // 2) Zero unknown insertions inside the gap (pending.length === 0),
+      // 3) Every missing record in [previous + 1 .. index - 1] has zero-based gIdx < processed
+      //    (strict `<`; first unprocessed record gIdx === processed NEVER qualifies) AND is
+      //    verified durably persisted via resolved onPersistBlock acknowledgment,
+      // 4) Both flanking records (ordered[previous] and ordered[index]) matched exact identity
+      //    and contentHash above (no mutation, no reversal).
+      let allGapDurablyPersisted =
+        persistedVirtualGap?.allowFullConversationOnly === true &&
+        pending.length === 0;
+      if (allGapDurablyPersisted) {
+        for (let gIdx = previous + 1; gIdx < index; gIdx++) {
+          if (
+            gIdx >= processed ||
+            !persistedVirtualGap!.durablyPersistedIds.has(ordered[gIdx]!.id)
+          ) {
+            allGapDurablyPersisted = false;
+            break;
+          }
+        }
+      }
+      if (!allGapDurablyPersisted) {
+        throw new CaptureStop("window-gap", "internal-hole");
+      }
+      persistedVirtualGapCount += gap.length;
+    }
     // Preserve already-persisted (released) record entries while advancing order.
     next.push(...gap, ...pending, chosen);
     pending = [];
@@ -741,7 +791,13 @@ function merge(
       undefined,
       "tail-drop",
     );
-  return { ordered: [...next, ...tail, ...pending], duplicates, retry: false };
+  return {
+    ordered: [...next, ...tail, ...pending],
+    duplicates,
+    retry: false,
+    hadInteriorInsertion,
+    persistedVirtualGapCount,
+  };
 }
 
 function collectInlineAssetIds(items: Inline[], target: Set<string>) {
@@ -886,6 +942,8 @@ export async function captureDynamicChatGPT(
   let bottomEdgeReached = false;
   let initialWindowConfirmed = false;
   let initialConfirmationObservations = 0;
+  let trailingAdvanceCount = 0;
+  let unchangedDownwardSteps = 0;
   let confirmReason:
     "downward-step" | "multi-batch" | "bottom-edge" | "pending" = "pending";
   let topStableTicks = 0;
@@ -907,6 +965,7 @@ export async function captureDynamicChatGPT(
   let activeReadinessRetryIds = new Set<string>();
   const persistedAssetIds = new Set<string>();
   const acknowledgedIds = new Set<string>();
+  const durablyPersistedIds = new Set<string>();
   const diagnostics = new Map<string, Diagnostic>();
   const acknowledgedDiagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
@@ -915,6 +974,12 @@ export async function captureDynamicChatGPT(
       message,
       severity: "warning",
     });
+  }
+  function warnUnverifiedAcknowledgedCode() {
+    warn(
+      "code-virtualized-incomplete",
+      "A previously captured code block was only partially mounted when re-observed. Its hidden lines could not be verified without scrolling the acknowledged editor.",
+    );
   }
   function collectAllDiagnostics(): Diagnostic[] {
     const combined = new Map<string, Diagnostic>();
@@ -971,6 +1036,8 @@ export async function captureDynamicChatGPT(
   let hostBoundFromTurn = false;
   let original: { top: number; left: number } | undefined;
   let observer: MutationObserver | undefined;
+  let consumeMutations: ((records: MutationRecord[]) => void) | undefined;
+  let sourceRevision = 0;
   let departed = false;
   let changedAt = start;
   let movedAt = start;
@@ -1252,6 +1319,14 @@ export async function captureDynamicChatGPT(
 
     let conflictRetries = 0;
     let gapRecoveryAttempts = 0;
+    type GapRecoveryEpisode = {
+      anchorScrollTop: number;
+      anchorScrollHeight: number;
+      failedScrollTop: number;
+      failedScrollHeight: number;
+      visitedTops: number[];
+    };
+    let activeGapEpisode: GapRecoveryEpisode | null = null;
     let scrollStepFactor = 0.6;
     let lastValidatedScrollTop = 0;
     let lastValidatedScrollHeight = 0;
@@ -1368,7 +1443,7 @@ export async function captureDynamicChatGPT(
           original = { top: host.scrollTop, left: host.scrollLeft };
           lastValidatedScrollTop = host.scrollTop;
           lastValidatedScrollHeight = host.scrollHeight;
-          observer = new MutationObserver((records) => {
+          consumeMutations = (records) => {
             const hasTurns =
               visibleTurnCount > 0 ||
               Boolean(main.querySelector(TURN_CONTAINER_SELECTOR));
@@ -1420,8 +1495,10 @@ export async function captureDynamicChatGPT(
             });
             if (!meaningful) return;
             changedAt = performance.now();
+            sourceRevision++;
             if (tracer) mutationCount++;
-          });
+          };
+          observer = new MutationObserver(consumeMutations);
           observer.observe(main, {
             subtree: true,
             childList: true,
@@ -1682,10 +1759,16 @@ export async function captureDynamicChatGPT(
             lastValidatedScrollTop = host.scrollTop;
             lastValidatedScrollHeight = host.scrollHeight;
           }
+          // M6-01R3 Rule A: Never confirm a <=4-message initial window inside the untouched-window
+          // fast path (prevents premature acknowledgment before 4-to-7 interior hydration).
+          // Only allow confirmation after >=2 settled downward observations when >=5 turns are present.
           if (!initialWindowConfirmed && phaseBSteps > 0) {
-            initialWindowConfirmed = true;
-            confirmReason = "downward-step";
-            initialConfirmationObservations++;
+            unchangedDownwardSteps++;
+            if (ordered.length >= 5 && unchangedDownwardSteps >= 2) {
+              initialWindowConfirmed = true;
+              confirmReason = "downward-step";
+              initialConfirmationObservations++;
+            }
           }
           if (tracer && host) {
             const visIds = probe.visibleMessageIds ?? [];
@@ -1791,6 +1874,7 @@ export async function captureDynamicChatGPT(
             block: rec.block,
             assets: assetsToPersist,
           });
+          durablyPersistedIds.add(rec.id);
           persistedSequence++;
           // Release acknowledged block tree and persisted binary blobs from content-script memory.
           rec.block = undefined;
@@ -2007,12 +2091,12 @@ export async function captureDynamicChatGPT(
           result.totalVisibleMessages ?? result.snapshot.blocks.length;
         const preRewriteBlocks = result.snapshot.blocks;
         const visualsByMessageId = result.visualsByMessageId;
+        const mountedCodeMessageIds = new Set<string>();
         let windowBlocks = preRewriteBlocks;
         let effectivePreRewriteBlocks = preRewriteBlocks;
 
-        // M4-01N / M6-01 Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
-        // before asset resolution, readiness checks, or acknowledgment. Never reuses unvalidated
-        // cached code across observations or blocks so post-acknowledgment mutations are detected.
+        // M4-01N Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
+        // before asset resolution, readiness checks, or acknowledgment.
         if (result.pendingVirtualizedCode?.length) {
           const codeValueUpdates = new Map<string, string>();
           const replaceCodeValues = (list: Block[]): Block[] =>
@@ -2056,6 +2140,10 @@ export async function captureDynamicChatGPT(
           for (const pendingCode of result.pendingVirtualizedCode) {
             if (signal?.aborted) throw new CaptureStop("cancelled");
             const msgId = pendingCode.messageId;
+            if (msgId) mountedCodeMessageIds.add(msgId);
+            if (incremental && msgId && acknowledgedIds.has(msgId)) {
+              continue;
+            }
 
             const recovered = await recoverVirtualizedCodeMirror(
               pendingCode.cmContent,
@@ -2067,35 +2155,31 @@ export async function captureDynamicChatGPT(
               },
             );
             if (!sameSource()) throw new CaptureStop("source-lost");
-            if (recovered.hadUnsupported) {
-              const unsupDiag: Diagnostic = {
-                code: "unsupported-content",
-                message: "Structured content inside code was omitted.",
-                severity: "warning",
-              };
-              if (msgId) {
-                const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
-                list.push(unsupDiag);
-                result.diagnosticsByMessageId?.set(msgId, list);
-              } else {
-                warn(unsupDiag.code, unsupDiag.message);
-              }
-            }
             if (recovered.ok) {
               codeValueUpdates.set(pendingCode.blockId, recovered.value);
-            } else {
-              const diag: Diagnostic = {
+            }
+            const codeDiagnostics: Diagnostic[] = [];
+            if (!recovered.ok) {
+              codeDiagnostics.push({
                 code: "code-virtualized-incomplete",
                 message: recovered.reason,
                 severity: "warning",
-              };
-              if (msgId) {
-                const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
-                list.push(diag);
-                result.diagnosticsByMessageId?.set(msgId, list);
-              } else {
-                warn(diag.code, diag.message);
-              }
+              });
+            }
+            if (recovered.hadUnsupported) {
+              codeDiagnostics.push({
+                code: "unsupported-content",
+                message:
+                  "Structured content inside recovered code was omitted.",
+                severity: "warning",
+              });
+            }
+            if (msgId) {
+              const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
+              list.push(...codeDiagnostics);
+              result.diagnosticsByMessageId?.set(msgId, list);
+            } else {
+              for (const diag of codeDiagnostics) warn(diag.code, diag.message);
             }
           }
 
@@ -2267,6 +2351,12 @@ export async function captureDynamicChatGPT(
             preBlock,
             encoder,
           );
+          const mountedCodeContinuityHash = mountedCodeMessageIds.has(id)
+            ? await computeSemanticContinuityHash(
+                preRewriteBlocks[idx]!,
+                encoder,
+              )
+            : undefined;
           let categories = await computeCategoryFingerprints(block, encoder);
           const rawDescriptors = visualsByMessageId?.get(id);
 
@@ -2280,8 +2370,14 @@ export async function captureDynamicChatGPT(
             if (prior) {
               const prevVis = prior.visualDescriptors ?? [];
               const nextVis = rawDescriptors ?? [];
+              // A matching mounted message can preserve ordering, but it cannot verify hidden code.
               const semEqual =
-                prior.semanticContinuityHash === semanticContinuityHash;
+                mountedCodeContinuityHash === undefined
+                  ? prior.semanticContinuityHash === semanticContinuityHash
+                  : prior.mountedCodeContinuityHash ===
+                    mountedCodeContinuityHash;
+              if (semEqual && mountedCodeContinuityHash !== undefined)
+                warnUnverifiedAcknowledgedCode();
               let visualCompareOutcome: VisualCompareOutcome = "not-checked";
               if (semEqual) {
                 let assetMatches = prevVis.length === nextVis.length;
@@ -2389,6 +2485,9 @@ export async function captureDynamicChatGPT(
             block,
             contentHash,
             semanticContinuityHash,
+            ...(mountedCodeContinuityHash !== undefined
+              ? { mountedCodeContinuityHash }
+              : {}),
             categories,
             serializedBytes,
             ...(storedDescriptors?.length
@@ -2439,7 +2538,13 @@ export async function captureDynamicChatGPT(
           });
         }
         const reconcileMetrics = buildReconcileMetrics(ordered, window);
-        let merged: { ordered: Record[]; duplicates: number; retry: boolean };
+        let merged: {
+          ordered: Record[];
+          duplicates: number;
+          retry: boolean;
+          hadInteriorInsertion?: boolean;
+          persistedVirtualGapCount?: number;
+        };
         try {
           if (
             incremental &&
@@ -2558,6 +2663,11 @@ export async function captureDynamicChatGPT(
                 }
                 return "fail";
               },
+              {
+                allowFullConversationOnly:
+                  incremental && selectedMessageIndices === undefined,
+                durablyPersistedIds,
+              },
             );
           }
         } catch (err) {
@@ -2602,40 +2712,103 @@ export async function captureDynamicChatGPT(
               performance.now() < deadline &&
               host
             ) {
+              const entryTop = host.scrollTop;
+              if (gapRecoveryAttempts === 0 || !activeGapEpisode) {
+                // M6-01R2: Retain the original validated anchor and failed-window position
+                // for the duration of this recovery episode so return-to-validated (Attempt 2)
+                // never destroys the interval needed by Attempt 3–5 recovery steps.
+                activeGapEpisode = {
+                  anchorScrollTop: lastValidatedScrollTop,
+                  anchorScrollHeight: lastValidatedScrollHeight,
+                  failedScrollTop: entryTop,
+                  failedScrollHeight: host.scrollHeight,
+                  visitedTops: [Math.round(entryTop)],
+                };
+              } else {
+                // Tighten the upper bound when a subsequent hole is observed closer to the anchor
+                // (preserves binary-search interval bisection while never losing the original failed boundary).
+                if (
+                  entryTop > activeGapEpisode.anchorScrollTop + 1 &&
+                  entryTop < activeGapEpisode.failedScrollTop
+                ) {
+                  activeGapEpisode.failedScrollTop = entryTop;
+                  activeGapEpisode.failedScrollHeight = host.scrollHeight;
+                }
+                if (
+                  activeGapEpisode.visitedTops.every(
+                    (v) => Math.abs(v - entryTop) >= 2,
+                  )
+                ) {
+                  activeGapEpisode.visitedTops.push(Math.round(entryTop));
+                }
+              }
               gapRecoveryAttempts++;
               gapRecoveryCount++;
               steps++;
               phaseBSteps++;
               scrollStepFactor = Math.max(0.15, scrollStepFactor / 2);
               assetCollector?.clearPending();
-              let recoveryTop = host.scrollTop;
+              const maxHostTop = Math.max(
+                0,
+                host.scrollHeight - host.clientHeight,
+              );
+              const episodeAnchorTop = Math.max(
+                0,
+                Math.min(maxHostTop, activeGapEpisode.anchorScrollTop),
+              );
+              const episodeFailedTop = Math.max(
+                0,
+                Math.min(maxHostTop, activeGapEpisode.failedScrollTop),
+              );
               // Scale recovery anchor proportionally when source scrollHeight contracted/shifted significantly.
               const heightShifted =
-                lastValidatedScrollHeight > 0 &&
-                Math.abs(host.scrollHeight - lastValidatedScrollHeight) >
-                  host.clientHeight;
+                activeGapEpisode.anchorScrollHeight > 0 &&
+                Math.abs(
+                  host.scrollHeight - activeGapEpisode.anchorScrollHeight,
+                ) > host.clientHeight;
               const scaledAnchorTop = heightShifted
                 ? Math.max(
                     0,
                     Math.min(
-                      Math.max(0, host.scrollHeight - host.clientHeight),
+                      maxHostTop,
                       Math.round(
-                        (lastValidatedScrollTop / lastValidatedScrollHeight) *
+                        (activeGapEpisode.anchorScrollTop /
+                          activeGapEpisode.anchorScrollHeight) *
                           host.scrollHeight,
                       ),
                     ),
                   )
-                : Math.min(
-                    lastValidatedScrollTop,
-                    Math.max(0, host.scrollHeight - host.clientHeight),
-                  );
-              let strategy:
+                : episodeAnchorTop;
+              const isDistinctTop = (candidate: number) =>
+                activeGapEpisode!.visitedTops.every(
+                  (v) => Math.abs(v - candidate) >= 2,
+                );
+              type GapStrategy =
                 | "in-place-settle"
                 | "return-to-validated"
                 | "backward-reanchor"
                 | "small-forward"
                 | "between-windows";
+              let recoveryTop = host.scrollTop;
+              let strategy: GapStrategy;
+              const pickFirstDistinct = (
+                candidates: Array<{ top: number; strategy: GapStrategy }>,
+                fallback: { top: number; strategy: GapStrategy },
+              ) => {
+                for (const c of candidates) {
+                  const clamped = Math.max(0, Math.min(maxHostTop, c.top));
+                  if (isDistinctTop(clamped)) {
+                    return { top: clamped, strategy: c.strategy };
+                  }
+                }
+                return {
+                  top: Math.max(0, Math.min(maxHostTop, fallback.top)),
+                  strategy: fallback.strategy,
+                };
+              };
               if (gapKind === "internal-hole") {
+                const hasForwardInterval =
+                  episodeFailedTop > episodeAnchorTop + 1;
                 if (gapRecoveryAttempts === 1) {
                   // Attempt 1: settle and re-observe in place for transient virtualizer hole.
                   recoveryTop = host.scrollTop;
@@ -2644,29 +2817,153 @@ export async function captureDynamicChatGPT(
                   recoveryTop = scaledAnchorTop;
                   strategy = "return-to-validated";
                 } else if (gapRecoveryAttempts === 3) {
-                  if (host.scrollTop > scaledAnchorTop + 1) {
-                    recoveryTop = (scaledAnchorTop + host.scrollTop) / 2;
-                    strategy = "between-windows";
-                  } else {
-                    recoveryTop = Math.max(
-                      0,
-                      scaledAnchorTop -
-                        Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                  if (hasForwardInterval) {
+                    const chosen = pickFirstDistinct(
+                      [
+                        {
+                          top: (episodeAnchorTop + episodeFailedTop) / 2,
+                          strategy: "between-windows",
+                        },
+                        ...(heightShifted
+                          ? [
+                              {
+                                top: episodeAnchorTop,
+                                strategy: "return-to-validated" as const,
+                              },
+                            ]
+                          : []),
+                      ],
+                      {
+                        top: (episodeAnchorTop + episodeFailedTop) / 2,
+                        strategy: "between-windows",
+                      },
                     );
-                    strategy = "backward-reanchor";
+                    recoveryTop = chosen.top;
+                    strategy = chosen.strategy;
+                  } else {
+                    const chosen = pickFirstDistinct(
+                      [
+                        ...(heightShifted
+                          ? [
+                              {
+                                top: episodeAnchorTop,
+                                strategy: "return-to-validated" as const,
+                              },
+                            ]
+                          : []),
+                        {
+                          top:
+                            episodeAnchorTop -
+                            Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                          strategy: "backward-reanchor",
+                        },
+                      ],
+                      {
+                        top:
+                          episodeAnchorTop -
+                          Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                        strategy: "backward-reanchor",
+                      },
+                    );
+                    recoveryTop = chosen.top;
+                    strategy = chosen.strategy;
                   }
                 } else if (gapRecoveryAttempts === 4) {
-                  recoveryTop = Math.max(
-                    0,
-                    scaledAnchorTop -
-                      Math.max(1, Math.floor(host.clientHeight * 1.25)),
+                  const chosen = pickFirstDistinct(
+                    [
+                      ...(hasForwardInterval
+                        ? [
+                            {
+                              top:
+                                episodeAnchorTop +
+                                (episodeFailedTop - episodeAnchorTop) * 0.25,
+                              strategy: "between-windows" as const,
+                            },
+                          ]
+                        : []),
+                      ...(heightShifted
+                        ? [
+                            {
+                              top: episodeAnchorTop,
+                              strategy: "return-to-validated" as const,
+                            },
+                          ]
+                        : []),
+                      ...(hasForwardInterval
+                        ? [
+                            {
+                              top:
+                                episodeAnchorTop +
+                                (episodeFailedTop - episodeAnchorTop) * 0.75,
+                              strategy: "between-windows" as const,
+                            },
+                          ]
+                        : []),
+                      {
+                        top:
+                          episodeAnchorTop -
+                          Math.max(1, Math.floor(host.clientHeight * 0.5)),
+                        strategy: "backward-reanchor",
+                      },
+                      {
+                        top:
+                          episodeAnchorTop -
+                          Math.max(1, Math.floor(host.clientHeight * 1.25)),
+                        strategy: "backward-reanchor",
+                      },
+                    ],
+                    {
+                      top:
+                        episodeAnchorTop -
+                        Math.max(1, Math.floor(host.clientHeight * 1.25)),
+                      strategy: "backward-reanchor",
+                    },
                   );
-                  strategy = "backward-reanchor";
+                  recoveryTop = chosen.top;
+                  strategy = chosen.strategy;
                 } else {
-                  recoveryTop =
-                    scaledAnchorTop +
-                    Math.max(1, Math.floor(host.clientHeight * 0.2));
-                  strategy = "small-forward";
+                  const chosen = pickFirstDistinct(
+                    [
+                      ...(hasForwardInterval
+                        ? [
+                            {
+                              top:
+                                episodeAnchorTop +
+                                (episodeFailedTop - episodeAnchorTop) * 0.75,
+                              strategy: "between-windows" as const,
+                            },
+                          ]
+                        : []),
+                      {
+                        top:
+                          episodeAnchorTop +
+                          Math.max(1, Math.floor(host.clientHeight * 0.2)),
+                        strategy: "small-forward",
+                      },
+                      ...(heightShifted
+                        ? [
+                            {
+                              top: episodeAnchorTop,
+                              strategy: "return-to-validated" as const,
+                            },
+                          ]
+                        : []),
+                      {
+                        top:
+                          episodeAnchorTop -
+                          Math.max(1, Math.floor(host.clientHeight * 1.25)),
+                        strategy: "backward-reanchor",
+                      },
+                    ],
+                    {
+                      top:
+                        episodeAnchorTop +
+                        Math.max(1, Math.floor(host.clientHeight * 0.2)),
+                      strategy: "small-forward",
+                    },
+                  );
+                  recoveryTop = chosen.top;
+                  strategy = chosen.strategy;
                 }
               } else {
                 // Disjoint window: step back to scaled anchor, then progressively backward to reacquire after height shift, then small forward step.
@@ -2716,6 +3013,16 @@ export async function captureDynamicChatGPT(
                 host.scrollTo({ top: recoveryTop, behavior: "instant" });
                 const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
                 if (moved) scrollPending = true;
+                const afterRecoveryTop = host.scrollTop;
+                if (
+                  activeGapEpisode.visitedTops.every(
+                    (v) => Math.abs(v - afterRecoveryTop) >= 2,
+                  )
+                ) {
+                  activeGapEpisode.visitedTops.push(
+                    Math.round(afterRecoveryTop),
+                  );
+                }
                 if (tracer) {
                   tracer.record({
                     kind: "scroll",
@@ -2811,11 +3118,19 @@ export async function captureDynamicChatGPT(
         // (prevents oscillation loops on permanent gaps when backward recovery re-observes old turns).
         if (merged.ordered.length > ordered.length) {
           gapRecoveryAttempts = 0;
+          activeGapEpisode = null;
           scrollStepFactor = 0.6;
         }
         if (host) {
-          lastValidatedScrollTop = host.scrollTop;
-          lastValidatedScrollHeight = host.scrollHeight;
+          // During an active gap-recovery episode, do not regress lastValidatedScrollTop
+          // backward when re-observing older turns without discovering new messages.
+          if (
+            !activeGapEpisode ||
+            host.scrollTop >= activeGapEpisode.anchorScrollTop
+          ) {
+            lastValidatedScrollTop = host.scrollTop;
+            lastValidatedScrollHeight = host.scrollHeight;
+          }
         }
         if (
           result.visibleMessageIds &&
@@ -2848,6 +3163,7 @@ export async function captureDynamicChatGPT(
           );
           throw new CaptureStop("data-limit");
         }
+        const orderedLengthBeforeMerge = ordered.length;
         ordered = merged.ordered;
         for (const item of result.unscopedDiagnostics ?? []) {
           warn(item.code, item.message);
@@ -2879,12 +3195,43 @@ export async function captureDynamicChatGPT(
 
         if (topEdgeReached) {
           if (
-            !initialWindowConfirmed &&
-            (phaseBSteps > 0 || batchStart > 0 || totalVisible > batchSize)
+            phaseBSteps > 0 &&
+            ordered.length > orderedLengthBeforeMerge &&
+            !merged.hadInteriorInsertion
           ) {
-            initialWindowConfirmed = true;
-            confirmReason = phaseBSteps > 0 ? "downward-step" : "multi-batch";
-            initialConfirmationObservations++;
+            trailingAdvanceCount++;
+            unchangedDownwardSteps = 0;
+          } else if (
+            phaseBSteps > 0 &&
+            ordered.length === orderedLengthBeforeMerge
+          ) {
+            unchangedDownwardSteps++;
+          }
+          if (!initialWindowConfirmed) {
+            const memoryBoundReached =
+              batchStart > 0 ||
+              totalVisible > batchSize ||
+              ordered.length > batchSize;
+            const stableTrailingProgression =
+              phaseBSteps > 0 &&
+              trailingAdvanceCount >= 2 &&
+              !merged.hadInteriorInsertion;
+            const settledLargerInitialWindow =
+              phaseBSteps > 0 &&
+              ordered.length >= 5 &&
+              unchangedDownwardSteps >= 2 &&
+              !merged.hadInteriorInsertion;
+            if (
+              memoryBoundReached ||
+              stableTrailingProgression ||
+              settledLargerInitialWindow
+            ) {
+              initialWindowConfirmed = true;
+              confirmReason = memoryBoundReached
+                ? "multi-batch"
+                : "downward-step";
+              initialConfirmationObservations++;
+            }
           }
           if (tracer && reconcileMetrics) {
             tracer.record({
@@ -3021,7 +3368,154 @@ export async function captureDynamicChatGPT(
               confirmReason = "bottom-edge";
               initialConfirmationObservations++;
             }
-            await flushPersistedBlocks(0);
+            if (incremental) {
+              const probeWindow = () =>
+                observeChatGPT(source, signal, () => undefined, undefined, {
+                  startMessageIndex: 0,
+                  maxMessages: 1,
+                });
+              const checkSeal = () => {
+                if (signal?.aborted) throw new CaptureStop("cancelled");
+                if (!sameSource()) throw new CaptureStop("source-lost");
+                if (performance.now() >= deadline) {
+                  warn(
+                    "dynamic-limit",
+                    "Capture reached its time limit during terminal validation.",
+                  );
+                  throw new CaptureStop("time-limit");
+                }
+              };
+              const drain = () => {
+                if (observer) consumeMutations?.(observer.takeRecords());
+              };
+              const invalidTerminalWindow = (): never => {
+                warn(
+                  "ordering-detail",
+                  "The mounted conversation changed during terminal persistence or could not be verified within the terminal validation bounds.",
+                );
+                throw new CaptureStop("ordering-conflict");
+              };
+
+              drain();
+              const before = probeWindow().visibleMessageIds;
+              if (!before?.length || before.join("\0") !== lastValidatedIdsKey)
+                invalidTerminalWindow();
+              const revision = sourceRevision;
+              await flushPersistedBlocks(0);
+              checkSeal();
+              drain();
+              const after = probeWindow();
+              const ids = after.visibleMessageIds ?? [];
+              if (
+                after.detection !== "conversation" ||
+                after.diagnostics.some(({ code }) =>
+                  ["static-limit", "streaming", "duplicate-identity"].includes(
+                    code,
+                  ),
+                ) ||
+                ids[0] !== before?.[0] ||
+                ids.at(-1) !== before?.at(-1)
+              )
+                invalidTerminalWindow();
+
+              const sameWindow = ids.join("\0") === lastValidatedIdsKey;
+              if (
+                !sameWindow ||
+                revision !== sourceRevision ||
+                changedAt > lastExtractedAt
+              ) {
+                // One in-place batch, with no asset resolution or nested recovery.
+                if (ids.length > batchSize || batchCount >= maxJobBatches)
+                  invalidTerminalWindow();
+                batchCount++;
+                const checkRevision = sourceRevision;
+                const result = captureChatGPTDocument(source, signal, {
+                  assets: new AssetCollector(),
+                  acknowledgedIds,
+                  deferVirtualizedCodeRecovery: true,
+                  batch: { startMessageIndex: 0, maxMessages: batchSize },
+                });
+                if (
+                  result.visibleMessageIds?.join("\0") !== ids.join("\0") ||
+                  result.diagnostics.some(({ code }) =>
+                    [
+                      "static-limit",
+                      "streaming",
+                      "duplicate-identity",
+                    ].includes(code),
+                  )
+                )
+                  invalidTerminalWindow();
+                const persistedById = new Map(
+                  ordered.map((rec) => [rec.id, rec]),
+                );
+                const mountedCodeIds = new Set(
+                  "pendingVirtualizedCode" in result
+                    ? result.pendingVirtualizedCode?.map(
+                        (code) => code.messageId,
+                      )
+                    : [],
+                );
+                const verified: Record[] = [];
+                for (const block of result.snapshot?.blocks ?? []) {
+                  checkSeal();
+                  const id = block.provenance.sourceId;
+                  if (!id) throw new CaptureStop("missing-identity");
+                  const prior = persistedById.get(id);
+                  const visuals =
+                    "visualsByMessageId" in result
+                      ? (result.visualsByMessageId?.get(id) ?? [])
+                      : [];
+                  const priorVisuals = prior?.visualDescriptors ?? [];
+                  const hasMountedCode = mountedCodeIds.has(id);
+                  const priorHash = hasMountedCode
+                    ? prior?.mountedCodeContinuityHash
+                    : prior?.semanticContinuityHash;
+                  if (
+                    !prior ||
+                    priorHash !==
+                      (await computeSemanticContinuityHash(block, encoder)) ||
+                    visuals.length !== priorVisuals.length ||
+                    visuals.some((visual, index) => {
+                      const known = priorVisuals[index];
+                      return (
+                        !known ||
+                        visual.kind !== known.kind ||
+                        visual.alt !== known.alt ||
+                        visual.sourceKey !== known.sourceKey ||
+                        visual.structuralKey !== known.structuralKey
+                      );
+                    })
+                  )
+                    orderingConflict("content-changed", ids.length, true);
+                  if (hasMountedCode) warnUnverifiedAcknowledgedCode();
+                  if (prior) verified.push(prior);
+                }
+                if (verified.length !== ids.length) invalidTerminalWindow();
+                merge(
+                  ordered,
+                  verified,
+                  nextPersistIndex,
+                  (kind, affectsProcessed, category, insertion) =>
+                    orderingConflict(
+                      kind,
+                      ids.length,
+                      affectsProcessed,
+                      category,
+                      undefined,
+                      insertion,
+                    ),
+                  undefined,
+                  {
+                    allowFullConversationOnly: !selectedMessageIndices,
+                    durablyPersistedIds,
+                  },
+                );
+                drain();
+                if (checkRevision !== sourceRevision) invalidTerminalWindow();
+              }
+              checkSeal();
+            }
             break;
           }
           topEdgeReached = true;
