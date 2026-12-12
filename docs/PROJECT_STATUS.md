@@ -81,6 +81,12 @@ The original planning baseline was recorded on 2026-12-01. Initialization eviden
 
 ## Current next task
 
+### M6-02B — Table pagination and readability verified locally
+
+The owner accepted M6-02B (12/12 criteria) and authorized checkpoint publication. The final ADR 043 gate passed 199/199 (78 unit, 90 Chromium integration and 31 installed-extension E2E). The initial integration run stopped after 67 reported passes without a failure report. The initial E2E run passed 29/31. The margin assertion was corrected to read stylesheet DOM text, and an intermittent loopback navigation abort in the visible-source fixture cleared on the full rerun.
+
+At 15 mm margins, A4 portrait, Letter portrait and Letter landscape measured 16/16/22 pages at baseline, 14/15/20 after the oversized-row fix and 14/15/18 after compact padding. Dark Letter landscape measured 18 pages. D01 is addressed on the reproduced fixture. D02 improved, with extreme portrait wrapping remaining. D03 through D06 remain open. R3-D06 remains a P0 release blocker to revisit before M6-07. M6-02 remains open. [M6-02B evidence](M4_01B_FIDELITY_EVIDENCE.md#m6-02b--targeted-table-pagination-and-density)
+
 ### M6-01R4-D — Live traversal repeatability verified, exact code fidelity open · 2026-12-10
 
 Three consecutive owner R4-C PDFs reproduced all nine conversation headers, twelve checkpoints, the generated robot image and final conversation content at 79 pages each. Both affected Python endings remained missing at the same positions. The first differing capture or export stage remains unverified. R3-D06 stays open and publication remains blocked pending local source-to-export diagnosis. [R4-D evidence](M4_01B_FIDELITY_EVIDENCE.md#m6-01r4-d--live-traversal-repeatability-and-code-fidelity-diagnosis)

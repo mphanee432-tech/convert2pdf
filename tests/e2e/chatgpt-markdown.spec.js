@@ -1615,6 +1615,10 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
       <p>Supports <span lang="te">తెలుగు</span> and <bdi>مرحبا</bdi> with <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span></span>.</p>
       <pre><code class="language-ts">  const keep = "  exact  ";\n</code></pre>
       <figure><img src="/pdf-chart.png" alt="Local PDF Chart" width="1" height="1" /><figcaption>Chart caption</figcaption></figure>
+      <table><thead><tr><th>Table heading</th></tr></thead><tbody>
+        <tr><td>Ordinary preview row</td></tr>
+        <tr><td>${Array.from({ length: 25 }, (_, i) => `<p>Size-sensitive row line ${i + 1}</p>`).join("")}</td></tr>
+      </tbody></table>
     </div></article>
   </div></main></body></html>`;
 
@@ -1701,6 +1705,11 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
   expect(previewInfo.imgLoaded).toBe(true);
   expect(previewInfo.imgIsBlob).toBe(true);
   expect(previewInfo.hasA4).toBe(true);
+  const measuredRow = previewPage
+    .locator("tbody > tr")
+    .filter({ hasText: "Size-sensitive row line 25" });
+  await expect(measuredRow).toBeVisible();
+  expect(await measuredRow.getAttribute("data-pdf-oversized-row")).toBeNull();
 
   // Change paper/orientation controls -> print CSS updates dynamically
   await previewPage.selectOption('select[aria-label="Paper size"]', "Letter");
@@ -1715,6 +1724,22 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
       ),
     )
     .toContain("size: Letter landscape;");
+  await expect(measuredRow).toHaveAttribute("data-pdf-oversized-row", "");
+  await previewPage.selectOption('select[aria-label="Margins"]', "20");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("margin: 20mm;");
+  await expect(measuredRow).toHaveAttribute("data-pdf-oversized-row", "");
+  expect(
+    await previewPage
+      .locator("tbody > tr")
+      .filter({ hasText: "Ordinary preview row" })
+      .getAttribute("data-pdf-oversized-row"),
+  ).toBeNull();
 
   // M4-01I: Default theme is light; repeated Light <-> Dark switches preserve paper/orientation,
   // update print CSS & preview shell, hide toolbar under @media print, and keep blob images intact

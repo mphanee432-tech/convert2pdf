@@ -6,11 +6,14 @@ import {
 } from "../../src/infrastructure/storage";
 import {
   adaptSvgForPdfTheme,
+  normalizePdfPrintOptions,
   reconstructDocumentToPrintHtml,
   type PdfOrientation,
   type PdfPaperSize,
   type PdfTheme,
 } from "../../src/exporters/pdf";
+import { pdfContentDimensions } from "../../src/exporters/pdf/reconstruct";
+import { markOversizedTableRows } from "../../src/exporters/pdf/table-layout";
 import type { CoverageStatus } from "../../src/document";
 
 const ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/u;
@@ -330,6 +333,20 @@ export default function App() {
           );
           if (cancelled) return;
           decodeFailedCount = imgReadiness.failedCount;
+          const rendered = previewHostRef.current.firstElementChild;
+          if (
+            rendered instanceof HTMLElement &&
+            rendered.querySelector("table.pdf-table")
+          ) {
+            await document.fonts.ready;
+            if (cancelled) return;
+            markOversizedTableRows(
+              rendered,
+              pdfContentDimensions(
+                normalizePdfPrintOptions({ paperSize, orientation, marginMm }),
+              ),
+            );
+          }
         }
 
         const uniqueWarnings = [

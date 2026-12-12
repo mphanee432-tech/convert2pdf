@@ -167,6 +167,22 @@ export function normalizePdfPrintOptions(
   return { paperSize, orientation, marginMm, includeMetadataHeader, theme };
 }
 
+const TABLE_FONT_PT = 9.5;
+const TABLE_INLINE_PADDING_PT = 6;
+
+export function pdfContentDimensions({
+  paperSize,
+  orientation,
+  marginMm,
+}: PdfPrintOptions) {
+  const [width, height] = paperSize === "Letter" ? [215.9, 279.4] : [210, 297];
+  const landscape = orientation === "landscape";
+  return {
+    widthMm: (landscape ? height : width) - 2 * marginMm,
+    heightMm: (landscape ? width : height) - 2 * marginMm,
+  };
+}
+
 export function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -402,13 +418,7 @@ export function buildPdfPrintCss(options: PdfPrintOptions): string {
     options.orientation === "landscape"
       ? `${options.paperSize} landscape`
       : options.paperSize;
-  const dims =
-    options.paperSize === "Letter"
-      ? ([215.9, 279.4] as const)
-      : ([210, 297] as const);
-  const contentWidthMm =
-    (options.orientation === "portrait" ? dims[0] : dims[1]) -
-    2 * options.marginMm;
+  const { widthMm: contentWidthMm } = pdfContentDimensions(options);
 
   const vars = isDark
     ? `:root {
@@ -622,7 +632,7 @@ html, body {
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
-  font-size: 9.5pt;
+  font-size: ${TABLE_FONT_PT}pt;
 }
 .pdf-table caption {
   text-align: left;
@@ -632,10 +642,13 @@ html, body {
 }
 .pdf-table th, .pdf-table td {
   border: 1px solid var(--pdf-table-border);
-  padding: 4pt 6pt;
+  padding: 4pt ${TABLE_INLINE_PADDING_PT}pt;
   text-align: left;
   vertical-align: top;
   overflow-wrap: anywhere;
+}
+.pdf-table[data-pdf-compact] > :is(thead, tbody) > tr > :is(th, td) {
+  padding-inline: 2pt;
 }
 .pdf-table th {
   background: var(--pdf-table-head-bg);
@@ -650,6 +663,19 @@ html, body {
 .pdf-table tr {
   break-inside: avoid;
   page-break-inside: avoid;
+}
+@media print {
+  .pdf-table > tbody > tr[data-pdf-oversized-row] {
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  .pdf-table:has(> tbody > tr[data-pdf-oversized-row]) > thead {
+    break-after: avoid;
+  }
+  .pdf-table:has(> tbody > tr[data-pdf-oversized-row]) > thead > tr > :is(th, td),
+  .pdf-table > tbody > tr[data-pdf-oversized-row] > :is(th, td) {
+    padding-block: 2pt;
+  }
 }
 .pdf-figure {
   margin: 10pt 0;
@@ -767,6 +793,7 @@ export async function reconstructDocumentToPrintHtml(
   rawOptions: PdfReconstructOptions = {},
 ): Promise<PdfReconstructionResult> {
   const options = normalizePdfPrintOptions(rawOptions);
+  const printableWidthPt = (pdfContentDimensions(options).widthMm * 72) / 25.4;
   const signal = rawOptions.signal;
   const resolveAssetSrc = rawOptions.resolveAssetSrc;
 
@@ -1082,6 +1109,18 @@ export async function reconstructDocumentToPrintHtml(
         return `<${tag} class="pdf-list" ${attrs}${start}>\n${items}\n</${tag}>`;
       }
       case "table": {
+        // The first row has no incoming row spans, so its column spans determine grid width.
+        const columns = block.rows[0]!.reduce(
+          (count, cell) => count + (cell.colSpan ?? 1),
+          0,
+        );
+        // Compact padding when the nominal cell text width would be less than 2.5 em.
+        const compact =
+          printableWidthPt / columns - 2 * TABLE_INLINE_PADDING_PT <
+          2.5 * TABLE_FONT_PT
+            ? ' data-pdf-compact=""'
+            : "";
+        const tableStart = `<div class="pdf-table-wrap" ${attrs}><table class="pdf-table"${compact}>`;
         const caption = block.caption?.length
           ? `<caption>${renderInlines(block.caption, block.id)}</caption>`
           : "";
@@ -1114,10 +1153,10 @@ export async function reconstructDocumentToPrintHtml(
             .slice(headerRowCount)
             .map(renderRow)
             .join("\n");
-          return `<div class="pdf-table-wrap" ${attrs}><table class="pdf-table">${caption}<thead>\n${headRows}\n</thead>\n<tbody>\n${bodyRows}\n</tbody></table></div>`;
+          return `${tableStart}${caption}<thead>\n${headRows}\n</thead>\n<tbody>\n${bodyRows}\n</tbody></table></div>`;
         }
         const rows = block.rows.map(renderRow).join("\n");
-        return `<div class="pdf-table-wrap" ${attrs}><table class="pdf-table">${caption}<tbody>\n${rows}\n</tbody></table></div>`;
+        return `${tableStart}${caption}<tbody>\n${rows}\n</tbody></table></div>`;
       }
       case "horizontal-rule":
         return `<hr class="pdf-hr" ${attrs} />`;
