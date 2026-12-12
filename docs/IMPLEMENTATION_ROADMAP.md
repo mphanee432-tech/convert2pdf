@@ -98,3 +98,11 @@ Each new implementation task requires separate owner approval. The table retains
 ### Owner-approved M6-02 sequencing (ADR 070)
 
 The owner approved independent M6-02 diagnostics while M6-01 remains open. R3-D06 is deferred and remains an unresolved P0 release blocker. Three 79-page R4-C exports establish traversal repeatability. The Python Agent and verify_gemini.py endings are still missing. Native-source comparison and the earliest differing stage remain unverified. Revisit R3-D06 before M6-07 consolidated acceptance. Preserve Rule A, Rule B, ADR 068, ADR 069, B01/B02, and all content-integrity and release gates.
+
+### Three-Phase Execution Realignment & Formal M6-01 Deferral (ADR 074)
+
+Under **ADR 074**, **M6-01** (`R3-D06` / `R4-D` / `R4-F` / `G3B`) is formally classified **`DEFERRED — UNRESOLVED`** until **Phase B — Stabilization** so remaining approved V1 PDF-first functionality can be completed without blocking on repetitive fidelity diagnostics. All existing regression tests, local improvements, and diagnostic safeguards remain intact; no acceptance criteria or release blockers are reduced or waived.
+
+- **Phase A — Feature completion (immediate priority):** Complete remaining independent approved V1 PDF-first features (M7 UX, popup/preview workflow polish, essential PDF typography/paper/filename controls, owner-confirmed `FMT-008–010` / `UI-002` / `UI-011` / `EXP-009` / `EXP-012` / Markdown-UI decisions, statistics/warnings, and session lifecycle hardening `R09`/`R14`).
+- **Phase B — Stabilization:** Resolve formally deferred `M6-01` (`R3-D06`/`R4-D`/`R4-F` code-wrapper scroller truncation), `M6-02` (`D03–D06` mixed headers, `rowspan=0`, `colgroup`, unsupported SVG bar chart), live `DEF-01` (page-14 matrix+vector), live citation/entity/widget defects, deferred ADR 072/073 Dark-theme & Letter landscape manual acceptance, and execute **M6-07** consolidated integration/regression acceptance.
+- **Phase C — Release validation (M8):** Complete security, privacy, CSP, least-privilege manifest audit, dependency/font license inventory (`AC-20`), Windows Chrome manual validation (`PDF-A10`/`PDF-A12`), intermittent E2E triage (`E2E-001`/`E2E-002`/`ERR_ABORTED`), `100/500/1,000` actual PDF-page benchmarks (`AC-19`), Chrome Web Store policy compliance, and owner release approval.
