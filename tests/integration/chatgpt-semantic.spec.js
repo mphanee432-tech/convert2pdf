@@ -954,7 +954,9 @@ test("M6-05: preserves citations, entity labels, static widget states, table cel
 
   // Entity labels retained, UI chrome excluded (AC03)
   expect(md.markdown).toContain("Acme Robotics");
-  expect(md.markdown).toContain("[NovaCloud](<https://novacloud.example.com/>)");
+  expect(md.markdown).toContain(
+    "[NovaCloud](<https://novacloud.example.com/>)",
+  );
   expect(md.markdown).toContain("OpenModel Labs");
   expect(md.markdown).not.toContain("Hidden tooltip");
   expect(md.markdown).not.toContain("Decorative icon");

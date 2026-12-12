@@ -249,10 +249,7 @@ export function captureChatGPTDocument(
         if (element instanceof HTMLInputElement) {
           const t = element.type.toLowerCase();
           return (
-            t !== "checkbox" &&
-            t !== "radio" &&
-            t !== "number" &&
-            t !== "range"
+            t !== "checkbox" && t !== "radio" && t !== "number" && t !== "range"
           );
         }
         return false;
@@ -1099,8 +1096,7 @@ export function captureChatGPTDocument(
         direct(node, (child) => {
           const next = inline(child, node, active);
           const childIsWidget = isWidgetBoundaryNode(child);
-          const separate =
-            inLabel || prevChildWasWidget || childIsWidget;
+          const separate = inLabel || prevChildWasWidget || childIsWidget;
           appendInlineItems(children, next, separate);
           if (next.length > 0) {
             prevChildWasWidget = childIsWidget;

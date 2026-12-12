@@ -119,4 +119,27 @@ describe("M4-01K theme-aware SVG presentation (Option A + Option B)", () => {
     expect(malOut.transformed).toBe(false);
     expect(malOut.fallbackReason).toContain("safety");
   });
+
+  test("M6-06: adapts dark neutral filled <path> arrowheads and hsl() neutral labels on Dark pages while preserving chromatic hsl() series", () => {
+    const hslAndFilledPathSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 160" width="420" height="160">' +
+      '<path d="M180 74 L196 80 L180 86 Z" fill="#1e293b" stroke="none"/>' +
+      '<path d="M40 120 L140 60 L240 90 L360 40" stroke="hsl(217, 91%, 60%)" stroke-width="3" fill="none"/>' +
+      '<rect x="60" y="90" width="40" height="40" fill="hsl(160, 84%, 39%)"/>' +
+      '<text x="200" y="146" fill="hsl(215, 16%, 20%)" font-size="14" text-anchor="middle">Quarter</text>' +
+      "</svg>";
+
+    expect(parseSvgColor("hsl(215, 16%, 20%)")).not.toBeNull();
+    expect(parseSvgColor("hsl(160, 84%, 39%)")).not.toBeNull();
+
+    const darkOut = adaptSvgForPdfTheme(hslAndFilledPathSvg, "dark");
+    expect(darkOut.transformed).toBe(true);
+    expect(darkOut.needsLightSurface).toBe(false);
+    // Neutral dark filled arrowhead path lifted to #cbd5e1 and dark hsl() label lifted to #f8fafc
+    expect(darkOut.svgText).toContain('fill="#cbd5e1"');
+    expect(darkOut.svgText).toContain('fill="#f8fafc"');
+    // Chromatic hsl() series colors preserved untouched
+    expect(darkOut.svgText).toContain('stroke="hsl(217, 91%, 60%)"');
+    expect(darkOut.svgText).toContain('fill="hsl(160, 84%, 39%)"');
+  });
 });

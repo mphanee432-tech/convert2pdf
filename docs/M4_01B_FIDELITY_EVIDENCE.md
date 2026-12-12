@@ -934,4 +934,27 @@ Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7
   - Full E2E run 2: `31/31`, `5.2 m`, RAM `1,784.52 MiB`.
   - Complete ADR 043 automated gate: **206/206** (`83` unit + `92` integration + `31` E2E).
   - M6-05 acceptance: **12/12 within fixture scope**, subject to unchanged verified inputs.
-- **Publication & open obligations:** Local implementation is **ready for owner publication review** (not yet published). Live Windows Chrome verification of the 80-page conversation symptoms remains separate from automated fixture acceptance. Preserve all historical failures (`967.6 MiB` and `965.8 MiB` RAM blocks, `E2E-001`, `E2E-002`) and open obligations: `M6-01`, `M6-02`, `R3-D06` (P0 before `M6-07`), live `DEF-01`, ADR 072 M6-06 Dark-theme & native text-selection obligations, `PDF-A10`, release-level `AC-04`/`AC-11`, and all security/cleanup/licensing/benchmark release gates.
+- **Publication & open obligations:** M6-05 was published at `6943b9d` (`6943b9dd92f6b4d19a56ce3f050564b004370de9`). Live Windows Chrome verification of the 80-page conversation citation/entity/widget symptoms remains open and separate from automated fixture acceptance. Preserve all historical failures (`967.6 MiB` and `965.8 MiB` RAM blocks, `E2E-001`, `E2E-002`) and open obligations: `M6-01`, `M6-02`, `R3-D06` (P0 before `M6-07`), live `DEF-01`, ADR 072/073 Dark-theme obligations, `PDF-A10`, release-level `AC-04`/`AC-11`, and all security/cleanup/licensing/benchmark release gates.
+
+
+### M6-06 — PDF layout, pagination and visual quality
+
+- **Baseline:** `feature/m4-pdf-export` @ `6943b9dd92f6b4d19a56ce3f050564b004370de9` (`206/206` prior gate).
+- **Concrete pagination and visual-quality causes addressed:**
+  - `src/exporters/pdf/reconstruct.ts`: (1) `.pdf-paragraph` carried an `8pt` bottom margin even as the last child inside `<li>`, `<blockquote>`, `<th>`, and `<td>`, inflating vertical whitespace across lists and tables; (2) `.pdf-message`, `.pdf-code`, `.pdf-blockquote`, and `.pdf-list` lacked explicit `break-inside: auto` and `orphans: 2; widows: 2` rules for clean multi-page flow; (3) `.pdf-figure` lacked `break-inside: avoid` and `figcaption` lacked `break-before: avoid` (and `.pdf-table caption` lacked `break-after: avoid`); (4) `.pdf-svg-diagram` used a fixed `max-height: 220mm`, which exceeds printable height on A4/Letter landscape (`180mm` / `185.9mm`). Now computes `figureMaxHeightMm = Math.min(220, Math.max(80, Math.floor(contentHeightMm - 18)))`, preserving exact `220mm` on Light/Dark A4 portrait while preventing landscape figure overflow/blank breaks.
+  - `src/exporters/pdf/svg-theme.ts`: (1) `parseSvgColor()` did not parse `hsl()`/`hsla()` chart colors; added exact HSL→RGB conversion so neutral `hsl()` labels/axes adapt in Dark theme while chromatic `hsl()` series remain untouched; (2) non-marker `<path>` elements with explicit dark neutral `fill` (e.g., filled arrowheads) were skipped by stroke-only path adaptation and now adapt to `LIGHT_STROKE_HEX` on dark canvases while preserving chromatic fills and existing SVG security bounds.
+  - Owner-approved formatting-only changes included alongside M6-06: `src/adapters/chatgpt/semantic.ts` and `tests/integration/chatgpt-semantic.spec.js`.
+- **Added regression tests:**
+  - `tests/unit/svg-theme.test.ts`: neutral filled `<path>` arrowheads + `hsl()` neutral vs. chromatic series preservation.
+  - `tests/unit/pdf-reconstructor.test.ts`: A4 portrait `220mm` preservation vs. Letter landscape `167mm` figure cap and pagination flow/cohesion CSS assertions.
+  - `tests/integration/pdf-export.spec.js`: Light/Dark A4 portrait and Letter landscape PDF generation covering long code flow, short equation + figure/caption cohesion, Dark SVG neutral `<path>`/`hsl()` adaptation, unchanged Light/Dark A4 diagram dimensions, preserved `chartPng` raster images, and `0 px` overflow (M6-06A fixed the undefined `PNG_BYTES` reference to reuse `chartPng` and local `assets/` src).
+- **M6-06C verified automated and live evidence (ADR 073):**
+  - `pnpm typecheck` and `pnpm lint`: passed.
+  - Unit tests: `85/85`.
+  - Chromium integration tests: `93/93`.
+  - Historical `ERR_ABORTED` failure observed prior to recovery, followed by a passing diagnostic run and three consecutive passing native-toolbar timing pairs (`2/2` × 3); the historical `ERR_ABORTED` root cause remains unresolved.
+  - Final `pnpm test:e2e`: `31/31`, `5.3 minutes`, RAM `1,584.75 MiB`.
+  - Complete ADR 043 automated gate: **209/209** (`85` unit + `93` integration + `31` E2E); production build `1.13 MB`.
+  - Live Light A4 PDF: reduced from `80` to `73` pages (`8.75%` reduction) with all `12` long-conversation checkpoints retained.
+  - Native selected-text verification: owner-reported pass.
+- **Publication eligibility & preserved open obligations (ADR 073):** M6-06 is **eligible for owner-approved engineering checkpoint publication** (not yet published). Full M6-06 acceptance and source-fidelity acceptance are **not** claimed. Revisit deferred manual acceptance before **M6-07** closure. Kept open: native Dark-theme graphical acceptance, native Dark-theme multilingual acceptance, Light Letter landscape manual acceptance (unconfirmed), remaining excessive whitespace, `R3-D06` code truncation (P0 before `M6-07`), outstanding live citation/entity/widget defects, `M6-01`, `M6-02`, live `DEF-01`, `E2E-001`, `E2E-002`, `PDF-A10`, release-level `AC-04`/`AC-11`, and all security/cleanup/licensing/benchmark release gates.

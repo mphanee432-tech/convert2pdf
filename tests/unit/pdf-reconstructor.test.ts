@@ -768,3 +768,54 @@ test("M4-01I (THEME-01–10): normalizes theme options, generates light/dark pri
     '<img class="pdf-image" src="assets/a-raster"',
   );
 });
+
+test("M6-06: print CSS bounds figure height for landscape without regressing Light A4 portrait sizing and allows long blocks to flow cleanly", async () => {
+  const snapshot = makeSnapshot([
+    {
+      id: "m6-06-u",
+      provenance: { sourceOrder: 0, sourceId: "u-1" },
+      type: "conversation-message",
+      role: "assistant",
+      children: [
+        {
+          id: "m6-06-p",
+          provenance: { sourceOrder: 1 },
+          type: "paragraph",
+          children: [{ type: "text", value: "Pagination check." }],
+        },
+      ],
+    },
+  ]);
+
+  const a4Portrait = await reconstructDocumentToPrintHtml(
+    createDocumentReader(snapshot),
+    { paperSize: "A4", orientation: "portrait", marginMm: 15, theme: "light" },
+  );
+  const letterLandscape = await reconstructDocumentToPrintHtml(
+    createDocumentReader(snapshot),
+    {
+      paperSize: "Letter",
+      orientation: "landscape",
+      marginMm: 15,
+      theme: "dark",
+    },
+  );
+
+  // Light A4 portrait preserves exact 220mm max-height cap
+  expect(a4Portrait.css).toContain("max-height: 220mm;");
+  // Letter landscape (215.9mm - 30mm = 185.9mm) caps figures below printable height to prevent clipping/blank gaps
+  expect(letterLandscape.css).toContain("max-height: 167mm;");
+  // Pagination flow & cohesion rules
+  expect(a4Portrait.css).toContain("orphans: 2;");
+  expect(a4Portrait.css).toContain("widows: 2;");
+  expect(a4Portrait.css).toContain(
+    ".pdf-list li > .pdf-paragraph:last-child,\n.pdf-blockquote > .pdf-paragraph:last-child,\n.pdf-table :is(th, td) > .pdf-paragraph:last-child {\n  margin-bottom: 0;\n}",
+  );
+  expect(a4Portrait.css).toMatch(/\.pdf-code\s*\{[^}]*break-inside:\s*auto;/u);
+  expect(a4Portrait.css).toMatch(
+    /\.pdf-figure\s*\{[^}]*break-inside:\s*avoid;/u,
+  );
+  expect(a4Portrait.css).toMatch(
+    /\.pdf-figure figcaption\s*\{[^}]*break-before:\s*avoid;/u,
+  );
+});

@@ -853,3 +853,212 @@ test("M4-01I (THEME-01–13): renders Light and Dark A4 PDFs with legible text/c
 
   console.log("M4-01I_THEME_PDF_METRICS", JSON.stringify(results));
 });
+
+test("M6-06: Light/Dark A4 and Letter PDFs flow long blocks cleanly, keep short equations and figures together, adapt Dark SVG neutral paths/hsl labels, and preserve rasters with zero overflow", async ({
+  page,
+}, info) => {
+  const darkPathHslSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 180" width="480" height="180">' +
+    '<path d="M180 74 L196 80 L180 86 Z" fill="#1e293b" stroke="none"/>' +
+    '<rect x="40" y="45" width="120" height="70" rx="6" fill="hsl(217, 91%, 60%)"/>' +
+    '<text x="100" y="85" fill="#f8fafc" font-size="14" text-anchor="middle">Ingest</text>' +
+    '<rect x="220" y="45" width="140" height="70" rx="6" fill="hsl(160, 84%, 39%)"/>' +
+    '<text x="290" y="85" fill="#f8fafc" font-size="14" text-anchor="middle">Render</text>' +
+    '<text x="240" y="150" fill="hsl(215, 16%, 20%)" font-size="14" text-anchor="middle">Pipeline Stages</text>' +
+    "</svg>";
+
+  const longCode = Array.from(
+    { length: 75 },
+    (_, i) =>
+      `const step_${i + 1} = computeStage(${i + 1}); // keep exact flow`,
+  ).join("\n");
+
+  let order = 0;
+  const p = (sourceId) => ({
+    sourceOrder: order++,
+    ...(sourceId ? { sourceId } : {}),
+  });
+
+  const snapshot = {
+    header: {
+      schemaVersion: UDM_SCHEMA_VERSION,
+      id: "123e4567-e89b-42d3-a456-426614174606",
+      metadata: {
+        title: "M6-06 Layout, Pagination and Visual Quality",
+        lang: "en",
+        dir: "ltr",
+        capturedAt: "2026-12-12T08:45:00.000Z",
+      },
+      source: {
+        adapterId: "chatgpt",
+        safeUrl: "https://chatgpt.com/c/m6-06-layout",
+        scope: "entire",
+      },
+      coverage: "unknown",
+      stopReason: "unproven-edge",
+    },
+    blocks: [
+      {
+        id: "m606-a1",
+        provenance: p("a-1"),
+        type: "conversation-message",
+        role: "assistant",
+        children: [
+          {
+            id: "m606-h1",
+            provenance: p(),
+            type: "heading",
+            level: 2,
+            children: [{ type: "text", value: "Long Code and Equation Flow" }],
+          },
+          {
+            id: "m606-code",
+            provenance: p(),
+            type: "code",
+            language: "ts",
+            value: longCode,
+          },
+          {
+            id: "m606-eq",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "latex",
+              originalLatex: "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}",
+              displayMode: true,
+            },
+          },
+          {
+            id: "m606-fig-svg",
+            provenance: p(),
+            type: "image",
+            assetId: "a-svg-hsl",
+            alt: "HSL and neutral path pipeline diagram",
+            caption: [{ type: "text", value: "Figure 1: Pipeline stages" }],
+          },
+          {
+            id: "m606-fig-raster",
+            provenance: p(),
+            type: "image",
+            assetId: "a-raster-m606",
+            alt: "Preserved raster snapshot",
+            caption: [{ type: "text", value: "Figure 2: Raster snapshot" }],
+          },
+        ],
+      },
+    ],
+    assets: [
+      {
+        id: "a-svg-hsl",
+        kind: "svg",
+        mime: "image/svg+xml",
+        sha256: "e".repeat(64),
+        bytes: Buffer.byteLength(darkPathHslSvg, "utf8"),
+        width: 480,
+        height: 180,
+      },
+      {
+        id: "a-raster-m606",
+        kind: "raster",
+        mime: "image/png",
+        sha256: "f".repeat(64),
+        bytes: chartPng.byteLength,
+        width: 640,
+        height: 360,
+      },
+    ],
+    diagnostics: [],
+  };
+
+  const blobs = new Map([
+    ["a-svg-hsl", new Blob([darkPathHslSvg], { type: "image/svg+xml" })],
+    ["a-raster-m606", new Blob([chartPng], { type: "image/png" })],
+  ]);
+
+  const variants = [
+    { theme: "light", paperSize: "A4", orientation: "portrait" },
+    { theme: "dark", paperSize: "A4", orientation: "portrait" },
+    { theme: "light", paperSize: "Letter", orientation: "landscape" },
+    { theme: "dark", paperSize: "Letter", orientation: "landscape" },
+  ];
+
+  const lightA4Dims = {};
+  for (const v of variants) {
+    const reader = createDocumentReader(snapshot, blobs);
+    const out = await reconstructDocumentToPrintHtml(reader, {
+      paperSize: v.paperSize,
+      orientation: v.orientation,
+      marginMm: 15,
+      theme: v.theme,
+      resolveAssetSrc: (assetId) => `assets/${assetId}`,
+    });
+
+    if (v.theme === "dark") {
+      expect(out.adaptedSvgs["a-svg-hsl"]).toContain('fill="#cbd5e1"');
+      expect(out.adaptedSvgs["a-svg-hsl"]).toContain('fill="#f8fafc"');
+      expect(out.adaptedSvgs["a-svg-hsl"]).toContain(
+        'fill="hsl(217, 91%, 60%)"',
+      );
+      expect(out.adaptedSvgs["a-svg-hsl"]).toContain(
+        'fill="hsl(160, 84%, 39%)"',
+      );
+    }
+
+    const htmlInline = out.html
+      .replaceAll(
+        "assets/a-svg-hsl",
+        `data:image/svg+xml;base64,${Buffer.from(
+          out.adaptedSvgs["a-svg-hsl"] ?? darkPathHslSvg,
+          "utf8",
+        ).toString("base64")}`,
+      )
+      .replaceAll(
+        "assets/a-raster-m606",
+        `data:image/png;base64,${chartPng.toString("base64")}`,
+      );
+
+    await page.setContent(htmlInline, { waitUntil: "load" });
+    await page.emulateMedia({ media: "print" });
+
+    const metrics = await page.evaluate(() => ({
+      overflowPx:
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+      imgs: [...document.querySelectorAll("img")].map((img) => ({
+        alt: img.alt,
+        complete: img.complete,
+        width: Math.round(img.getBoundingClientRect().width),
+        height: Math.round(img.getBoundingClientRect().height),
+      })),
+    }));
+
+    expect(metrics.overflowPx).toBeLessThanOrEqual(1);
+    for (const img of metrics.imgs) {
+      expect(img.complete).toBe(true);
+    }
+    if (v.paperSize === "A4" && v.theme === "light") {
+      lightA4Dims.widths = metrics.imgs.map((i) => i.width);
+      lightA4Dims.heights = metrics.imgs.map((i) => i.height);
+    }
+    if (v.paperSize === "A4" && v.theme === "dark") {
+      expect(metrics.imgs.map((i) => i.width)).toEqual(lightA4Dims.widths);
+      expect(metrics.imgs.map((i) => i.height)).toEqual(lightA4Dims.heights);
+    }
+
+    const pdfBuf = await page.pdf({
+      format: v.paperSize,
+      landscape: v.orientation === "landscape",
+      preferCSSPageSize: true,
+      printBackground: true,
+      path: info.outputPath(
+        `m6-06-${v.paperSize.toLowerCase()}-${v.orientation}-${v.theme}.pdf`,
+      ),
+    });
+    const parsed = inspectPdfBytes(pdfBuf);
+    expect(parsed.headerOk).toBe(true);
+    expect(parsed.eofOk).toBe(true);
+    expect(parsed.pageCount).toBeGreaterThanOrEqual(2);
+    expect(parsed.fontCount).toBeGreaterThan(0);
+    expect(parsed.imageCount).toBeGreaterThanOrEqual(1);
+  }
+});

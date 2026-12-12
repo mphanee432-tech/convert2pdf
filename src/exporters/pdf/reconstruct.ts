@@ -425,7 +425,12 @@ export function buildPdfPrintCss(options: PdfPrintOptions): string {
     options.orientation === "landscape"
       ? `${options.paperSize} landscape`
       : options.paperSize;
-  const { widthMm: contentWidthMm } = pdfContentDimensions(options);
+  const { widthMm: contentWidthMm, heightMm: contentHeightMm } =
+    pdfContentDimensions(options);
+  const figureMaxHeightMm = Math.min(
+    220,
+    Math.max(80, Math.floor(contentHeightMm - 18)),
+  );
 
   const vars = isDark
     ? `:root {
@@ -533,9 +538,11 @@ html, body {
   gap: 6pt 12pt;
 }
 .pdf-message {
-  margin: 0 0 14pt 0;
-  padding: 0 0 10pt 0;
+  margin: 0 0 12pt 0;
+  padding: 0 0 8pt 0;
   border-bottom: 1px solid var(--pdf-border);
+  break-inside: auto;
+  page-break-inside: auto;
 }
 .pdf-message:last-child {
   border-bottom: none;
@@ -583,12 +590,23 @@ html, body {
 .pdf-paragraph {
   margin: 0 0 8pt 0;
   overflow-wrap: break-word;
+  orphans: 2;
+  widows: 2;
+}
+.pdf-list li > .pdf-paragraph:last-child,
+.pdf-blockquote > .pdf-paragraph:last-child,
+.pdf-table :is(th, td) > .pdf-paragraph:last-child {
+  margin-bottom: 0;
 }
 .pdf-blockquote {
   margin: 8pt 0;
   padding: 4pt 0 4pt 10pt;
   border-left: 3px solid var(--pdf-quote-border);
   color: var(--pdf-quote-fg);
+  break-inside: auto;
+  page-break-inside: auto;
+  orphans: 2;
+  widows: 2;
 }
 .pdf-hr {
   border: 0;
@@ -620,15 +638,23 @@ html, body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
+  break-inside: auto;
+  page-break-inside: auto;
+  orphans: 2;
+  widows: 2;
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
 }
 .pdf-list {
   margin: 6pt 0 10pt 0;
   padding-left: 18pt;
+  break-inside: auto;
+  page-break-inside: auto;
 }
 .pdf-list li {
   margin-bottom: 4pt;
+  orphans: 2;
+  widows: 2;
 }
 .pdf-table-wrap {
   margin: 10pt 0;
@@ -646,6 +672,8 @@ html, body {
   font-weight: 600;
   margin-bottom: 4pt;
   color: var(--pdf-table-caption);
+  break-after: avoid;
+  page-break-after: avoid;
 }
 .pdf-table th, .pdf-table td {
   border: 1px solid var(--pdf-table-border);
@@ -686,17 +714,20 @@ html, body {
 }
 .pdf-figure {
   margin: 10pt 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 .pdf-image {
   display: block;
   max-width: 100%;
+  max-height: ${figureMaxHeightMm}mm;
   height: auto;
   object-fit: contain;
 }
 .pdf-svg-diagram {
   width: 100%;
   max-width: 100%;
-  max-height: 220mm;
+  max-height: ${figureMaxHeightMm}mm;
   height: auto;
   object-fit: contain;
 }
@@ -717,6 +748,8 @@ html, body {
   font-size: 9pt;
   color: var(--pdf-muted);
   margin-top: 4pt;
+  break-before: avoid;
+  page-break-before: avoid;
 }
 .pdf-equation {
   margin: 10pt 0;
