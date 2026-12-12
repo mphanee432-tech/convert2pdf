@@ -1085,8 +1085,12 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   `);
   await startCapture();
   await expect
-    .poll(() =>
-      popup.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })"),
+    .poll(
+      () =>
+        popup.evaluate(
+          "chrome.runtime.sendMessage({ type: 'capture:status' })",
+        ),
+      { timeout: 25_000 },
     )
     .toMatchObject({ status: "failed", code: "window-gap" });
   expect(

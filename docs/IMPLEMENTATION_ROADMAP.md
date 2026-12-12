@@ -59,9 +59,9 @@ The owner approved prioritizing a standalone, privacy-first **ChatGPT-to-PDF fir
 
 ### PDF-focused M6 tasks
 
-- **Verified, accepted and published:** M6-02B at `0ab635f` under ADR 071. M6-02A/A1 completed as diagnostics under [ADR 070](ARCHITECTURE_DECISIONS.md#adr-070-071).
-- **Implemented with acceptance still open:** M2 and M4 carry live fidelity and lifecycle obligations into M6-07. M6-01 has a published R4-C engineering checkpoint and remains open. M6-02 is partially implemented, with D02 improved and D03-D06 open.
-- **Pending implementation approval:** Independent M6-03 is the next numbered implementation task. M6-04 through M6-06 retain their listed scope and dependencies. Earlier work supplies components for M7, whose acceptance work is pending.
+- **Verified, accepted and published:** M6-02B at `0ab635f` under ADR 071. M6-02A/A1 completed as diagnostics under [ADR 070](ARCHITECTURE_DECISIONS.md#adr-070-071). M6-03 verified and accepted within fixture scope (`204/204`, live `DEF-01` and release-level `AC-07` remain open).
+- **Implemented with acceptance still open:** M2 and M4 carry live fidelity and lifecycle obligations into M6-07. M6-01 has a published R4-C engineering checkpoint and remains open (`R3-D06` P0). M6-02 is partially implemented, with D02 improved and D03–D06 open. M6-04 is published as an engineering checkpoint under **ADR 072** (`205/205` ADR 043 automated gate + scoped Light-theme live visual evidence; not marked fully accepted), with native Dark-theme multilingual PDF verification and outstanding native text-selection verification explicitly deferred to **M6-06** (must be resolved before **M6-07** and V1 release).
+- **Pending implementation approval:** Independent **M6-05** may proceed after M6-04 checkpoint publication. M6-06 retains its listed scope plus the deferred M6-04 native Dark-theme and text-selection verification obligations. Earlier work supplies components for M7, whose acceptance work is pending.
 - **Deferred:** M3, M5 and multi-format export-all remain deferred under ADR 064.
 - **Blocked acceptance:** Revisit R3-D06, an unresolved P0 release blocker, before M6-07. M6-07 and M8 release acceptance remain blocked by applicable outstanding obligations, including live fidelity, security, cleanup, licensing and the 100/500/1,000 actual PDF-page benchmarks.
 

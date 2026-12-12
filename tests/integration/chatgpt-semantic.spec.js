@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { createDocumentReader } from "../../src/document";
+import { reconstructDocumentToPrintHtml } from "../../src/exporters/pdf";
 import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
 
 test.use({ launchOptions: { chromiumSandbox: true } });
@@ -694,4 +695,150 @@ test("M4-01C (C01 & C03): preserves code variants with exact whitespace and acce
   ]) {
     expect(serializedAll).not.toContain(secret);
   }
+});
+
+test("M6-04 FX-08 preserves exact Unicode through capture and Light/Dark PDFs", async ({
+  page,
+  context,
+}, info) => {
+  const fixture = (name) =>
+    readFileSync(
+      new URL(`../../experiments/poc-04-07/${name}`, import.meta.url),
+      "utf8",
+    );
+  const oracle = JSON.parse(fixture("oracle.json"));
+  const corpus = await page.evaluate(
+    (markup) =>
+      [
+        ...new DOMParser()
+          .parseFromString(markup, "text/html")
+          .querySelectorAll('p[data-kind="unicode"]'),
+      ].map(({ id, outerHTML }) => ({ id, outerHTML })),
+    fixture("fixture.html"),
+  );
+  expect(corpus).toHaveLength(16);
+  expect(corpus.map(({ id }) => id)).toEqual(
+    oracle.unicode.map(({ id }) => id),
+  );
+  const supplemental = [
+    {
+      id: "joiners-whitespace",
+      html: '<p lang="hi" dir="ltr">क्‌ष क्‍ष&nbsp; &amp; &lt;  x</p>',
+      text: "क्‌ष क्‍ष\u00a0 & <  x",
+    },
+    {
+      id: "punctuation",
+      html: '<p lang="ar" dir="rtl">العربية (ABC 123)، نعم.</p>',
+      text: "العربية (ABC 123)، نعم.",
+    },
+  ];
+  const languages = {
+    english: "en",
+    telugu: "te",
+    hindi: "hi",
+    sanskrit: "sa",
+    tamil: "ta",
+    arabic: "ar",
+    "mixed-bidi": "ar",
+    chinese: "zh",
+    japanese: "ja",
+    korean: "ko",
+    "greek-text": "el",
+  };
+  const checks = [...oracle.unicode, ...supplemental];
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "unicode",
+      [
+        ...corpus.map(
+          ({ id, outerHTML }) =>
+            `<h2>${id}</h2>${outerHTML.replace("<p ", `<p lang="${languages[id] ?? "en"}" `)}`,
+        ),
+        ...supplemental.map(({ id, html }) => `<h2>${id}</h2>${html}`),
+      ].join(""),
+    ),
+  );
+  const { snapshot } = await extract(page);
+  expect(snapshot).toBeTruthy();
+  const paragraphs = snapshot.blocks
+    .flatMap(({ children }) => children ?? [])
+    .filter(({ type }) => type === "paragraph");
+  expect(paragraphs).toHaveLength(checks.length);
+  function exact(actual, expected) {
+    expect(Buffer.from(actual, "utf8"), expected.id).toEqual(
+      Buffer.from(expected.text, "utf8"),
+    );
+    expect(
+      Array.from(actual, (char) => char.codePointAt(0)),
+      expected.id,
+    ).toEqual(
+      expected.codePoints ??
+        Array.from(expected.text, (char) => char.codePointAt(0)),
+    );
+  }
+  for (const [i, block] of paragraphs.entries()) {
+    const expected = checks[i];
+    expect(block.lang).toBe(
+      languages[expected.id] ??
+        (i < corpus.length ? "en" : i === corpus.length ? "hi" : "ar"),
+    );
+    expect(block.dir).toBe(
+      i < corpus.length ? "auto" : i === corpus.length ? "ltr" : "rtl",
+    );
+    exact(block.children.map(({ value }) => value).join(""), expected);
+  }
+
+  const print = await context.newPage();
+  const requests = [];
+  await print.route("**/*", (route) => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await print.setViewportSize({ width: 794, height: 1123 });
+  for (const theme of ["light", "dark"]) {
+    const output = await reconstructDocumentToPrintHtml(
+      createDocumentReader(snapshot),
+      { paperSize: "A4", theme, marginMm: 15 },
+    );
+    await print.setContent(output.html);
+    await print.emulateMedia({ media: "print" });
+    await print.evaluate(() => document.fonts.ready.then(() => undefined));
+    const values = await print
+      .locator("p[data-block-id]")
+      .evaluateAll((elements) =>
+        elements.map((el) => ({
+          value: el.textContent,
+          lang: el.lang,
+          dir: el.dir,
+          direction: getComputedStyle(el).direction,
+          overflow: el.scrollWidth - el.clientWidth,
+        })),
+      );
+    expect(values).toHaveLength(checks.length);
+    for (const [i, value] of values.entries()) {
+      exact(value.value, checks[i]);
+      expect(value.lang).toBe(paragraphs[i].lang);
+      expect(value.dir).toBe(paragraphs[i].dir);
+      const expectedDirection = [
+        "arabic",
+        "mixed-bidi",
+        "punctuation",
+      ].includes(checks[i].id)
+        ? "rtl"
+        : "ltr";
+      expect(value.direction, checks[i].id).toBe(expectedDirection);
+      expect(value.overflow).toBe(0);
+    }
+    await print.pdf({
+      format: "A4",
+      printBackground: true,
+      preferCSSPageSize: true,
+      path: info.outputPath(`fx-08-${theme}.pdf`),
+    });
+  }
+  expect(requests).toEqual([]);
+  await print.close();
 });

@@ -1003,14 +1003,23 @@ export async function reconstructDocumentToPrintHtml(
     return `<${tag} class="${baseCls} pdf-math-fallback" data-generated="true">[Unavailable equation]</${tag}>`;
   }
 
-  function renderInlines(items: readonly Inline[], blockId: string): string {
+  function renderInlines(
+    items: readonly Inline[],
+    blockId: string,
+    useParagraphAutoDirection = false,
+  ): string {
     return items
       .map((item): string => {
         switch (item.type) {
           case "text": {
             const escaped = escapeHtml(item.value);
             const marked = wrapMarks(escaped, item.marks);
-            const attrs = langDirAttrs(item.lang, item.dir);
+            const attrs = langDirAttrs(
+              item.lang,
+              useParagraphAutoDirection && item.dir === "auto"
+                ? undefined
+                : item.dir,
+            );
             return attrs ? `<span${attrs}>${marked}</span>` : marked;
           }
           case "inline-code":
@@ -1077,8 +1086,12 @@ export async function reconstructDocumentToPrintHtml(
         const tag = `h${block.level}`;
         return `<${tag} class="pdf-heading" ${attrs}>${renderInlines(block.children, block.id)}</${tag}>`;
       }
-      case "paragraph":
-        return `<p class="pdf-paragraph" ${attrs}>${renderInlines(block.children, block.id)}</p>`;
+      case "paragraph": {
+        // A nested dir=auto hides its text from the paragraph's first-strong scan.
+        const useParagraphAutoDirection =
+          block.dir === "auto" && block.children.length === 1;
+        return `<p class="pdf-paragraph" ${attrs}>${renderInlines(block.children, block.id, useParagraphAutoDirection)}</p>`;
+      }
       case "code": {
         const langAttr = block.language
           ? ` data-language="${escapeHtml(block.language)}"`
