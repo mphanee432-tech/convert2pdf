@@ -57,7 +57,15 @@ The owner approved excluding supplementary external web-search and recommendatio
 
 The owner approved prioritizing a standalone, privacy-first **ChatGPT-to-PDF first public release** before implementing **M3** (generic website capture), **M5** (DOCX exporter), and multi-format export-all workflows. The UDM, modular adapter/exporter architecture, capture-once/export-many design, existing Markdown implementation + regression tests, ADR 063 thumbnail exclusion (`IMG-12C` stays removed), Protected Baseline **B01** (`3d7f0e2d`), Working Checkpoint **B02** (`bf64b7e`), `activeTab` + `scripting` permissions, and the 1,000-page PDF benchmark target remain retained.
 
-### Proposed PDF-focused M6 tasks (not started; require separate owner approval)
+### PDF-focused M6 tasks
+
+- **Verified, accepted and published:** M6-02B at `0ab635f` under ADR 071. M6-02A/A1 completed as diagnostics under [ADR 070](ARCHITECTURE_DECISIONS.md#adr-070-071).
+- **Implemented with acceptance still open:** M2 and M4 carry live fidelity and lifecycle obligations into M6-07. M6-01 has a published R4-C engineering checkpoint and remains open. M6-02 is partially implemented, with D02 improved and D03-D06 open.
+- **Pending implementation approval:** Independent M6-03 is the next numbered implementation task. M6-04 through M6-06 retain their listed scope and dependencies. Earlier work supplies components for M7, whose acceptance work is pending.
+- **Deferred:** M3, M5 and multi-format export-all remain deferred under ADR 064.
+- **Blocked acceptance:** Revisit R3-D06, an unresolved P0 release blocker, before M6-07. M6-07 and M8 release acceptance remain blocked by applicable outstanding obligations, including live fidelity, security, cleanup, licensing and the 100/500/1,000 actual PDF-page benchmarks.
+
+Each new implementation task requires separate owner approval. The table retains the approved priorities, scope and dependencies.
 
 | Task | Priority | Objective | Linked requirements & issues | Scope | Exclusions | Dependencies | Measurable acceptance criteria |
 |---|---|---|---|---|---|---|---|
@@ -86,3 +94,7 @@ The owner approved prioritizing a standalone, privacy-first **ChatGPT-to-PDF fir
 - Continue PDF-first `M6–M8` development on **`feature/m4-pdf-export`** (no new branch; no merge into `main` prior to release acceptance and separate owner approval).
 - Preserve **B01** (`3d7f0e2d`) and **B02** (`bf64b7e`).
 - Standing owner approval (ADR 064) authorizes committing and pushing each successfully locally verified, owner-approved, in-scope `M6–M8` task to `origin/feature/m4-pdf-export`. Never publish untested/failing code, force-push, rewrite history, tag a release, or submit to Chrome Web Store without separate approval.
+
+### Owner-approved M6-02 sequencing (ADR 070)
+
+The owner approved independent M6-02 diagnostics while M6-01 remains open. R3-D06 is deferred and remains an unresolved P0 release blocker. Three 79-page R4-C exports establish traversal repeatability. The Python Agent and verify_gemini.py endings are still missing. Native-source comparison and the earliest differing stage remain unverified. Revisit R3-D06 before M6-07 consolidated acceptance. Preserve Rule A, Rule B, ADR 068, ADR 069, B01/B02, and all content-integrity and release gates.
