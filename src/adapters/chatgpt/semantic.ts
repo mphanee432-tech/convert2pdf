@@ -227,11 +227,106 @@ export function captureChatGPTDocument(
         return { ...base(element, true), type: "unsupported", reason };
       }
 
-      const citationSelector =
-        'a[data-testid*="citation"], a[data-citation], [data-citation], button[data-testid*="citation"]';
+      const citationSelector = [
+        'a[data-testid*="citation"]',
+        "a[data-citation]",
+        "[data-citation]",
+        "[data-citation-id]",
+        'button[data-testid*="citation"]',
+        '[role="button"][data-testid*="citation"]',
+        '[data-testid*="footnote"]',
+      ].join(", ");
+
+      const entitySelector = [
+        "[data-entity]",
+        "[data-entity-id]",
+        "[data-entity-name]",
+        '[data-testid*="entity"]',
+      ].join(", ");
+
+      function isSensitiveInputElement(element: Element): boolean {
+        if (element.matches("textarea")) return true;
+        if (element instanceof HTMLInputElement) {
+          const t = element.type.toLowerCase();
+          return (
+            t !== "checkbox" &&
+            t !== "radio" &&
+            t !== "number" &&
+            t !== "range"
+          );
+        }
+        return false;
+      }
+
+      function isEntityLabelElement(element: Element): boolean {
+        if (!element.matches(entitySelector)) return false;
+        if (isTurnAction(element) || element.matches(citationSelector))
+          return false;
+        if (element.closest('[role="toolbar"]')) return false;
+        if (element.matches("input, select, textarea, form")) return false;
+        if (element.querySelector("input, select, textarea, form"))
+          return false;
+        return true;
+      }
+
+      function joinElementTextParts(element: Element): string {
+        const parts: string[] = [];
+        walk(element, (node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const raw = count(node.nodeValue);
+            if (!raw) return false;
+            const trimmed = raw.trim();
+            if (!trimmed) return false;
+            if (parts.length > 0) {
+              const prev = parts[parts.length - 1]!;
+              if (!/\s$/u.test(prev) && !/^\s/u.test(raw)) {
+                parts.push(" ");
+              }
+            }
+            parts.push(trimmed);
+            return false;
+          }
+          if (!(node instanceof Element)) return false;
+          if (
+            isTurnAction(node) ||
+            isSensitiveInputElement(node) ||
+            node.matches("select, textarea, input")
+          ) {
+            return false;
+          }
+          return true;
+        });
+        return parts.join("").trim();
+      }
+
+      function readSafeAccessibleLabel(element: Element): string | undefined {
+        const directLabel = count(element.getAttribute("aria-label"))?.trim();
+        if (directLabel && directLabel.length <= 128) return directLabel;
+        const labelledBy = count(
+          element.getAttribute("aria-labelledby"),
+        )?.trim();
+        if (!labelledBy) return undefined;
+        const ids = labelledBy.split(/\s+/u).filter(Boolean).slice(0, 4);
+        const texts: string[] = [];
+        for (const id of ids) {
+          const ref = source.getElementById(id);
+          if (
+            !ref ||
+            !message.contains(ref) ||
+            isSensitiveInputElement(ref) ||
+            ref.querySelector("input, textarea")
+          ) {
+            continue;
+          }
+          const txt = joinElementTextParts(ref);
+          if (txt) texts.push(txt);
+        }
+        const combined = texts.join(" ").trim();
+        return combined && combined.length <= 128 ? combined : undefined;
+      }
 
       function isSupportedWidgetControl(element: Element): boolean {
-        if (element.matches("form")) return true;
+        if (element.matches("form, fieldset")) return true;
         if (element.matches("output, progress, meter, select")) return true;
         if (element instanceof HTMLInputElement) {
           const t = element.type.toLowerCase();
@@ -241,14 +336,18 @@ export function captureChatGPTDocument(
         }
         const role = element.getAttribute("role")?.toLowerCase();
         if (
-          (role === "checkbox" || role === "radio") &&
+          (role === "checkbox" || role === "radio" || role === "switch") &&
           element.hasAttribute("aria-checked")
         ) {
           return true;
         }
         if (
-          (role === "slider" || role === "progressbar") &&
-          element.hasAttribute("aria-valuenow")
+          (role === "slider" ||
+            role === "progressbar" ||
+            role === "meter" ||
+            role === "spinbutton") &&
+          (element.hasAttribute("aria-valuenow") ||
+            element.hasAttribute("aria-valuetext"))
         ) {
           return true;
         }
@@ -256,20 +355,25 @@ export function captureChatGPTDocument(
       }
 
       function readAccessibleWidgetState(element: Element): string | null {
+        const hostLabel = element.closest("label");
         const insideLabelWithText = Boolean(
-          element.closest("label") &&
-          (element.closest("label")!.textContent ?? "").trim().length > 0,
+          hostLabel && joinElementTextParts(hostLabel).length > 0,
         );
-        const ariaLabel = count(element.getAttribute("aria-label"))?.trim();
-        const suffix =
-          !insideLabelWithText && ariaLabel && ariaLabel.length <= 128
-            ? ` ${ariaLabel}`
-            : "";
+        const accessibleLabel = !insideLabelWithText
+          ? readSafeAccessibleLabel(element)
+          : undefined;
+        const suffix = accessibleLabel ? ` ${accessibleLabel}` : "";
+        const prefix = accessibleLabel ? `${accessibleLabel}: ` : "";
 
         if (element instanceof HTMLInputElement) {
           const t = element.type.toLowerCase();
           if (t === "checkbox") {
-            return `${element.checked ? "[x]" : "[ ]"}${suffix}`;
+            const marker = element.indeterminate
+              ? "[-]"
+              : element.checked
+                ? "[x]"
+                : "[ ]";
+            return `${marker}${suffix}`;
           }
           if (t === "radio") {
             return `${element.checked ? "(x)" : "( )"}${suffix}`;
@@ -277,11 +381,17 @@ export function captureChatGPTDocument(
           if (t === "number") {
             const raw = count(element.value)?.trim() ?? "";
             if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu.test(raw)) {
-              return raw;
+              return `${prefix}${raw}`;
             }
             return null;
           }
           if (t === "range") {
+            const valueText = count(
+              element.getAttribute("aria-valuetext"),
+            )?.trim();
+            if (valueText && valueText.length <= 128) {
+              return `${prefix}${valueText}`;
+            }
             const raw = count(element.value)?.trim() ?? "";
             if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(raw)) return null;
             const min = count(element.min)?.trim() ?? "";
@@ -290,55 +400,82 @@ export function captureChatGPTDocument(
               /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(min) &&
               /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max)
             ) {
-              return `${raw} (${min}–${max})`;
+              return `${prefix}${raw} (${min}–${max})`;
             }
-            return raw;
+            return `${prefix}${raw}`;
           }
           return null;
         }
 
         if (element instanceof HTMLSelectElement) {
           const labels = [...element.selectedOptions]
-            .map((opt) => count(opt.textContent)?.trim() ?? "")
+            .map(
+              (opt) =>
+                count(opt.textContent)?.trim() ||
+                count(opt.getAttribute("label"))?.trim() ||
+                "",
+            )
             .filter((txt) => txt.length > 0 && txt.length <= 256);
-          return labels.length > 0 ? labels.join(", ") : null;
+          return labels.length > 0 ? `${prefix}${labels.join(", ")}` : null;
         }
 
         if (
           element instanceof HTMLProgressElement ||
           element instanceof HTMLMeterElement
         ) {
+          const valueText = count(
+            element.getAttribute("aria-valuetext"),
+          )?.trim();
+          if (valueText && valueText.length <= 128) {
+            return `${prefix}${valueText}`;
+          }
           const hasVal = element.hasAttribute("value");
           const val = element.value;
           const max = element.max;
           if (hasVal && Number.isFinite(val)) {
             if (Number.isFinite(max) && max > 0) {
-              return `${val}/${max}`;
+              return `${prefix}${val}/${max}`;
             }
-            return String(val);
+            return `${prefix}${val}`;
           }
-          const fallback = count(element.textContent)?.trim();
-          return fallback && fallback.length <= 128 ? fallback : null;
+          const fallback = joinElementTextParts(element);
+          return fallback && fallback.length <= 128
+            ? `${prefix}${fallback}`
+            : null;
         }
 
         const role = element.getAttribute("role")?.toLowerCase();
-        if (role === "checkbox" || role === "radio") {
-          const checked =
-            element.getAttribute("aria-checked")?.toLowerCase() === "true";
+        if (role === "checkbox" || role === "radio" || role === "switch") {
+          const ariaChecked = element
+            .getAttribute("aria-checked")
+            ?.toLowerCase();
           const marker =
-            role === "checkbox"
-              ? checked
-                ? "[x]"
-                : "[ ]"
-              : checked
+            role === "radio"
+              ? ariaChecked === "true"
                 ? "(x)"
-                : "( )";
-          const ownText = count(element.textContent)?.trim();
+                : "( )"
+              : ariaChecked === "mixed"
+                ? "[-]"
+                : ariaChecked === "true"
+                  ? "[x]"
+                  : "[ ]";
+          const ownText = joinElementTextParts(element);
           const labelPart =
             ownText && ownText.length <= 128 ? ` ${ownText}` : suffix;
           return `${marker}${labelPart}`;
         }
-        if (role === "slider" || role === "progressbar") {
+        if (
+          role === "slider" ||
+          role === "progressbar" ||
+          role === "meter" ||
+          role === "spinbutton"
+        ) {
+          const valueText = count(
+            element.getAttribute("aria-valuetext"),
+          )?.trim();
+          if (valueText && valueText.length <= 128) {
+            return `${prefix}${valueText}`;
+          }
           const raw =
             count(element.getAttribute("aria-valuenow"))?.trim() ?? "";
           if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(raw)) return null;
@@ -347,19 +484,20 @@ export function captureChatGPTDocument(
           const max =
             count(element.getAttribute("aria-valuemax"))?.trim() ?? "";
           if (
-            role === "progressbar" &&
+            (role === "progressbar" || role === "meter") &&
             /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max) &&
             Number(max) > 0
           ) {
-            return `${raw}/${max}`;
+            return `${prefix}${raw}/${max}`;
           }
           if (
+            role === "slider" &&
             /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(min) &&
             /^[+-]?(?:\d+\.?\d*|\.\d+)$/u.test(max)
           ) {
-            return `${raw} (${min}–${max})`;
+            return `${prefix}${raw} (${min}–${max})`;
           }
-          return raw;
+          return `${prefix}${raw}`;
         }
 
         return null;
@@ -410,7 +548,10 @@ export function captureChatGPTDocument(
       function direct(parent: Element, visit: (node: Node) => void) {
         walk(parent, (node) => {
           if (node.nodeType === Node.COMMENT_NODE) return false;
-          if (node instanceof Element && node.matches(citationSelector)) {
+          if (
+            node instanceof Element &&
+            (node.matches(citationSelector) || isEntityLabelElement(node))
+          ) {
             visit(node);
             return false;
           }
@@ -733,6 +874,67 @@ export function captureChatGPTDocument(
         return hasLang || hasNewline;
       }
 
+      function isWidgetBoundaryNode(node: Node): boolean {
+        return (
+          node instanceof Element &&
+          (node.matches("label, output") || isSupportedWidgetControl(node))
+        );
+      }
+
+      function inlineEndsWithNonSpace(items: readonly Inline[]): boolean {
+        const last = items[items.length - 1];
+        if (!last) return false;
+        if (last.type === "break") return false;
+        if (last.type === "text") {
+          return last.value.length > 0 && !/\s$/u.test(last.value);
+        }
+        return true;
+      }
+
+      function inlineStartsWithNonSpace(items: readonly Inline[]): boolean {
+        const first = items[0];
+        if (!first) return false;
+        if (first.type === "break") return false;
+        if (first.type === "text") {
+          return first.value.length > 0 && !/^\s/u.test(first.value);
+        }
+        return true;
+      }
+
+      function appendInlineItems(
+        target: Inline[],
+        next: readonly Inline[],
+        separateBoundary: boolean,
+      ) {
+        if (!next.length) return;
+        if (
+          separateBoundary &&
+          inlineEndsWithNonSpace(target) &&
+          inlineStartsWithNonSpace(next)
+        ) {
+          target.push({ type: "text", value: " " });
+        }
+        target.push(...next);
+      }
+
+      function resolveSafeHttpUrl(
+        rawHref: string | undefined,
+      ): { href: string } | { unsafe: true } | null {
+        const trimmed = rawHref?.trim();
+        if (!trimmed) return null;
+        const url = URL.parse(trimmed, source.baseURI);
+        if (
+          url &&
+          (url.protocol === "http:" || url.protocol === "https:") &&
+          !url.username &&
+          !url.password &&
+          url.href.length <= 2048
+        ) {
+          return { href: url.href };
+        }
+        return { unsafe: true };
+      }
+
       function inline(
         node: Node,
         parent: Element,
@@ -784,28 +986,68 @@ export function captureChatGPTDocument(
           return [];
         }
         if (node.matches(citationSelector)) {
-          const label = count(node.textContent)?.trim();
+          const label =
+            joinElementTextParts(node) ||
+            count(node.getAttribute("aria-label"))?.trim() ||
+            count(node.getAttribute("title"))?.trim();
           if (label && label.length <= 256) {
             const rawHref = count(
-              node.getAttribute("href") ?? node.getAttribute("data-href"),
+              node.getAttribute("href") ??
+                node.getAttribute("data-href") ??
+                node.getAttribute("data-url") ??
+                node.querySelector("a[href]")?.getAttribute("href") ??
+                null,
             );
-            const url = rawHref?.trim() && URL.parse(rawHref, source.baseURI);
-            if (
-              url &&
-              (url.protocol === "http:" || url.protocol === "https:") &&
-              !url.username &&
-              !url.password &&
-              url.href.length <= 2048
-            ) {
-              return [{ type: "citation", label, href: url.href }];
+            const resolved = resolveSafeHttpUrl(rawHref);
+            if (resolved && "href" in resolved) {
+              return [{ type: "citation", label, href: resolved.href }];
             }
-            if (rawHref?.trim()) {
+            if (resolved && "unsafe" in resolved) {
               issue(
                 "unsafe-link",
                 "An unsafe or invalid citation destination was omitted. Its label was kept.",
               );
             }
             return [{ type: "citation", label }];
+          }
+        }
+        if (isEntityLabelElement(node)) {
+          const label =
+            joinElementTextParts(node) ||
+            count(node.getAttribute("data-entity-name"))?.trim() ||
+            count(node.getAttribute("aria-label"))?.trim() ||
+            count(node.getAttribute("title"))?.trim();
+          if (label && label.length <= 256) {
+            const rawHref = count(
+              node.getAttribute("href") ??
+                node.getAttribute("data-href") ??
+                node.getAttribute("data-url") ??
+                node.querySelector("a[href]")?.getAttribute("href") ??
+                null,
+            );
+            const textNode: Inline = {
+              type: "text",
+              value: label,
+              ...(inherited.length ? { marks: inherited } : {}),
+              ...attributes(node),
+            };
+            const resolved = resolveSafeHttpUrl(rawHref);
+            if (resolved && "href" in resolved) {
+              return [
+                {
+                  type: "link",
+                  href: resolved.href,
+                  children: [textNode],
+                },
+              ];
+            }
+            if (resolved && "unsafe" in resolved) {
+              issue(
+                "unsafe-link",
+                "An unsafe or invalid link destination was omitted. Its label was kept.",
+              );
+            }
+            return [textNode];
           }
         }
         if (node.matches("br")) return [{ type: "break" }];
@@ -826,7 +1068,10 @@ export function captureChatGPTDocument(
               ]
             : [];
         }
-        if (isSupportedWidgetControl(node) && !node.matches("form, output")) {
+        if (
+          isSupportedWidgetControl(node) &&
+          !node.matches("form, fieldset, output")
+        ) {
           const stateText = readAccessibleWidgetState(node);
           if (stateText) {
             return [
@@ -849,7 +1094,18 @@ export function captureChatGPTDocument(
         const active =
           mark && !inherited.includes(mark) ? [...inherited, mark] : inherited;
         const children: Inline[] = [];
-        direct(node, (child) => children.push(...inline(child, node, active)));
+        const inLabel = node.matches("label");
+        let prevChildWasWidget = false;
+        direct(node, (child) => {
+          const next = inline(child, node, active);
+          const childIsWidget = isWidgetBoundaryNode(child);
+          const separate =
+            inLabel || prevChildWasWidget || childIsWidget;
+          appendInlineItems(children, next, separate);
+          if (next.length > 0) {
+            prevChildWasWidget = childIsWidget;
+          }
+        });
         if (node.matches("a")) {
           if (children.some(isDisplayMath))
             issue(
@@ -872,7 +1128,7 @@ export function captureChatGPTDocument(
           );
         } else if (
           !mark &&
-          !node.matches("span, time, label, output") &&
+          !node.matches("span, time, label, output, legend") &&
           !isVisualWrapperControl(node)
         ) {
           const tag = node.localName.toLowerCase();
@@ -903,9 +1159,20 @@ export function captureChatGPTDocument(
 
       function inlines(element: Element) {
         const children: Inline[] = [];
-        direct(element, (child) =>
-          children.push(...inline(child, element, [])),
-        );
+        const inLabel = element.matches("label");
+        let prevChildWasWidget = false;
+        direct(element, (child) => {
+          const next = inline(child, element, []);
+          const childIsWidget = isWidgetBoundaryNode(child);
+          appendInlineItems(
+            children,
+            next,
+            inLabel || prevChildWasWidget || childIsWidget,
+          );
+          if (next.length > 0) {
+            prevChildWasWidget = childIsWidget;
+          }
+        });
         if (!element.matches("p") && children.some(isDisplayMath))
           issue(
             "math-display-context",
@@ -972,6 +1239,7 @@ export function captureChatGPTDocument(
       function body(parent: Element) {
         const children: Block[] = [];
         let pending: Inline[] = [];
+        let prevPendingWasWidget = false;
         function flush() {
           if (
             pending.some(
@@ -981,10 +1249,47 @@ export function captureChatGPTDocument(
           )
             appendParagraph(children, parent, pending, true);
           pending = [];
+          prevPendingWasWidget = false;
         }
         direct(parent, (node) => {
           if (node instanceof Element && node.matches(mathRoot)) {
-            pending.push(...inline(node, parent, []));
+            appendInlineItems(
+              pending,
+              inline(node, parent, []),
+              prevPendingWasWidget,
+            );
+            prevPendingWasWidget = false;
+          } else if (
+            node instanceof Element &&
+            !opaque(node) &&
+            (node.matches(citationSelector) ||
+              isEntityLabelElement(node) ||
+              (isSupportedWidgetControl(node) &&
+                !node.matches("form, fieldset, output")))
+          ) {
+            const next = inline(node, parent, []);
+            const isWidget = isWidgetBoundaryNode(node);
+            appendInlineItems(pending, next, prevPendingWasWidget || isWidget);
+            if (next.length > 0) prevPendingWasWidget = isWidget;
+          } else if (
+            node instanceof Element &&
+            !opaque(node) &&
+            node.matches("label") &&
+            parent.matches("form, fieldset, div, section, article") &&
+            [...node.querySelectorAll("*")].some((el) =>
+              isSupportedWidgetControl(el),
+            )
+          ) {
+            flush();
+            const labelInlines = inlines(node);
+            if (
+              labelInlines.some(
+                (item) =>
+                  item.type !== "text" || /[^\t\r\n\f ]/u.test(item.value),
+              )
+            ) {
+              appendParagraph(children, node, labelInlines, false);
+            }
           } else if (
             node instanceof Element &&
             !opaque(node) &&
@@ -1070,13 +1375,13 @@ export function captureChatGPTDocument(
               (traversal?.assets && node.matches("figure")) ||
               (traversal?.onRegion && node.matches("details, summary")) ||
               node.matches(
-                "p, pre, ol, ul, dl, table, blockquote, hr, div, section, article, form",
+                "p, pre, ol, ul, dl, table, blockquote, hr, div, section, article, form, fieldset, legend",
               ))
           ) {
             flush();
             if (
               !opaque(node) &&
-              (node.matches("div, section, article, form") ||
+              (node.matches("div, section, article, form, fieldset") ||
                 (traversal?.onRegion && node.matches("details[open], summary")))
             )
               children.push(...body(node));
@@ -1087,10 +1392,15 @@ export function captureChatGPTDocument(
                   "Collapsed details could not be safely expanded.",
                 ),
               );
-            else if (node.matches("p"))
+            else if (node.matches("p, legend"))
               appendParagraph(children, node, inlines(node), false);
             else children.push(block(node));
-          } else pending.push(...inline(node, parent, []));
+          } else {
+            const next = inline(node, parent, []);
+            const isWidget = isWidgetBoundaryNode(node);
+            appendInlineItems(pending, next, prevPendingWasWidget || isWidget);
+            if (next.length > 0) prevPendingWasWidget = isWidget;
+          }
         });
         flush();
         return children;

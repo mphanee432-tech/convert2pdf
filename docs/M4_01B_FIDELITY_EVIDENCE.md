@@ -899,3 +899,39 @@ Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7
   - Additional **R3-D06** observation: the Python Agent and `verify_gemini.py` code endings still appear absent in this 80-page live PDF (recorded under `R3-D06` without claiming a verified root cause or resolving the defect).
 - **Scope qualification and ADR 072 deferral:** The live PDF constitutes scoped Light-theme visual evidence only—not complete native PDF acceptance, not native text-selection acceptance, and not proof of capture fidelity. Under **ADR 072**, the owner explicitly approved deferring native Windows Chrome Dark-theme multilingual PDF verification and outstanding native text-selection verification to **M6-06** (must be resolved before consolidated **M6-07** acceptance and V1 release) and authorized publishing the verified M6-04 engineering checkpoint (`205/205` ADR 043 automated gate on unchanged implementation/test hashes) to `origin/feature/m4-pdf-export`.
 - **Qualification preservation:** M6-04 is **not** marked fully accepted; `AC03`, `AC04`, and `AC06` retain their manual acceptance qualifications; original acceptance criteria are unmodified; **M6-05** may proceed independently after publication. All existing unresolved obligations remain open: `M6-01`, `M6-02`, `R3-D06` (P0 release blocker before `M6-07`), live `DEF-01`, `E2E-001`, `E2E-002`, `PDF-A10`, release-level `AC-04` and `AC-11`, security/cleanup/licensing gates, and `100/500/1,000` actual PDF-page benchmarks.
+
+
+### M6-05 — Citations, entity labels and static widget fidelity
+
+- **ADR 043 classification:** Integrated Functionality (`src/adapters/chatgpt/semantic.ts`, `src/exporters/pdf/reconstruct.ts`, `tests/integration/chatgpt-semantic.spec.js`). Baseline `26c675e` on `feature/m4-pdf-export`.
+- **Reproduced defects and confirmed root causes (failing-before test in `tests/integration/chatgpt-semantic.spec.js`):**
+  - Inline citations: `citationSelector` missed `[role="button"][data-testid*="citation"]`, `[data-citation-id]`, and `[data-testid*="footnote"]`; empty-text citations with `aria-label`/`title` fell through and were dropped; nested `a[href]` inside citation wrappers was not resolved.
+  - Entity labels: authored entity controls (`[data-entity]`, `[data-entity-id]`, `[data-entity-name]`, `[data-testid*="entity"]`) were omitted by `isControl()` in `direct()`.
+  - Empty tracker/feasibility table cells: `body()` matched `node.matches("div, section, article, form")` *before* invoking `readAccessibleWidgetState()`, so ARIA `<div>` widgets (`role="progressbar"`, `role="meter"`, `role="slider"`, `role="checkbox"`, `role="spinbutton"`) recursed into empty `body(div)` and emitted empty table cells; `role="meter"`, `role="switch"`, `role="spinbutton"`, `aria-checked="mixed"`, `aria-valuetext`, and `<option label>` were unsupported.
+  - Concatenated checkbox/radio/slider/calculator labels & outputs: widget controls inside `<label>` or adjacent to `<output>`/`<span>` siblings lacked boundary whitespace separation; sibling widget-bearing `<label>` elements inside `<form>`/`<fieldset>` merged into a single inline run; `<fieldset>`/`<legend>` fell through as `unsupported-content`; standalone `range`/`number`/`select`/`meter`/`progress` controls ignored `aria-label`/`aria-labelledby`.
+- **Implemented corrections (zero new dependencies, zero permission/schema changes, zero interactive actions):**
+  - `src/adapters/chatgpt/semantic.ts`: expanded `citationSelector` and added `entitySelector`/`isEntityLabelElement()` (excluding toolbars, turn actions, hidden elements, and form controls); added `joinElementTextParts()` and `readSafeAccessibleLabel()` (strictly excluding `password`, `hidden`, `text`, `email`, `tel`, `search`, `url`, `textarea` inputs from value and `aria-labelledby` resolution); handled citations, entities, and non-container ARIA widgets in `body()` before `div`/`section` recursion; added `role="meter"`, `role="switch"`, `role="spinbutton"`, `aria-checked="mixed"` (`[-]`), `aria-valuetext`, `<option label>`, `<fieldset>`/`<legend>`, and widget/label/output boundary spacing.
+  - `src/exporters/pdf/reconstruct.ts`: added `padding: 0 1.5pt;` on `.pdf-citation` for inline readability.
+- **Focused verification and Light/Dark A4 PDF inspection:**
+  - Failing-before run (`1,258.7 MiB`): failed as expected (`0/1`, missing 3 of 5 citations before entity/widget assertions).
+  - Post-fix focused M6-05 run (`1,336.9 MiB`): passed `1/1` (exit `0`, `27.25 s`), with zero `window.trapped` interactive events, zero outbound requests, `0 px` overflow, verified clickable `/URI` annotations for all 5 safe citation/entity URLs, zero `javascript:` URIs, and zero leakage of 5 synthetic sensitive-field secrets (`SENSITIVE_PW_01`, `SENSITIVE_HIDDEN_02`, `SENSITIVE_TEXT_03`, `secret@private.example`, `SENSITIVE_TEXTAREA_04`) across UDM, diagnostics, Markdown, and Light/Dark PDFs.
+  - Visual inspection of `m6-05-light.pdf` and `m6-05-dark.pdf` confirmed legible clickable citations, retained entity labels without UI chrome, non-concatenated checkboxes/radios/sliders/calculator outputs, and all 8/8 tracker/feasibility table cells populated cleanly.
+- **ADR 043 gate status:**
+  - `pnpm typecheck`: PASS (`0`).
+  - `pnpm lint` (ESLint + Prettier): PASS (`0`).
+  - `pnpm test` (Vitest unit): PASS (`83/83`, `16/16` files, `8.06 s`).
+  - `pnpm build`: PASS (`0`, `1.13 MB`, `permissions: ["activeTab", "scripting"]`).
+  - Full Chromium integration (`pnpm exec playwright test -c tests/integration/playwright.config.js --reporter=list`): initially blocked at `967.6 MiB`; under M6-05A (`1,400.7 MiB` preflight, active console session 1, verified unchanged hashes) **PASS (`92/92`, exit `0`, `3.9 m` / `235.80 s`, zero retries)**, including code, math, Unicode, table, image, SVG, and IndexedDB regressions.
+  - Focused `3×` native-toolbar timing sequence and full `pnpm test:e2e` (`31` tests): **blocked at mandatory `1,024 MiB` RAM preflight** before TimingRun 1 (`965.8 MiB` < `1,024 MiB`, exit `2`; stopped immediately without launching Chromium).
+- **M6-05B owner PowerShell verification (reusing verified unchanged inputs):**
+  - Preflight: all 4 recorded SHA-256 hashes matched.
+  - Unit: `83/83`.
+  - Chromium integration: `92/92`.
+  - Native timing run 1: `2/2`, `43.9 s`, RAM `1,200.13 MiB`.
+  - Native timing run 2: `2/2`, `37.9 s`, RAM `1,528.74 MiB`.
+  - Native timing run 3: `2/2`, `36.6 s`, RAM `1,561.38 MiB`.
+  - Full E2E run 1: `31/31`, `5.3 m`, RAM `1,576.05 MiB`.
+  - Full E2E run 2: `31/31`, `5.2 m`, RAM `1,784.52 MiB`.
+  - Complete ADR 043 automated gate: **206/206** (`83` unit + `92` integration + `31` E2E).
+  - M6-05 acceptance: **12/12 within fixture scope**, subject to unchanged verified inputs.
+- **Publication & open obligations:** Local implementation is **ready for owner publication review** (not yet published). Live Windows Chrome verification of the 80-page conversation symptoms remains separate from automated fixture acceptance. Preserve all historical failures (`967.6 MiB` and `965.8 MiB` RAM blocks, `E2E-001`, `E2E-002`) and open obligations: `M6-01`, `M6-02`, `R3-D06` (P0 before `M6-07`), live `DEF-01`, ADR 072 M6-06 Dark-theme & native text-selection obligations, `PDF-A10`, release-level `AC-04`/`AC-11`, and all security/cleanup/licensing/benchmark release gates.

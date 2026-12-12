@@ -773,6 +773,7 @@ html, body {
 }
 .pdf-citation {
   font-size: 0.9em;
+  padding: 0 1.5pt;
 }
 a {
   color: var(--pdf-link);

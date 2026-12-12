@@ -842,3 +842,208 @@ test("M6-04 FX-08 preserves exact Unicode through capture and Light/Dark PDFs", 
   expect(requests).toEqual([]);
   await print.close();
 });
+
+test("M6-05: preserves citations, entity labels, static widget states, table cells, and privacy exclusions through Light/Dark A4 PDFs", async ({
+  page,
+}, info) => {
+  await open(
+    page,
+    turn(
+      1,
+      "assistant",
+      "m6-05-widgets-citations",
+      `
+      <p>
+        See <a data-testid="webpage-citation-pill" href="https://docs.example.org/overview">Overview [1]</a>,
+        <button type="button" data-testid="citation-pill" data-href="https://docs.example.org/spec" onclick="window.trapped=true">[2]</button>,
+        <span role="button" data-testid="citation-marker" aria-label="Source: Architecture Guide" data-href="https://docs.example.org/arch"></span>,
+        <button type="button" data-testid="footnote-1" data-href="javascript:alert(1)">Note [3]</button>, and
+        <span data-citation-id="cit-5"><a href="https://research.example.org/paper">Paper [5]</a></span>.
+      </p>
+      <p>
+        Competitors include
+        <button type="button" data-testid="entity-chip" data-entity="company" onclick="window.trapped=true">Acme Robotics</button>,
+        <span role="button" data-entity-name="NovaCloud" data-href="https://novacloud.example.com">NovaCloud</span>, and
+        <span data-entity-id="ent-3" aria-label="OpenModel Labs"></span>.
+        <button type="button" data-testid="copy-turn-action-button">Copy</button>
+        <span hidden>Hidden tooltip</span>
+        <span aria-hidden="true">Decorative icon</span>
+        <button type="button" onclick="window.trapped=true">Share</button>
+      </p>
+      <form action="/trap" onsubmit="window.trapped=true">
+        <label><input type="checkbox" checked onchange="window.trapped=true" /><span>Enable caching</span><span>Reduces latency</span></label>
+        <label><input type="checkbox" onchange="window.trapped=true" /><span>Strict mode</span><span>Stops on omissions</span></label>
+        <fieldset>
+          <legend>Deployment tier</legend>
+          <label><input type="radio" name="tier" checked /><span>Standard</span><span>Single region</span></label>
+          <label><input type="radio" name="tier" /><span>Enterprise</span><span>Multi-region</span></label>
+        </fieldset>
+        <div class="calc">
+          <label>Monthly budget<input type="range" min="0" max="1000" value="500" aria-valuetext="$500/mo" /></label>
+          <input type="range" aria-label="Confidence threshold" min="0" max="100" value="85" />
+          <label>Estimated savings</label><output>$180/mo</output>
+        </div>
+        <input id="secret-pw" type="password" value="SENSITIVE_PW_01" aria-label="Password" />
+        <input type="hidden" value="SENSITIVE_HIDDEN_02" />
+        <input id="secret-txt" type="text" value="SENSITIVE_TEXT_03" />
+        <input type="email" value="secret@private.example" />
+        <textarea>SENSITIVE_TEXTAREA_04</textarea>
+        <input type="checkbox" aria-labelledby="secret-txt" checked />
+        <button type="submit" onclick="window.trapped=true">Submit</button>
+      </form>
+      <table>
+        <thead>
+          <tr><th>Metric</th><th>Progress</th><th>Feasibility</th><th>Confidence</th><th>Review</th><th>Approved</th><th>Priority</th><th>Count</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Launch readiness</td>
+            <td><div role="progressbar" aria-valuenow="80" aria-valuemax="100"></div></td>
+            <td><div role="meter" aria-valuenow="82" aria-valuemin="0" aria-valuemax="100" aria-valuetext="82% Feasible"></div></td>
+            <td><div role="slider" aria-valuenow="4" aria-valuemin="1" aria-valuemax="5" aria-valuetext="4/5 High"></div></td>
+            <td><div role="checkbox" aria-checked="mixed">Partial</div></td>
+            <td><button type="button" role="switch" aria-checked="true" aria-label="Approved" onclick="window.trapped=true"></button></td>
+            <td><select aria-label="Priority"><option label="P0 Critical" selected></option></select></td>
+            <td><div role="spinbutton" aria-valuenow="12"></div></td>
+          </tr>
+        </tbody>
+      </table>`,
+    ),
+  );
+
+  const { snapshot, diagnostics } = await extract(page);
+  expect(await page.evaluate(() => window.trapped)).toBeUndefined();
+
+  // Citations and order (AC01, AC02)
+  const allInlines = [];
+  const collectInlines = (blocks) => {
+    for (const b of blocks) {
+      if (b.children && Array.isArray(b.children)) {
+        if (b.type === "paragraph" || b.type === "heading") {
+          allInlines.push(...b.children);
+        } else {
+          collectInlines(b.children);
+        }
+      }
+      if (b.type === "table") {
+        for (const row of b.rows) {
+          for (const cell of row) collectInlines(cell.children);
+        }
+      }
+    }
+  };
+  collectInlines(snapshot.blocks);
+
+  const citations = allInlines.filter((i) => i.type === "citation");
+  expect(citations.map((c) => c.label)).toEqual([
+    "Overview [1]",
+    "[2]",
+    "Source: Architecture Guide",
+    "Note [3]",
+    "Paper [5]",
+  ]);
+  expect(citations[0].href).toBe("https://docs.example.org/overview");
+  expect(citations[1].href).toBe("https://docs.example.org/spec");
+  expect(citations[2].href).toBe("https://docs.example.org/arch");
+  expect(citations[3].href).toBeUndefined();
+  expect(citations[4].href).toBe("https://research.example.org/paper");
+  expect(diagnostics.some((d) => d.code === "unsafe-link")).toBe(true);
+
+  const reader = createDocumentReader(snapshot);
+  const md = await serializeDocumentToMarkdown(reader);
+
+  // Entity labels retained, UI chrome excluded (AC03)
+  expect(md.markdown).toContain("Acme Robotics");
+  expect(md.markdown).toContain("[NovaCloud](<https://novacloud.example.com/>)");
+  expect(md.markdown).toContain("OpenModel Labs");
+  expect(md.markdown).not.toContain("Hidden tooltip");
+  expect(md.markdown).not.toContain("Decorative icon");
+  expect(md.markdown).not.toContain("Share");
+
+  // Checkbox, radio, slider, output separation without concatenation (AC04, AC05, AC07)
+  expect(md.markdown).toContain("\\[x\\] Enable caching Reduces latency");
+  expect(md.markdown).toContain("\\[ \\] Strict mode Stops on omissions");
+  expect(md.markdown).toContain("Deployment tier");
+  expect(md.markdown).toContain("(x) Standard Single region");
+  expect(md.markdown).toContain("( ) Enterprise Multi-region");
+  expect(md.markdown).toContain("Monthly budget \\$500/mo");
+  expect(md.markdown).toContain("Confidence threshold: 85 (0–100)");
+  expect(md.markdown).toContain("Estimated savings \\$180/mo");
+
+  // Table cell widget states preserved without empty cells (AC05, AC06)
+  const tableBlock = snapshot.blocks[0].children.find(
+    (b) => b.type === "table",
+  );
+  expect(tableBlock).toBeDefined();
+  const dataRow = tableBlock.rows[1];
+  const cellText = (cell) =>
+    cell.children
+      .flatMap((b) => (b.children ?? []).map((i) => i.value ?? i.label ?? ""))
+      .join(" ")
+      .trim();
+  expect(cellText(dataRow[0])).toBe("Launch readiness");
+  expect(cellText(dataRow[1])).toBe("80/100");
+  expect(cellText(dataRow[2])).toContain("82% Feasible");
+  expect(cellText(dataRow[3])).toContain("4/5 High");
+  expect(cellText(dataRow[4])).toBe("[-] Partial");
+  expect(cellText(dataRow[5])).toBe("[x] Approved");
+  expect(cellText(dataRow[6])).toContain("P0 Critical");
+  expect(cellText(dataRow[7])).toBe("12");
+
+  // Sensitive fields zero leakage (AC08)
+  const serialized = JSON.stringify({ snapshot, diagnostics, md: md.markdown });
+  for (const secret of [
+    "SENSITIVE_PW_01",
+    "SENSITIVE_HIDDEN_02",
+    "SENSITIVE_TEXT_03",
+    "secret@private.example",
+    "SENSITIVE_TEXTAREA_04",
+  ]) {
+    expect(serialized).not.toContain(secret);
+  }
+
+  // Light and Dark A4 PDF rendering + clickable safe links (AC02, AC12)
+  const print = await page.context().newPage();
+  const outbound = [];
+  await print.route("**/*", (route) => {
+    outbound.push(route.request().url());
+    return route.abort();
+  });
+  for (const theme of ["light", "dark"]) {
+    const { html } = await reconstructDocumentToPrintHtml(
+      createDocumentReader(snapshot),
+      { paperSize: "A4", orientation: "portrait", marginMm: 15, theme },
+    );
+    await print.setContent(html, { waitUntil: "load" });
+    const overflow = await print.evaluate(
+      () =>
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    );
+    expect(overflow, theme).toBe(0);
+    const pdfBytes = await print.pdf({
+      format: "A4",
+      printBackground: true,
+      preferCSSPageSize: true,
+      path: info.outputPath(`m6-05-${theme}.pdf`),
+    });
+    const pdfLatin1 = pdfBytes.toString("latin1");
+    expect(pdfLatin1).toContain("https://docs.example.org/overview");
+    expect(pdfLatin1).toContain("https://docs.example.org/spec");
+    expect(pdfLatin1).toContain("https://docs.example.org/arch");
+    expect(pdfLatin1).toContain("https://research.example.org/paper");
+    expect(pdfLatin1).toContain("https://novacloud.example.com/");
+    expect(pdfLatin1).not.toContain("javascript:alert");
+    for (const secret of [
+      "SENSITIVE_PW_01",
+      "SENSITIVE_HIDDEN_02",
+      "SENSITIVE_TEXT_03",
+      "secret@private.example",
+      "SENSITIVE_TEXTAREA_04",
+    ]) {
+      expect(pdfLatin1).not.toContain(secret);
+    }
+  }
+  expect(outbound).toEqual([]);
+  await print.close();
+});
