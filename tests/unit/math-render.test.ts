@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { KATEX_RENDER_LIMITS } from "../../src/exporters/pdf/math-render";
 import { UDM_SCHEMA_VERSION, createDocumentReader } from "../../src/document";
 import type { Block, DocumentSnapshot } from "../../src/document";
 import { serializeDocumentToMarkdown } from "../../src/exporters/markdown";
@@ -174,7 +175,7 @@ describe("M4-02 Native MathML first + validated offline KaTeX fallback", () => {
     expect(pdf.html).toContain("<mi>α</mi>");
     expect(pdf.html).toContain("<mi>β</mi>");
     expect(pdf.html).toContain("<mi>γ</mi>");
-    expect(pdf.html).toContain('<mo fence="true">∣</mo>');
+    expect(pdf.html).toContain('<mo fence="true" stretchy="true">∣</mo>');
     expect(pdf.html).toContain('<mo fence="true">{</mo>');
     expect(pdf.html).toContain("<mroot>");
     // Outer delimiters stripped on temp input only
@@ -255,5 +256,119 @@ describe("M4-02 Native MathML first + validated offline KaTeX fallback", () => {
       budget,
     );
     expect(eq2.ok).toBe(false);
+  });
+
+  test("M6-03 renders a combined matrix and vector separated by a TeX quad", () => {
+    const matrix = String.raw`\begin{bmatrix}1&2&3\\4&5&6\\7&8&9\end{bmatrix}`;
+    const vector = String.raw`\begin{pmatrix}1\\2\\3\end{pmatrix}`;
+    const result = renderLatexToSafeMathML(
+      matrix + String.raw`\quad` + vector,
+      true,
+      sanitizePresentationMathML,
+      createKatexRenderBudget(),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.mathml).toContain('<mspace width="1em" />');
+    expect(result.mathml.match(/<mtable\b/gu)).toHaveLength(2);
+    expect(
+      sanitizePresentationMathML(
+        '<math><mspace width="1em" onclick="x()" /></math>',
+      ),
+    ).toBeNull();
+  });
+
+  test("M6-03 failed parses and rejected markup consume render attempts", () => {
+    const budget = createKatexRenderBudget();
+    const render = (tex: string, sanitize = sanitizePresentationMathML) =>
+      renderLatexToSafeMathML(tex, false, sanitize, budget);
+    for (let i = 0; i < KATEX_RENDER_LIMITS.maxEquationsPerDocument - 1; i++) {
+      expect(render(String.raw`\nonexistentcommand`).ok).toBe(false);
+    }
+    expect(render("x", () => null).ok).toBe(false);
+    expect(render("y")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("equation rendering budget"),
+    });
+    expect(budget.aggregateOutputChars).toBe(0);
+  });
+
+  test("M6-03 aggregate ceiling rejects an overrun and permits an exact fit", () => {
+    const budget = createKatexRenderBudget();
+    const render = () =>
+      renderLatexToSafeMathML("x", false, sanitizePresentationMathML, budget);
+    const result = render();
+    if (!result.ok) throw new Error(result.reason);
+    const max = KATEX_RENDER_LIMITS.maxAggregateOutputChars;
+    budget.aggregateOutputChars = max - result.mathml.length + 1;
+    expect(render()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("aggregate"),
+    });
+    expect(budget.aggregateOutputChars).toBe(max - result.mathml.length + 1);
+    budget.aggregateOutputChars--;
+    expect(render()).toEqual(result);
+    expect(budget.aggregateOutputChars).toBe(max);
+    expect(render()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("aggregate"),
+    });
+  });
+
+  test("M6-03 flags a symbol KaTeX can only interpret as text", async () => {
+    const originalLatex = "x+🧪";
+    const snapshot = makeMathSnapshot([
+      {
+        id: "eq-symbol",
+        provenance: { sourceOrder: 0 },
+        type: "equation",
+        math: { sourceKind: "latex", originalLatex, displayMode: true },
+      },
+    ]);
+    const out = await reconstructDocumentToPrintHtml(
+      createDocumentReader(snapshot),
+    );
+    expect(out.html).toContain('data-math-kind="katex-mathml"');
+    expect(out.html).toContain(originalLatex);
+    expect(out.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "pdf-katex-nonstrict",
+        blockId: "eq-symbol",
+      }),
+    ]);
+  });
+
+  test("M6-03 preserves each subsequent equation after budget exhaustion", async () => {
+    const snapshots = Array.from(
+      { length: KATEX_RENDER_LIMITS.maxEquationsPerDocument + 2 },
+      (_, i): Block => ({
+        id: `eq-budget-${i}`,
+        provenance: { sourceOrder: i },
+        type: "equation",
+        math: {
+          sourceKind: "latex",
+          originalLatex:
+            i < KATEX_RENDER_LIMITS.maxEquationsPerDocument
+              ? String.raw`\unknowncommand`
+              : `  x_{${i}} < y  `,
+          displayMode: true,
+        },
+      }),
+    );
+    const result = await reconstructDocumentToPrintHtml(
+      createDocumentReader(makeMathSnapshot(snapshots)),
+    );
+    expect(result.diagnostics.slice(-2)).toEqual([
+      expect.objectContaining({
+        blockId: "eq-budget-500",
+        message: expect.stringContaining("equation rendering budget"),
+      }),
+      expect.objectContaining({
+        blockId: "eq-budget-501",
+        message: expect.stringContaining("equation rendering budget"),
+      }),
+    ]);
+    expect(result.html).toContain(">  x_{500} &lt; y  </div>");
+    expect(result.html).toContain(">  x_{501} &lt; y  </div>");
   });
 });

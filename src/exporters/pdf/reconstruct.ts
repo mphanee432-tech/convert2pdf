@@ -284,7 +284,7 @@ export function sanitizePresentationMathML(markup: string): string | null {
       }
 
       const openMatch =
-        /^<([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*)?)(\/?)>$/u.exec(token);
+        /^<([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>$/u.exec(token);
       if (!openMatch) return null;
       const name = openMatch[1]!.toLowerCase();
       const rawAttrs = openMatch[2] ?? "";
@@ -388,7 +388,14 @@ export function sanitizePresentationMathML(markup: string): string | null {
     out.length === 0
   )
     return null;
-  return out.join("");
+  // Chromium needs explicit stretching for vertical fences emitted around a matrix.
+  return out
+    .join("")
+    .replace(
+      /<mo fence="true">[∣|]<\/mo>(?=<mtable[\s>])|(?<=<\/mtable>)<mo fence="true">[∣|]<\/mo>/gu,
+      (fence) =>
+        fence.replace('<mo fence="true">', '<mo fence="true" stretchy="true">'),
+    );
 }
 
 function langDirAttrs(lang?: string, dir?: string): string {
@@ -936,9 +943,16 @@ export async function reconstructDocumentToPrintHtml(
         signal,
       );
       if (katexOut.ok) {
+        if (katexOut.unsupportedSymbol) {
+          warn(
+            "pdf-katex-nonstrict",
+            "Offline KaTeX rendered an unrecognized symbol as text; mathematical presentation may differ from the source.",
+            blockId,
+          );
+        }
         return `<${tag} class="${baseCls} pdf-math-native" data-math-kind="katex-mathml" data-math-source="${escapeHtml(math.originalLatex)}">${katexOut.mathml}</${tag}>`;
       }
-      if (math.fallbackAssetId) {
+      if (math.fallbackAssetId && !katexOut.budgetExceeded) {
         warn(
           "pdf-math-visual-fallback",
           "LaTeX equation could not be rendered as MathML; visual fallback used.",

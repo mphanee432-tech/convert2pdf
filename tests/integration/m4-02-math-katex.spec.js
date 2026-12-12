@@ -85,7 +85,7 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
             math: {
               sourceKind: "latex",
               originalLatex:
-                "A = \\begin{bmatrix} 1 & 2 & 3 \\\\ 4 & 5 & 6 \\\\ 7 & 8 & 9 \\end{bmatrix}",
+                "A = \\begin{bmatrix} 1 & 2 & 3 \\\\ 4 & 5 & 6 \\\\ 7 & 8 & 9 \\end{bmatrix}\\quad\\begin{pmatrix}101\\\\102\\\\103\\end{pmatrix}",
               displayMode: true,
             },
           },
@@ -108,6 +108,17 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
               sourceKind: "latex",
               originalLatex:
                 "\\det(M) = \\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix} = ad - bc",
+              displayMode: true,
+            },
+          },
+          {
+            id: "eq-native-det",
+            provenance: p(),
+            type: "equation",
+            math: {
+              sourceKind: "mathml",
+              originalMathml:
+                '<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mo fence="true">∣</mo><mtable><mtr><mtd><mn>111</mn></mtd><mtd><mn>112</mn></mtd></mtr><mtr><mtd><mn>13</mn></mtd><mtd><mn>14</mn></mtd></mtr><mtr><mtd><mn>15</mn></mtd><mtd><mn>16</mn></mtd></mtr></mtable><mo fence="true">∣</mo></mrow></math>',
               displayMode: true,
             },
           },
@@ -223,6 +234,7 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
     diagnostics: [],
   };
 
+  const sourceBefore = JSON.stringify(snapshot);
   const reader = createDocumentReader(snapshot);
   const md = await serializeDocumentToMarkdown(reader);
   expect(md.markdown).toContain("\\begin{bmatrix}");
@@ -236,7 +248,7 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
       marginMm: 15,
       theme,
     });
-    // Exactly 2 fallback warnings (eq-invalid and eq-hostile); all 8 valid equations rendered natively
+    // Exactly 2 fallback warnings (eq-invalid and eq-hostile); all 9 valid equations rendered natively
     const fallbackDiags = out.diagnostics.filter(
       (d) => d.code === "pdf-latex-fallback",
     );
@@ -245,6 +257,43 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
     await page.setViewportSize({ width: 794, height: 1123 });
     await page.setContent(out.html, { waitUntil: "load" });
     await page.emulateMedia({ media: "print" });
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+
+    const combined = page.locator('[data-math-source^="A = "]');
+    await expect(combined.locator("mtable")).toHaveCount(2);
+    for (const [selector, kind] of [
+      [
+        '[data-math-source][data-math-kind="katex-mathml"]:has(mo[stretchy="true"])',
+        "katex-mathml",
+      ],
+      ['[data-math-kind="mathml"]', "mathml"],
+    ]) {
+      const determinant = page.locator(selector);
+      await expect(determinant).toHaveAttribute("data-math-kind", kind);
+      const dimensions = await determinant.evaluate((element) => {
+        const table = element.querySelector("mtable").getBoundingClientRect();
+        return [...element.querySelectorAll('mo[stretchy="true"]')].map(
+          (bar) => {
+            const box = bar.getBoundingClientRect();
+            return {
+              ratio: box.height / table.height,
+              centerOffset: Math.abs(
+                (box.top + box.bottom - table.top - table.bottom) / 2,
+              ),
+            };
+          },
+        );
+      });
+      expect(dimensions).toHaveLength(2);
+      for (const { ratio, centerOffset } of dimensions) {
+        expect(ratio).toBeGreaterThan(0.9);
+        expect(centerOffset).toBeLessThan(3);
+      }
+      console.log(
+        `${theme} ${kind} fence geometry: ${JSON.stringify(dimensions)}`,
+      );
+    }
+    expect(JSON.stringify(snapshot)).toBe(sourceBefore);
 
     const metrics = await page.evaluate(() => {
       const mtableBoxes = [...document.querySelectorAll("math mtable")].map(
@@ -265,8 +314,8 @@ test("M4-02 (MATH-REG-01–18): renders complex LaTeX structures via offline KaT
     });
 
     expect(metrics.xss).toBe(false);
-    expect(metrics.mathCount).toBe(8);
-    expect(metrics.mtableBoxes).toHaveLength(5);
+    expect(metrics.mathCount).toBe(9);
+    expect(metrics.mtableBoxes).toHaveLength(7);
     for (const box of metrics.mtableBoxes) {
       expect(box.w).toBeGreaterThan(20);
       expect(box.h).toBeGreaterThan(20);

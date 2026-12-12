@@ -10,16 +10,17 @@ export const KATEX_RENDER_LIMITS = {
 } as const;
 
 export type KatexRenderBudget = {
-  equationsRendered: number;
+  equationsAttempted: number;
   aggregateOutputChars: number;
 };
 
 export function createKatexRenderBudget(): KatexRenderBudget {
-  return { equationsRendered: 0, aggregateOutputChars: 0 };
+  return { equationsAttempted: 0, aggregateOutputChars: 0 };
 }
 
 export type KatexMathMlResult =
-  { ok: true; mathml: string } | { ok: false; reason: string };
+  | { ok: true; mathml: string; unsupportedSymbol: boolean }
+  | { ok: false; reason: string; budgetExceeded?: true };
 
 /**
  * Strips only recognized outer TeX math delimiters on a temporary rendering input.
@@ -96,22 +97,26 @@ export function renderLatexToSafeMathML(
 ): KatexMathMlResult {
   signal?.throwIfAborted();
 
-  if (budget.equationsRendered >= KATEX_RENDER_LIMITS.maxEquationsPerDocument) {
+  const remainingOutputChars =
+    KATEX_RENDER_LIMITS.maxAggregateOutputChars - budget.aggregateOutputChars;
+  const outputBudgetExceeded = {
+    ok: false,
+    budgetExceeded: true,
+    reason:
+      "Document exceeded aggregate offline MathML output budget; inert LaTeX source preserved.",
+  } as const;
+
+  if (
+    budget.equationsAttempted >= KATEX_RENDER_LIMITS.maxEquationsPerDocument
+  ) {
     return {
       ok: false,
+      budgetExceeded: true,
       reason:
         "Document exceeded offline KaTeX equation rendering budget; inert LaTeX source preserved.",
     };
   }
-  if (
-    budget.aggregateOutputChars >= KATEX_RENDER_LIMITS.maxAggregateOutputChars
-  ) {
-    return {
-      ok: false,
-      reason:
-        "Document exceeded aggregate offline MathML output budget; inert LaTeX source preserved.",
-    };
-  }
+  if (remainingOutputChars <= 0) return outputBudgetExceeded;
 
   const input = stripOuterMathDelimiters(originalLatex);
   if (!input) {
@@ -135,13 +140,18 @@ export function renderLatexToSafeMathML(
     };
   }
 
+  budget.equationsAttempted++;
+  let unsupportedSymbol = false;
   let rawHtml: string;
   try {
     rawHtml = katex.renderToString(input, {
       displayMode,
       output: "mathml",
       trust: false,
-      strict: false,
+      strict: (code) => {
+        if (code === "unknownSymbol") unsupportedSymbol = true;
+        return "ignore";
+      },
       throwOnError: true,
       maxExpand: KATEX_RENDER_LIMITS.maxExpand,
       maxSize: KATEX_RENDER_LIMITS.maxSize,
@@ -175,7 +185,7 @@ export function renderLatexToSafeMathML(
     };
   }
 
-  budget.equationsRendered++;
+  if (sanitized.length > remainingOutputChars) return outputBudgetExceeded;
   budget.aggregateOutputChars += sanitized.length;
-  return { ok: true, mathml: sanitized };
+  return { ok: true, mathml: sanitized, unsupportedSymbol };
 }
