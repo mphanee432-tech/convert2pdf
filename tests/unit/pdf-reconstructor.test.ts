@@ -3,7 +3,9 @@ import oracle from "../../experiments/poc-04-07/oracle.json";
 import { UDM_SCHEMA_VERSION, createDocumentReader } from "../../src/document";
 import type { Block, DocumentSnapshot } from "../../src/document";
 import {
+  buildSafePdfDocumentTitle,
   normalizePdfPrintOptions,
+  pdfContentDimensions,
   reconstructDocumentToPrintHtml,
   sanitizePresentationMathML,
 } from "../../src/exporters/pdf";
@@ -168,6 +170,8 @@ test("M4-01-AC-01/02: reconstructs all UDM structures, 16-case Unicode corpus, n
     marginMm: 20,
     includeMetadataHeader: true,
     theme: "light",
+    fontFamily: "system",
+    fontSizePt: 10.5,
   });
   expect(res.css).toContain("size: Letter landscape;");
   expect(res.css).toContain("margin: 20mm;");
@@ -818,4 +822,109 @@ test("M6-06: print CSS bounds figure height for landscape without regressing Lig
   expect(a4Portrait.css).toMatch(
     /\.pdf-figure figcaption\s*\{[^}]*break-before:\s*avoid;/u,
   );
+});
+
+test("M7-01: supports A3 portrait/landscape, validated font family & size, safe PDF filenames, and UDM immutability", async () => {
+  // FMT-003: A3, A4, Letter dimensions
+  expect(
+    pdfContentDimensions(
+      normalizePdfPrintOptions({
+        paperSize: "A3",
+        orientation: "portrait",
+        marginMm: 15,
+      }),
+    ),
+  ).toEqual({ widthMm: 267, heightMm: 390 });
+  expect(
+    pdfContentDimensions(
+      normalizePdfPrintOptions({
+        paperSize: "A3",
+        orientation: "landscape",
+        marginMm: 20,
+      }),
+    ),
+  ).toEqual({ widthMm: 380, heightMm: 257 });
+  expect(
+    pdfContentDimensions(
+      normalizePdfPrintOptions({
+        paperSize: "A4",
+        orientation: "portrait",
+        marginMm: 15,
+      }),
+    ),
+  ).toEqual({ widthMm: 180, heightMm: 267 });
+  const letterPortrait = pdfContentDimensions(
+    normalizePdfPrintOptions({
+      paperSize: "Letter",
+      orientation: "portrait",
+      marginMm: 15,
+    }),
+  );
+  expect(letterPortrait.widthMm).toBeCloseTo(185.9, 5);
+  expect(letterPortrait.heightMm).toBeCloseTo(249.4, 5);
+
+  // FMT-006 & FMT-007: font family & size validation + defaults
+  const defaults = normalizePdfPrintOptions();
+  expect(defaults.paperSize).toBe("A4");
+  expect(defaults.fontFamily).toBe("system");
+  expect(defaults.fontSizePt).toBe(10.5);
+
+  const clamped = normalizePdfPrintOptions({
+    fontFamily: "malicious" as unknown as "system",
+    fontSizePt: 99,
+  });
+  expect(clamped.fontFamily).toBe("system");
+  expect(clamped.fontSizePt).toBe(16);
+  expect(normalizePdfPrintOptions({ fontSizePt: 2 }).fontSizePt).toBe(8);
+
+  // EXP-005 & EXP-006: filename sanitization
+  expect(buildSafePdfDocumentTitle("Project Plan: Q4/2026*.pdf")).toBe(
+    "Project Plan Q4 2026",
+  );
+  expect(buildSafePdfDocumentTitle("../../../etc/passwd")).toBe("etc passwd");
+  expect(buildSafePdfDocumentTitle("CON")).toBe("CON-export");
+  expect(buildSafePdfDocumentTitle("nul.pdf")).toBe("nul-export");
+  expect(buildSafePdfDocumentTitle("   \u0000\u001f   ")).toBe(
+    "chatgpt-export",
+  );
+  expect(buildSafePdfDocumentTitle("తెలుగు العربية 日本語.PDF")).toBe(
+    "తెలుగు العربية 日本語",
+  );
+
+  // Same-session formatting changes do not mutate UDM and preserve original title
+  const snapshot = makeSnapshot([
+    {
+      id: "m7-m1",
+      provenance: { sourceOrder: 0, sourceId: "a-1" },
+      type: "conversation-message",
+      role: "assistant",
+      children: [
+        {
+          id: "m7-p1",
+          provenance: { sourceOrder: 1 },
+          type: "paragraph",
+          children: [{ type: "text", value: "Typography check." }],
+        },
+      ],
+    },
+  ]);
+  const before = JSON.stringify(snapshot);
+  const a3Serif = await reconstructDocumentToPrintHtml(
+    createDocumentReader(snapshot),
+    {
+      paperSize: "A3",
+      orientation: "landscape",
+      marginMm: 15,
+      fontFamily: "serif",
+      fontSizePt: 14,
+    },
+  );
+  expect(a3Serif.css).toContain("size: A3 landscape;");
+  expect(a3Serif.css).toContain(
+    'font-family: Georgia, Cambria, "Times New Roman", Times, serif;',
+  );
+  expect(a3Serif.css).toContain("font-size: 14pt;");
+  expect(a3Serif.css).not.toContain("@font-face");
+  expect(a3Serif.bodyHtml).toContain("<h1>PDF Export &lt;Test&gt;</h1>");
+  expect(JSON.stringify(snapshot)).toBe(before);
 });

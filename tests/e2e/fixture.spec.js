@@ -245,7 +245,8 @@ test("the installed toolbar action grants access and requests a local Markdown d
     });
     return result.result.value;
   };
-  const button = "document.querySelector('button')";
+  const button =
+    "Array.from(document.querySelectorAll('button')).find((el) => el.textContent?.trim() === 'Capture fixture and download Markdown')";
   await expect
     .poll(() => evaluate(button + "?.textContent"))
     .toBe("Capture fixture and download Markdown");

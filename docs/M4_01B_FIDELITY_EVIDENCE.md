@@ -975,3 +975,24 @@ Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7
   - Verified stashed `tests/integration/m6-01-code-integrity.spec.js` SHA-256: `F06D9D9376382FAF501945C98442E27DB99C8F05B961B11D2D5813120AD7EE91` (CRLF working-tree match; LF Git blob `9B0FBF48DC6D4C238C97C90BA5BB0136B4B5223297179A077D7D5B8BC9AAFA82`).
   - Safe Phase B restoration (non-destructive; preserves stash entry until verified): `git stash apply 773bcf39afebcfa1f4659c35984f99012f9d3311` (or file-by-file `git checkout 773bcf39afebcfa1f4659c35984f99012f9d3311 -- src/adapters/chatgpt/codemirror.ts tests/integration/m6-01-code-integrity.spec.js`).
   - All existing regression tests, evidence, Rule A, Rule B, ADRs 068/069, and Protected Baselines B01/B02 remain intact. `R3-D06`, `R4-D`, and `R4-F` remain P0 stabilization obligations in Phase B prior to Phase C (M8) release validation.
+
+
+### M7-01 — Essential PDF settings and PDF-first popup workflow
+
+- **Baseline:** `feature/m4-pdf-export` @ `38fafed` (`docs: defer M6-01 fidelity defects and realign release roadmap`, ADR 074).
+- **Implemented features (zero new dependencies, permissions, or schema changes; exporter kept browser-independent):**
+  - `src/exporters/pdf/reconstruct.ts` & `src/exporters/pdf/index.ts`: added `A3` paper (`297 × 420 mm`, portrait/landscape, `A4` default), four allowlisted local font families (`system`, `sans`, `serif`, `mono`, zero remote fonts, preserving code & math fonts), validated/clamped font sizes (`9`, `10.5`, `12`, `14 pt`, `10.5 pt` default), and pure `buildSafePdfDocumentTitle()` (sanitizing Windows-invalid chars, control chars, path traversal, reserved device names, duplicate `.pdf`, preserving Unicode, safe fallback `"chatgpt-export"`).
+  - `entrypoints/print-preview/App.tsx` & `style.css`: added accessible `A3`, `Font family`, `Font size`, and `PDF filename` controls (prefilled from captured title, applied to `document.title` immediately before `window.print()`, preserving original conversation `<h1>` and immutable UDM without recapture).
+  - `entrypoints/popup/App.tsx`: promoted ChatGPT-to-PDF as the primary user-facing workflow (`Export PDF (Print Preview)` ahead of `Download Markdown`), preserving Markdown visibility, all capture scopes, progress, cancel, warnings, and existing developer fixture controls/E2E selectors.
+- **Verification status (owner-approved Option C split-run acceptance — `211/211` individual tests passed across runs; NOT a clean single-pass `31/31` full E2E run):**
+  - `pnpm typecheck` (carried forward): PASS (`0`, `105.69 s`).
+  - `pnpm lint` (full repo carried forward + ESLint/Prettier re-verified on modified E2E files): PASS (`0`).
+  - `pnpm test` (Vitest unit, carried forward): PASS (**`86/86`**, `16/16` files, `7.80 s`).
+  - Chromium integration (`tests/integration/playwright.config.js`, carried forward): PASS (**`94/94`**, exit `0`, `4.8 m`, preflight RAM `1,196.99 MiB`).
+  - `pnpm build` (re-run inside `pnpm test:e2e`): PASS (`0`, `1.13 MB`, manifest `permissions: ["activeTab", "scripting"]` only).
+  - `git diff --check`: PASS (`0`).
+  - Previous full E2E run (`pnpm test:e2e`, preflight RAM `1,071.81 MiB`): **`30/31` passed** (`5.8 m`, exit `1`); all M7-01 assertions (`M4-01 E2E`), developer fixture (`fixture.spec.js:184`), and native-toolbar timing pair passed; 1 unmodified test (`M2-BUG-001 E2E` at `tests/e2e/chatgpt-markdown.spec.js:769`) failed with intermittent CDP popup detachment (`Target.sendMessageToTarget: No session with given id`).
+  - Targeted E2E rerun (`pnpm exec playwright test tests/e2e/chatgpt-markdown.spec.js --grep "M2-BUG-001 E2E" --reporter=list`, preflight RAM `1,387.70 MiB`): **`1/1` passed** (`13.7 s`, exit `0`, zero retries).
+  - **Combined evidence:** **`211/211` individual tests passed across runs** (`86` unit + `94` integration + `30` full E2E + `1` targeted E2E rerun) under owner-approved split-run acceptance for M7-01.
+- **Deferred test reliability issue (Phase B stabilization):** Intermittent CDP popup detachment (`Target.sendMessageToTarget: No session with given id` in `tests/e2e/chrome-action.js:28` during `M2-BUG-001 E2E`) is recorded as an unresolved test reliability issue for Phase B stabilization (not investigated or modified during M7-01).
+- **Publication & manual acceptance:** **M7-01 completed and publication authorized (2026-12-13).** Owner confirmed **manual Windows Chrome acceptance PASSED** on 13 December 2026 and accepted split-run automated verification (`211/211` individual tests passed across runs). Intermittent CDP popup detachment remains deferred to Phase B stabilization. M6-01 stash (`773bcf39afebcfa1f4659c35984f99012f9d3311`) and `AGENTS.md` (`D2284497DCE50824F34111C557BF1D01AC4C55C607C7D2B6A61CEC28044A8BFD`) remain untouched.

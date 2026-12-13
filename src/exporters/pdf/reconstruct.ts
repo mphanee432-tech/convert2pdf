@@ -16,9 +16,44 @@ import {
 } from "./math-render";
 import { adaptSvgForPdfTheme } from "./svg-theme";
 
-export type PdfPaperSize = "A4" | "Letter";
+export type PdfPaperSize = "A4" | "A3" | "Letter";
 export type PdfOrientation = "portrait" | "landscape";
 export type PdfTheme = "light" | "dark";
+export type PdfFontFamily = "system" | "sans" | "serif" | "mono";
+
+export const PDF_FONT_SIZE_OPTIONS = [9, 10.5, 12, 14] as const;
+
+const PDF_FONT_STACKS: Readonly<Record<PdfFontFamily, string>> = {
+  system: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+  sans: '"Segoe UI", Arial, "Helvetica Neue", Helvetica, sans-serif',
+  serif: 'Georgia, Cambria, "Times New Roman", Times, serif',
+  mono: 'Consolas, "Cascadia Mono", "Courier New", ui-monospace, monospace',
+};
+
+const WINDOWS_RESERVED_FILENAMES = new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
 
 export type PdfPrintOptions = {
   paperSize: PdfPaperSize;
@@ -26,6 +61,8 @@ export type PdfPrintOptions = {
   marginMm: number;
   includeMetadataHeader: boolean;
   theme: PdfTheme;
+  fontFamily: PdfFontFamily;
+  fontSizePt: number;
 };
 
 export type PdfReconstructOptions = Partial<PdfPrintOptions> & {
@@ -154,7 +191,12 @@ const SAFE_ENTITY_RE =
 export function normalizePdfPrintOptions(
   raw: Partial<PdfPrintOptions> = {},
 ): PdfPrintOptions {
-  const paperSize: PdfPaperSize = raw.paperSize === "Letter" ? "Letter" : "A4";
+  const paperSize: PdfPaperSize =
+    raw.paperSize === "A3"
+      ? "A3"
+      : raw.paperSize === "Letter"
+        ? "Letter"
+        : "A4";
   const orientation: PdfOrientation =
     raw.orientation === "landscape" ? "landscape" : "portrait";
   const parsedMargin =
@@ -164,7 +206,45 @@ export function normalizePdfPrintOptions(
   const marginMm = Math.min(40, Math.max(5, parsedMargin));
   const includeMetadataHeader = raw.includeMetadataHeader ?? true;
   const theme: PdfTheme = raw.theme === "dark" ? "dark" : "light";
-  return { paperSize, orientation, marginMm, includeMetadataHeader, theme };
+  const fontFamily: PdfFontFamily =
+    raw.fontFamily === "sans" ||
+    raw.fontFamily === "serif" ||
+    raw.fontFamily === "mono"
+      ? raw.fontFamily
+      : "system";
+  const parsedFontSize =
+    typeof raw.fontSizePt === "number" && Number.isFinite(raw.fontSizePt)
+      ? Math.round(raw.fontSizePt * 2) / 2
+      : 10.5;
+  const fontSizePt = Math.min(16, Math.max(8, parsedFontSize));
+  return {
+    paperSize,
+    orientation,
+    marginMm,
+    includeMetadataHeader,
+    theme,
+    fontFamily,
+    fontSizePt,
+  };
+}
+
+export function buildSafePdfDocumentTitle(rawTitle: string): string {
+  const withoutControls = rawTitle
+    .replace(/[\x00-\x1f\x7f]/gu, " ")
+    .replace(/[<>:"/\\|?*]/gu, " ")
+    .replace(/\.{2,}/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/\.pdf$/iu, "")
+    .replace(/^[.\s]+|[.\s]+$/gu, "")
+    .slice(0, 120)
+    .trim();
+  if (!withoutControls) return "chatgpt-export";
+  const baseLower = withoutControls.split(".")[0]?.toLowerCase() ?? "";
+  if (WINDOWS_RESERVED_FILENAMES.has(baseLower)) {
+    return `${withoutControls}-export`;
+  }
+  return withoutControls;
 }
 
 const TABLE_FONT_PT = 9.5;
@@ -175,7 +255,12 @@ export function pdfContentDimensions({
   orientation,
   marginMm,
 }: PdfPrintOptions) {
-  const [width, height] = paperSize === "Letter" ? [215.9, 279.4] : [210, 297];
+  const [width, height] =
+    paperSize === "A3"
+      ? [297, 420]
+      : paperSize === "Letter"
+        ? [215.9, 279.4]
+        : [210, 297];
   const landscape = orientation === "landscape";
   return {
     widthMm: (landscape ? height : width) - 2 * marginMm,
@@ -506,8 +591,8 @@ html, body {
   padding: 0;
   background: var(--pdf-bg);
   color: var(--pdf-fg);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 10.5pt;
+  font-family: ${PDF_FONT_STACKS[options.fontFamily]};
+  font-size: ${options.fontSizePt}pt;
   line-height: 1.55;
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;

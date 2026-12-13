@@ -424,25 +424,8 @@ export default function App() {
   return (
     <main>
       <h1>GPT to PDF</h1>
-      <p>Capture is available for the POC-01 localhost fixture.</p>
-      <button type="button" disabled={running} onClick={capture}>
-        Capture fixture and download Markdown
-      </button>
-      <button
-        type="button"
-        disabled={running}
-        onClick={() => {
-          void openConversationCapture().catch(() => {
-            setStatus(
-              "Open an exact POC-02/03 fixture URL in the active tab first.",
-            );
-          });
-        }}
-      >
-        Capture synthetic conversation
-      </button>
-      <section aria-label="ChatGPT Markdown export">
-        <p>ChatGPT local Markdown export</p>
+      <section aria-label="ChatGPT PDF export">
+        <p>ChatGPT to PDF (local capture &amp; export)</p>
         <label>
           Scope{" "}
           <select
@@ -479,19 +462,19 @@ export default function App() {
           <>
             <button
               type="button"
-              onClick={() => void downloadFromIndexedDb(readyJob)}
-            >
-              {readyJob.incomplete
-                ? "Download partial export anyway"
-                : "Download Markdown"}
-            </button>
-            <button
-              type="button"
               onClick={() => void openPdfPrintPreview(readyJob)}
             >
               {readyJob.incomplete
                 ? "Preview partial PDF anyway"
                 : "Export PDF (Print Preview)"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void downloadFromIndexedDb(readyJob)}
+            >
+              {readyJob.incomplete
+                ? "Download partial export anyway"
+                : "Download Markdown"}
             </button>
             <button type="button" onClick={() => void clearSession()}>
               Clear session
@@ -507,6 +490,25 @@ export default function App() {
           ))}
         </ul>
       )}
+      <section aria-label="Developer fixtures">
+        <p>Capture is available for the POC-01 localhost fixture.</p>
+        <button type="button" disabled={running} onClick={capture}>
+          Capture fixture and download Markdown
+        </button>
+        <button
+          type="button"
+          disabled={running}
+          onClick={() => {
+            void openConversationCapture().catch(() => {
+              setStatus(
+                "Open an exact POC-02/03 fixture URL in the active tab first.",
+              );
+            });
+          }}
+        >
+          Capture synthetic conversation
+        </button>
+      </section>
     </main>
   );
 }

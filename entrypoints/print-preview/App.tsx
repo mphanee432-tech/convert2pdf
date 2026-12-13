@@ -6,13 +6,16 @@ import {
 } from "../../src/infrastructure/storage";
 import {
   adaptSvgForPdfTheme,
+  buildSafePdfDocumentTitle,
   normalizePdfPrintOptions,
+  pdfContentDimensions,
+  PDF_FONT_SIZE_OPTIONS,
   reconstructDocumentToPrintHtml,
+  type PdfFontFamily,
   type PdfOrientation,
   type PdfPaperSize,
   type PdfTheme,
 } from "../../src/exporters/pdf";
-import { pdfContentDimensions } from "../../src/exporters/pdf/reconstruct";
 import { markOversizedTableRows } from "../../src/exporters/pdf/table-layout";
 import type { CoverageStatus } from "../../src/document";
 
@@ -142,6 +145,11 @@ export default function App() {
   const [orientation, setOrientation] = useState<PdfOrientation>("portrait");
   const [marginMm, setMarginMm] = useState<number>(15);
   const [theme, setTheme] = useState<PdfTheme>("light");
+  const [fontFamily, setFontFamily] = useState<PdfFontFamily>("system");
+  const [fontSizePt, setFontSizePt] = useState<number>(10.5);
+  const [filename, setFilename] = useState<string>("");
+  const filenameEditedRef = useRef(false);
+  const defaultTitleRef = useRef("chatgpt-export");
   const [status, setStatus] = useState("Loading local capture session…");
   const [error, setError] = useState<string | null>(null);
   const [coverage, setCoverage] = useState<CoverageStatus | null>(null);
@@ -290,11 +298,21 @@ export default function App() {
           return;
         }
 
+        const autoFilename = buildSafePdfDocumentTitle(
+          reader.header.metadata.title,
+        );
+        defaultTitleRef.current = autoFilename;
+        if (!filenameEditedRef.current) {
+          setFilename(autoFilename);
+        }
+
         const reconstructed = await reconstructDocumentToPrintHtml(reader, {
           paperSize,
           orientation,
           marginMm,
           theme,
+          fontFamily,
+          fontSizePt,
           includeMetadataHeader: true,
           resolveAssetSrc: (assetId) => assetUrlMap.get(assetId),
         });
@@ -343,7 +361,13 @@ export default function App() {
             markOversizedTableRows(
               rendered,
               pdfContentDimensions(
-                normalizePdfPrintOptions({ paperSize, orientation, marginMm }),
+                normalizePdfPrintOptions({
+                  paperSize,
+                  orientation,
+                  marginMm,
+                  fontFamily,
+                  fontSizePt,
+                }),
               ),
             );
           }
@@ -400,6 +424,8 @@ export default function App() {
     orientation,
     marginMm,
     theme,
+    fontFamily,
+    fontSizePt,
     clearRenderedPreview,
     revokeAllObjectUrls,
     verifyFinalizedSession,
@@ -428,6 +454,10 @@ export default function App() {
       setStatus("Capture session unavailable.");
       return;
     }
+    const safePrintTitle = buildSafePdfDocumentTitle(
+      filename.trim() ? filename : defaultTitleRef.current,
+    );
+    document.title = safePrintTitle;
     setStatus(
       "Print dialog opened. Complete Save as PDF in Chrome to save the file.",
     );
@@ -459,6 +489,7 @@ export default function App() {
             disabled={!ready}
           >
             <option value="A4">A4</option>
+            <option value="A3">A3</option>
             <option value="Letter">Letter</option>
           </select>
         </label>
@@ -486,6 +517,50 @@ export default function App() {
             <option value={15}>15 mm</option>
             <option value={20}>20 mm</option>
           </select>
+        </label>
+        <label>
+          Font
+          <select
+            aria-label="Font family"
+            value={fontFamily}
+            onChange={(e) => setFontFamily(e.target.value as PdfFontFamily)}
+            disabled={!ready}
+          >
+            <option value="system">System</option>
+            <option value="sans">Sans-serif</option>
+            <option value="serif">Serif</option>
+            <option value="mono">Monospace</option>
+          </select>
+        </label>
+        <label>
+          Size
+          <select
+            aria-label="Font size"
+            value={fontSizePt}
+            onChange={(e) => setFontSizePt(Number(e.target.value))}
+            disabled={!ready}
+          >
+            {PDF_FONT_SIZE_OPTIONS.map((pt) => (
+              <option key={pt} value={pt}>
+                {pt} pt
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Filename
+          <input
+            type="text"
+            aria-label="PDF filename"
+            value={filename}
+            placeholder="chatgpt-export"
+            maxLength={120}
+            onChange={(e) => {
+              filenameEditedRef.current = true;
+              setFilename(e.target.value);
+            }}
+            disabled={!ready}
+          />
         </label>
         <button
           type="button"

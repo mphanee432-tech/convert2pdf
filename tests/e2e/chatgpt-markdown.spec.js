@@ -1805,17 +1805,48 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
     )
     .toContain("color-scheme: dark;");
 
-  // Stub window.print() -> verify native print invoked and status does NOT claim PDF was saved
+  // M7-01: Test A3, Font family, Font size, and custom sanitized Filename -> document.title before print
+  await previewPage.selectOption('select[aria-label="Paper size"]', "A3");
+  await previewPage.selectOption('select[aria-label="Font family"]', "serif");
+  await previewPage.selectOption('select[aria-label="Font size"]', "12");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("size: A3 landscape;");
+  const styledCss = await previewPage.evaluate(
+    "document.querySelector('style[data-pdf-print-style]')?.textContent ?? ''",
+  );
+  expect(styledCss).toContain("Georgia");
+  expect(styledCss).toContain("font-size: 12pt;");
+
+  const filenameInput = previewPage.locator('input[aria-label="PDF filename"]');
+  expect(await filenameInput.inputValue()).toBe("M4 PDF Preview Chat");
+  await filenameInput.fill("../Custom: Report?.pdf");
+
+  // Stub window.print() -> verify native print invoked with sanitized document.title and original H1 preserved
   await previewPage.evaluate(() => {
     window.__printCalls = 0;
+    window.__titleAtPrint = "";
     window.print = () => {
       window.__printCalls += 1;
+      window.__titleAtPrint = document.title;
     };
   });
   await previewPage.click('button:has-text("Print / Save as PDF")');
   await expect
     .poll(() => previewPage.evaluate(() => window.__printCalls))
     .toBe(1);
+  expect(await previewPage.evaluate(() => window.__titleAtPrint)).toBe(
+    "Custom Report",
+  );
+  expect(
+    await previewPage.evaluate(
+      "document.querySelector('.pdf-generated-header h1')?.textContent ?? ''",
+    ),
+  ).toBe("M4 PDF Preview Chat");
   expect(
     await previewPage.evaluate(
       "document.querySelector('[role=status]')?.textContent ?? ''",
@@ -1824,6 +1855,13 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
 
   // 2. Reopen popup (opening preview tab closes transient popup in Chrome) and Clear session -> preview detects cleared session on print & clears rendered content
   popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
   await popup.evaluate(`
     (() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');

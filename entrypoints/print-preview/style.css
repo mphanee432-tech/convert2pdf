@@ -47,11 +47,19 @@ body {
 }
 
 .preview-toolbar select,
+.preview-toolbar input[type="text"],
 .preview-toolbar button {
   padding: 5px 10px;
   font: inherit;
   border-radius: 4px;
   border: 1px solid #475569;
+}
+
+.preview-toolbar input[type="text"] {
+  min-width: 160px;
+  max-width: 240px;
+  background: #ffffff;
+  color: #0f172a;
 }
 
 .preview-toolbar button {
@@ -95,7 +103,7 @@ body {
 }
 
 .preview-sheet {
-  max-width: 220mm;
+  max-width: min(440mm, calc(100% - 32px));
   margin: 16px auto 32px auto;
   padding: 16mm;
   background: var(--pdf-bg, #ffffff);

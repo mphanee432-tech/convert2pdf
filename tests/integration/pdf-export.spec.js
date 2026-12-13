@@ -1062,3 +1062,68 @@ test("M6-06: Light/Dark A4 and Letter PDFs flow long blocks cleanly, keep short 
     expect(parsed.imageCount).toBeGreaterThanOrEqual(1);
   }
 });
+
+test("M7-01: generates valid A3 portrait/landscape PDFs with custom font family and size without horizontal overflow", async ({
+  page,
+}, info) => {
+  const snapshot = buildRepresentativeSnapshot();
+  const blobs = new Map([
+    ["asset-chart-1", new Blob([chartPng], { type: "image/png" })],
+  ]);
+  for (const cfg of [
+    {
+      paperSize: "A3",
+      orientation: "portrait",
+      fontFamily: "serif",
+      fontSizePt: 12,
+      expectedBox: [842, 1191],
+    },
+    {
+      paperSize: "A3",
+      orientation: "landscape",
+      fontFamily: "mono",
+      fontSizePt: 9,
+      expectedBox: [1191, 842],
+    },
+  ]) {
+    const out = await reconstructDocumentToPrintHtml(
+      createDocumentReader(snapshot, blobs),
+      {
+        paperSize: cfg.paperSize,
+        orientation: cfg.orientation,
+        marginMm: 15,
+        theme: "light",
+        fontFamily: cfg.fontFamily,
+        fontSizePt: cfg.fontSizePt,
+        resolveAssetSrc: (id) => `assets/${id}`,
+      },
+    );
+    const html = out.html.replaceAll(
+      "assets/asset-chart-1",
+      `data:image/png;base64,${chartPng.toString("base64")}`,
+    );
+    await page.setContent(html, { waitUntil: "load" });
+    await page.emulateMedia({ media: "print" });
+    const overflowPx = await page.evaluate(
+      () =>
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    );
+    expect(overflowPx).toBeLessThanOrEqual(1);
+    const pdfBuf = await page.pdf({
+      format: "A3",
+      landscape: cfg.orientation === "landscape",
+      preferCSSPageSize: true,
+      printBackground: true,
+      path: info.outputPath(`m7-01-a3-${cfg.orientation}.pdf`),
+    });
+    const parsed = inspectPdfBytes(pdfBuf);
+    expect(parsed.headerOk).toBe(true);
+    expect(parsed.eofOk).toBe(true);
+    expect(parsed.fontCount).toBeGreaterThan(0);
+    expect(parsed.mediaBox[0]).toBeGreaterThanOrEqual(cfg.expectedBox[0] - 2);
+    expect(parsed.mediaBox[0]).toBeLessThanOrEqual(cfg.expectedBox[0] + 2);
+    expect(parsed.mediaBox[1]).toBeGreaterThanOrEqual(cfg.expectedBox[1] - 2);
+    expect(parsed.mediaBox[1]).toBeLessThanOrEqual(cfg.expectedBox[1] + 2);
+  }
+});
