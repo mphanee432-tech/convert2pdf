@@ -17,7 +17,16 @@ import {
   type PdfTheme,
 } from "../../src/exporters/pdf";
 import { markOversizedTableRows } from "../../src/exporters/pdf/table-layout";
-import type { CoverageStatus } from "../../src/document";
+import {
+  evaluateStrictModePolicy,
+  summarizeWarnings,
+  type CaptureScope,
+  type CoverageStatus,
+  type Diagnostic,
+  type DocumentStatistics,
+  type StructuredWarning,
+  type WarningSummary,
+} from "../../src/document";
 
 const ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/u;
 
@@ -39,6 +48,7 @@ type PreviewQuery = {
   sessionId: string;
   documentId: string;
   jobId: string;
+  strict?: boolean;
 };
 
 function isValidQuery(candidate: unknown): candidate is PreviewQuery {
@@ -61,6 +71,7 @@ function parseQuery(): PreviewQuery | null {
       sessionId: params.get("sessionId") ?? "",
       documentId: params.get("documentId") ?? "",
       jobId: params.get("jobId") ?? "",
+      ...(params.get("strict") === "1" ? { strict: true } : {}),
     };
     if (!isValidQuery(parsed)) {
       return null;
@@ -147,13 +158,22 @@ export default function App() {
   const [theme, setTheme] = useState<PdfTheme>("light");
   const [fontFamily, setFontFamily] = useState<PdfFontFamily>("system");
   const [fontSizePt, setFontSizePt] = useState<number>(10.5);
+  const [strictMode, setStrictMode] = useState<boolean>(() =>
+    Boolean(parseQuery()?.strict),
+  );
   const [filename, setFilename] = useState<string>("");
   const filenameEditedRef = useRef(false);
   const defaultTitleRef = useRef("chatgpt-export");
   const [status, setStatus] = useState("Loading local capture session…");
   const [error, setError] = useState<string | null>(null);
   const [coverage, setCoverage] = useState<CoverageStatus | null>(null);
-  const [warnings, setWarnings] = useState<string[]>([]);
+  const [docScope, setDocScope] = useState<CaptureScope>("entire");
+  const [docStopReason, setDocStopReason] = useState<string>("unproven-edge");
+  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
+  const [warningSummary, setWarningSummary] = useState<WarningSummary | null>(
+    null,
+  );
+  const [statistics, setStatistics] = useState<DocumentStatistics | null>(null);
   const [ready, setReady] = useState(false);
 
   const previewHostRef = useRef<HTMLDivElement | null>(null);
@@ -373,23 +393,44 @@ export default function App() {
           }
         }
 
-        const uniqueWarnings = [
-          ...new Set([
-            ...reconstructed.diagnostics.map((d) => d.message),
-            ...(decodeFailedCount > 0
-              ? ["One or more local images failed to decode in print preview."]
-              : []),
-          ]),
+        const combinedDiagnostics: Diagnostic[] = [
+          ...reconstructed.diagnostics,
+          ...(decodeFailedCount > 0
+            ? [
+                {
+                  code: "pdf-image-decode-failed",
+                  severity: "warning" as const,
+                  message:
+                    "One or more local images failed to decode in print preview.",
+                },
+              ]
+            : []),
         ];
+        const summary = summarizeWarnings(
+          combinedDiagnostics,
+          reconstructed.coverage,
+          reader.header.stopReason,
+        );
+        const stats: DocumentStatistics = {
+          ...reconstructed.statistics,
+          warningsCount: summary.totalCount,
+          omissionsCount: summary.omissions.length,
+          fallbacksCount: summary.fallbacks.length,
+          informationalCount: summary.informational.length,
+        };
         setCoverage(reconstructed.coverage);
-        setWarnings(uniqueWarnings);
+        setDocScope(reader.header.source.scope);
+        setDocStopReason(reader.header.stopReason);
+        setDiagnostics(combinedDiagnostics);
+        setWarningSummary(summary);
+        setStatistics(stats);
         setReady(true);
 
         if (reconstructed.coverage === "incomplete") {
           setStatus(
             "Partial capture preview ready (incomplete). Review warnings before saving via Chrome Print.",
           );
-        } else if (uniqueWarnings.length > 0) {
+        } else if (summary.totalCount > 0) {
           setStatus(
             `Preview ready with warnings (${reconstructed.coverage}). Use Print / Save as PDF to save via Chrome.`,
           );
@@ -444,6 +485,16 @@ export default function App() {
     };
   }, [revokeAllObjectUrls]);
 
+  const strictDecision = evaluateStrictModePolicy({
+    strictMode,
+    sessionValid: ready && !error,
+    ...(error ? { sessionError: error } : {}),
+    coverage: coverage ?? "unknown",
+    scope: docScope,
+    stopReason: docStopReason,
+    diagnostics,
+  });
+
   async function handlePrint() {
     const query = parseQuery();
     if (!query) return;
@@ -454,6 +505,20 @@ export default function App() {
       setStatus("Capture session unavailable.");
       return;
     }
+    const printDecision = evaluateStrictModePolicy({
+      strictMode,
+      sessionValid: true,
+      coverage: coverage ?? stillActive.status.coverage,
+      scope: docScope,
+      stopReason: stillActive.status.stopReason ?? docStopReason,
+      diagnostics,
+    });
+    if (!printDecision.allowed) {
+      setStatus(
+        `Export blocked by strict mode: ${printDecision.blockingReasons.join(" ")}`,
+      );
+      return;
+    }
     const safePrintTitle = buildSafePdfDocumentTitle(
       filename.trim() ? filename : defaultTitleRef.current,
     );
@@ -462,6 +527,15 @@ export default function App() {
       "Print dialog opened. Complete Save as PDF in Chrome to save the file.",
     );
     window.print();
+  }
+
+  function renderWarningItems(items: readonly StructuredWarning[]) {
+    return items.map((w) => (
+      <li key={`${w.code}:${w.blockId ?? ""}:${w.message}`}>
+        {w.message} <code>[{w.code}]</code>
+        {w.blockId ? ` (block: ${w.blockId})` : ""}
+      </li>
+    ));
   }
 
   return (
@@ -562,10 +636,20 @@ export default function App() {
             disabled={!ready}
           />
         </label>
+        <label>
+          <input
+            type="checkbox"
+            aria-label="Strict mode"
+            checked={strictMode}
+            onChange={(e) => setStrictMode(e.target.checked)}
+            disabled={!ready}
+          />
+          Strict mode
+        </label>
         <button
           type="button"
           onClick={() => void handlePrint()}
-          disabled={!ready}
+          disabled={!ready || !strictDecision.allowed}
         >
           Print / Save as PDF
         </button>
@@ -584,25 +668,97 @@ export default function App() {
         </section>
       )}
 
-      {!error && (warnings.length > 0 || coverage !== "known-complete") && (
-        <aside className="preview-banner pdf-no-print">
-          {coverage && (
-            <p>
-              <strong>Coverage:</strong> {coverage}
-              {coverage === "unknown"
-                ? " — Full conversation coverage could not be independently verified."
-                : ""}
-            </p>
-          )}
-          {warnings.length > 0 && (
-            <ul aria-label="PDF export warnings">
-              {warnings.map((w) => (
-                <li key={w}>{w}</li>
-              ))}
-            </ul>
-          )}
-        </aside>
+      {!error && statistics && (
+        <section
+          className="preview-stats pdf-no-print"
+          aria-label="Conversion statistics"
+        >
+          <span>
+            <strong>Messages:</strong> {statistics.totalMessages}
+            {statistics.totalMessages > 0
+              ? ` (${statistics.messagesByRole.user} user, ${statistics.messagesByRole.assistant} assistant${statistics.messagesByRole.other > 0 ? `, ${statistics.messagesByRole.other} other` : ""})`
+              : ""}
+            {!statistics.sourceTotalKnown ? " · source total unknown" : ""}
+          </span>
+          <span>
+            <strong>Code blocks:</strong> {statistics.codeBlocks}
+          </span>
+          <span>
+            <strong>Math:</strong> {statistics.mathExpressions}
+          </span>
+          <span>
+            <strong>Tables:</strong> {statistics.tables}
+          </span>
+          <span>
+            <strong>Visual assets:</strong> {statistics.uniqueVisualAssets}
+            {statistics.visualAssetReferences !== statistics.uniqueVisualAssets
+              ? ` (${statistics.visualAssetReferences} refs)`
+              : ""}
+          </span>
+          <span>
+            <strong>Warnings:</strong> {statistics.warningsCount} (
+            {statistics.omissionsCount} omissions)
+          </span>
+        </section>
       )}
+
+      {!error && strictMode && !strictDecision.allowed && (
+        <section className="preview-strict-block pdf-no-print" role="alert">
+          <strong>Export blocked by strict mode</strong>
+          <ul>
+            {strictDecision.blockingReasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!error &&
+        warningSummary &&
+        (warningSummary.totalCount > 0 || coverage !== "known-complete") && (
+          <aside className="preview-banner pdf-no-print">
+            {coverage && (
+              <p>
+                <strong>Coverage:</strong> {coverage}
+                {warningSummary.coverageNotice
+                  ? ` — ${warningSummary.coverageNotice}`
+                  : ""}
+              </p>
+            )}
+            {warningSummary.omissions.length > 0 && (
+              <div>
+                <strong>
+                  Detected omissions / fidelity violations (
+                  {warningSummary.omissions.length})
+                </strong>
+                <ul aria-label="PDF export omissions">
+                  {renderWarningItems(warningSummary.omissions)}
+                </ul>
+              </div>
+            )}
+            {warningSummary.fallbacks.length > 0 && (
+              <div>
+                <strong>
+                  Meaning-preserving fallbacks (
+                  {warningSummary.fallbacks.length})
+                </strong>
+                <ul aria-label="PDF export fallbacks">
+                  {renderWarningItems(warningSummary.fallbacks)}
+                </ul>
+              </div>
+            )}
+            {warningSummary.informational.length > 0 && (
+              <div>
+                <strong>
+                  Informational notices ({warningSummary.informational.length})
+                </strong>
+                <ul aria-label="PDF export notices">
+                  {renderWarningItems(warningSummary.informational)}
+                </ul>
+              </div>
+            )}
+          </aside>
+        )}
 
       <div className="preview-sheet" ref={previewHostRef} />
     </div>

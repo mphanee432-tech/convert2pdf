@@ -1,12 +1,13 @@
-import type {
-  Block,
-  CoverageStatus,
-  Diagnostic,
-  DocumentReader,
-  Inline,
-  Mark,
-  MathContent,
-  TableCell,
+import {
+  assertStrictModeAllowed,
+  type Block,
+  type CoverageStatus,
+  type Diagnostic,
+  type DocumentReader,
+  type Inline,
+  type Mark,
+  type MathContent,
+  type TableCell,
 } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
 
@@ -15,6 +16,7 @@ export type MarkdownAssetMode = "placeholder" | "local-files" | "online-links";
 export type MarkdownExportOptions = {
   includeMetadataHeader?: boolean;
   signal?: AbortSignal;
+  strictMode?: boolean;
   assetMode?: MarkdownAssetMode;
   assetDir?: string;
 };
@@ -795,6 +797,17 @@ export async function serializeDocumentToMarkdown(
       previousTopBlock.ordered === block.ordered;
     sections.push((needsBoundary ? "<!-- -->\n\n" : "") + renderBlock(block));
     previousTopBlock = block;
+  }
+
+  if (options.strictMode) {
+    assertStrictModeAllowed({
+      strictMode: true,
+      sessionValid: true,
+      coverage: reader.header.coverage,
+      scope: reader.header.source.scope,
+      stopReason: reader.header.stopReason,
+      diagnostics,
+    });
   }
 
   const markdown = sections.join("\n\n") + "\n";

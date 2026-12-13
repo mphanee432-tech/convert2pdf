@@ -81,6 +81,37 @@ body {
   color: #cbd5e1;
 }
 
+.preview-stats {
+  max-width: 220mm;
+  margin: 12px auto 0 auto;
+  padding: 8px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  color: #1e293b;
+  font-size: 0.85rem;
+}
+
+.preview-strict-block {
+  max-width: 220mm;
+  margin: 12px auto 0 auto;
+  padding: 10px 14px;
+  background: #fef2f2;
+  border: 1px solid #dc2626;
+  border-radius: 6px;
+  color: #7f1d1d;
+  font-size: 0.9rem;
+}
+
+.preview-strict-block ul,
+.preview-banner ul {
+  margin: 6px 0 4px 18px;
+  padding: 0;
+}
+
 .preview-banner {
   max-width: 220mm;
   margin: 12px auto 0 auto;

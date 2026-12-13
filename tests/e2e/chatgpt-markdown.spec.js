@@ -1853,6 +1853,45 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
     ),
   ).toContain("Complete Save as PDF in Chrome");
 
+  // M7-02: Verify non-printing statistics summary and strict-mode blocking on unknown coverage
+  const statsText = await previewPage.evaluate(
+    "document.querySelector('[aria-label=\"Conversion statistics\"]')?.textContent ?? ''",
+  );
+  expect(statsText).toContain("Messages: 2");
+  expect(statsText).toContain("source total unknown");
+  const strictBox = previewPage.locator('input[aria-label="Strict mode"]');
+  expect(await strictBox.isChecked()).toBe(false);
+  await strictBox.check();
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('.preview-strict-block[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Export blocked by strict mode");
+  expect(
+    await previewPage
+      .locator('button:has-text("Print / Save as PDF")')
+      .isDisabled(),
+  ).toBe(true);
+  // Attempt to bypass disabled button via DOM -> React suppresses click & no additional window.print() call occurs
+  await previewPage.evaluate(() => {
+    const btn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Print / Save as PDF"),
+    );
+    if (btn) {
+      btn.disabled = false;
+      btn.click();
+    }
+  });
+  expect(await previewPage.evaluate(() => window.__printCalls)).toBe(1);
+  await strictBox.uncheck();
+  expect(
+    await previewPage
+      .locator('button:has-text("Print / Save as PDF")')
+      .isDisabled(),
+  ).toBe(false);
+
   // 2. Reopen popup (opening preview tab closes transient popup in Chrome) and Clear session -> preview detects cleared session on print & clears rendered content
   popup = await helper.openPopup();
   await expect

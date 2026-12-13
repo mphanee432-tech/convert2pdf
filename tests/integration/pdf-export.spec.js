@@ -1127,3 +1127,112 @@ test("M7-01: generates valid A3 portrait/landscape PDFs with custom font family 
     expect(parsed.mediaBox[1]).toBeLessThanOrEqual(cfg.expectedBox[1] + 2);
   }
 });
+
+test("M7-02: computes statistics and structured warnings, excludes controls/stats from print output, and enforces strict mode", async ({
+  page,
+}) => {
+  const baseSnapshot = buildRepresentativeSnapshot();
+  const validSnapshot = {
+    ...baseSnapshot,
+    header: {
+      ...baseSnapshot.header,
+      coverage: "known-complete",
+    },
+  };
+  const blobs = new Map([
+    ["asset-chart-1", new Blob([chartPng], { type: "image/png" })],
+  ]);
+
+  // 0. Unknown coverage on "entire" scope is blocked in strict mode at execution boundary
+  await expect(
+    reconstructDocumentToPrintHtml(createDocumentReader(baseSnapshot, blobs), {
+      strictMode: true,
+      resolveAssetSrc: (id) => `assets/${id}`,
+    }),
+  ).rejects.toThrow(/Complete coverage is required/u);
+
+  // 1. Valid known-complete document with no omissions succeeds in strict mode and produces accurate statistics
+  const validOut = await reconstructDocumentToPrintHtml(
+    createDocumentReader(validSnapshot, blobs),
+    {
+      strictMode: true,
+      resolveAssetSrc: (id) => `assets/${id}`,
+    },
+  );
+  expect(validOut.statistics.totalMessages).toBeGreaterThan(0);
+  expect(validOut.statistics.uniqueVisualAssets).toBe(1);
+  expect(validOut.statistics.omissionsCount).toBe(0);
+  expect(validOut.statistics.sourceTotalKnown).toBe(true);
+  expect(validOut.warningSummary.omissions).toHaveLength(0);
+
+  // 2. Incomplete document with omission is allowed in normal mode but blocked at execution boundary in strict mode
+  const incompleteSnapshot = {
+    ...validSnapshot,
+    header: {
+      ...validSnapshot.header,
+      coverage: "incomplete",
+      stopReason: "window-gap",
+    },
+    diagnostics: [
+      {
+        code: "unsupported-content",
+        severity: "warning",
+        blockId: "msg-1",
+        message: "Unsupported block omitted.",
+      },
+      {
+        code: "inline-wrapper-reduced",
+        severity: "warning",
+        blockId: "msg-2",
+        message: "Inline wrapper reduced.",
+      },
+    ],
+  };
+
+  const normalOut = await reconstructDocumentToPrintHtml(
+    createDocumentReader(incompleteSnapshot, blobs),
+    {
+      strictMode: false,
+      resolveAssetSrc: (id) => `assets/${id}`,
+    },
+  );
+  expect(normalOut.warningSummary.omissions).toHaveLength(1);
+  expect(normalOut.warningSummary.fallbacks).toHaveLength(2);
+  expect(normalOut.warningSummary.fallbacks.map((w) => w.code).sort()).toEqual([
+    "inline-wrapper-reduced",
+    "pdf-latex-fallback",
+  ]);
+  expect(normalOut.statistics.omissionsCount).toBe(1);
+  expect(normalOut.statistics.sourceTotalKnown).toBe(false);
+
+  await expect(
+    reconstructDocumentToPrintHtml(
+      createDocumentReader(incompleteSnapshot, blobs),
+      {
+        strictMode: true,
+        resolveAssetSrc: (id) => `assets/${id}`,
+      },
+    ),
+  ).rejects.toThrow(/Export blocked by strict mode/u);
+
+  // 3. Verify .pdf-no-print hides statistics and controls under @media print
+  const wrappedHtml = normalOut.html.replace(
+    "<body>",
+    `<body>
+      <section class="preview-stats pdf-no-print" id="m702-stats">Messages: ${normalOut.statistics.totalMessages}</section>
+      <aside class="preview-banner pdf-no-print" id="m702-warnings">Omissions: ${normalOut.warningSummary.omissions.length}</aside>`,
+  );
+  await page.setContent(wrappedHtml, { waitUntil: "load" });
+  await page.emulateMedia({ media: "print" });
+  const printVisibility = await page.evaluate(() => ({
+    statsDisplay: getComputedStyle(document.getElementById("m702-stats"))
+      .display,
+    warningsDisplay: getComputedStyle(document.getElementById("m702-warnings"))
+      .display,
+    docDisplay: getComputedStyle(document.querySelector(".pdf-document"))
+      .display,
+  }));
+  expect(printVisibility.statsDisplay).toBe("none");
+  expect(printVisibility.warningsDisplay).toBe("none");
+  expect(printVisibility.docDisplay).not.toBe("none");
+});

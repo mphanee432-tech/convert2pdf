@@ -12,7 +12,9 @@ test("shows the PDF-first ChatGPT workflow ahead of developer fixtures with acce
     '<button type="button">Capture fixture and download Markdown</button>',
   );
   expect(markup).toContain('role="status"');
-  expect(markup).not.toMatch(/<(input|a)\b/u);
+  expect(markup).toContain('aria-label="Strict mode"');
+  expect(markup).not.toMatch(/<a\b/u);
+  expect(markup).not.toContain('type="text"');
   expect(markup.indexOf('aria-label="ChatGPT PDF export"')).toBeLessThan(
     markup.indexOf('aria-label="Developer fixtures"'),
   );

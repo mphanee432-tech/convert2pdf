@@ -1,13 +1,18 @@
-import type {
-  AssetReference,
-  Block,
-  CoverageStatus,
-  Diagnostic,
-  DocumentReader,
-  Inline,
-  Mark,
-  MathContent,
-  TableCell,
+import {
+  assertStrictModeAllowed,
+  computeStatisticsFromParts,
+  summarizeWarnings,
+  type AssetReference,
+  type Block,
+  type CoverageStatus,
+  type Diagnostic,
+  type DocumentReader,
+  type DocumentStatistics,
+  type Inline,
+  type Mark,
+  type MathContent,
+  type TableCell,
+  type WarningSummary,
 } from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
 import {
@@ -67,6 +72,7 @@ export type PdfPrintOptions = {
 
 export type PdfReconstructOptions = Partial<PdfPrintOptions> & {
   signal?: AbortSignal;
+  strictMode?: boolean;
   resolveAssetSrc?: (
     assetId: string,
     ref: Readonly<AssetReference>,
@@ -79,6 +85,8 @@ export type PdfReconstructionResult = {
   css: string;
   options: PdfPrintOptions;
   diagnostics: Diagnostic[];
+  warningSummary: WarningSummary;
+  statistics: DocumentStatistics;
   coverage: CoverageStatus;
   hasWarnings: boolean;
   referencedAssetIds: string[];
@@ -1340,10 +1348,37 @@ export async function reconstructDocumentToPrintHtml(
     }
   }
 
+  const collectedBlocks: Readonly<Block>[] = [];
   const renderedBlocks: string[] = [];
   for await (const block of reader.blocks()) {
     signal?.throwIfAborted();
+    collectedBlocks.push(block);
     renderedBlocks.push(renderBlock(block));
+  }
+
+  const warningSummary = summarizeWarnings(
+    diagnostics,
+    reader.header.coverage,
+    reader.header.stopReason,
+  );
+  const statistics = computeStatisticsFromParts({
+    blocks: collectedBlocks,
+    assets: reader.assets,
+    diagnostics,
+    coverage: reader.header.coverage,
+    scope: reader.header.source.scope,
+    stopReason: reader.header.stopReason,
+  });
+
+  if (rawOptions.strictMode) {
+    assertStrictModeAllowed({
+      strictMode: true,
+      sessionValid: true,
+      coverage: reader.header.coverage,
+      scope: reader.header.source.scope,
+      stopReason: reader.header.stopReason,
+      diagnostics,
+    });
   }
 
   const metaHeader = options.includeMetadataHeader
@@ -1384,6 +1419,8 @@ export async function reconstructDocumentToPrintHtml(
     css,
     options,
     diagnostics,
+    warningSummary,
+    statistics,
     coverage: reader.header.coverage,
     hasWarnings: diagnostics.some(
       (d) => d.severity === "warning" || d.severity === "error",

@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
-import type { CaptureScope } from "../../src/document";
+import {
+  evaluateStrictModePolicy,
+  StrictModeBlockedError,
+  summarizeWarnings,
+  type CaptureScope,
+  type CoverageStatus,
+  type Diagnostic,
+} from "../../src/document";
 import {
   packageMarkdownZip,
   serializeDocumentToMarkdown,
@@ -63,7 +70,10 @@ type ActiveJobRef = {
   jobId: string;
   documentId: string;
   incomplete?: boolean;
+  coverage?: CoverageStatus;
+  scope?: CaptureScope;
   stopReason?: string;
+  diagnostics?: Diagnostic[];
 };
 
 async function sendSw<T>(message: Record<string, unknown>): Promise<T> {
@@ -79,6 +89,8 @@ export default function App() {
   const [status, setStatus] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   const [scope, setScope] = useState<CaptureScope>("entire");
+  const [strictMode, setStrictMode] = useState(false);
+  const strictModeRef = useRef(false);
   const [messageFilter, setMessageFilter] = useState("");
   const [activeJob, setActiveJob] = useState<ActiveJobRef | null>(null);
   const [readyJob, setReadyJob] = useState<ActiveJobRef | null>(null);
@@ -101,6 +113,7 @@ export default function App() {
       });
       const exported = await serializeDocumentToMarkdown(reader, {
         assetMode: "local-files",
+        strictMode: strictModeRef.current,
       });
       const hasLocalAssets = exported.assets.length > 0;
       const dl = hasLocalAssets
@@ -147,6 +160,19 @@ export default function App() {
       } else {
         setStatus(`${kind} download requested (${dl.filename}).`);
       }
+    } catch (error) {
+      if (error instanceof StrictModeBlockedError && mounted.current) {
+        const summary = error.decision.warningSummary;
+        const notes = [
+          ...summary.omissions.map((w) => w.message),
+          ...summary.fallbacks.map((w) => w.message),
+          ...summary.informational.map((w) => w.message),
+        ];
+        setWarnings([...new Set(notes)]);
+        setStatus(error.message);
+        return;
+      }
+      throw error;
     } finally {
       store.close();
     }
@@ -195,18 +221,63 @@ export default function App() {
 
       if (res.status === "finalized") {
         const isIncomplete = res.captureState === "incomplete";
+        const coverageVal: CoverageStatus =
+          res.coverage === "known-complete" ||
+          res.coverage === "incomplete" ||
+          res.coverage === "unknown"
+            ? res.coverage
+            : isIncomplete
+              ? "incomplete"
+              : "unknown";
+        const rawDiagnostics: Diagnostic[] = (res.diagnostics ?? []).map(
+          (d) => ({
+            code: d.code,
+            message: d.message,
+            severity:
+              d.severity === "error" || d.severity === "info"
+                ? d.severity
+                : "warning",
+          }),
+        );
         const finalized: ActiveJobRef = {
           sessionId: res.sessionId,
           jobId: res.jobId,
           documentId: res.documentId,
           incomplete: isIncomplete,
+          coverage: coverageVal,
+          ...(res.scope ? { scope: res.scope } : {}),
           ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+          diagnostics: rawDiagnostics,
         };
+        const captureSummary = summarizeWarnings(
+          rawDiagnostics,
+          coverageVal,
+          res.stopReason ?? "unproven-edge",
+        );
         const captureNotes = [
-          ...new Set((res.diagnostics ?? []).map(({ message }) => message)),
+          ...new Set([
+            ...captureSummary.omissions.map((w) => w.message),
+            ...captureSummary.fallbacks.map((w) => w.message),
+            ...captureSummary.informational.map((w) => w.message),
+          ]),
         ];
         setWarnings(captureNotes);
         setReadyJob(finalized);
+        const strictCheck = evaluateStrictModePolicy({
+          strictMode: strictModeRef.current,
+          sessionValid: true,
+          coverage: coverageVal,
+          scope: res.scope ?? scope,
+          stopReason: res.stopReason ?? "unproven-edge",
+          diagnostics: rawDiagnostics,
+        });
+        if (!strictCheck.allowed) {
+          autoDownloadSession.current = null;
+          setStatus(
+            `Export blocked by strict mode: ${strictCheck.blockingReasons.join(" ")}`,
+          );
+          return;
+        }
         if (isIncomplete) {
           // Never auto-download an incomplete capture without explicit user acknowledgment.
           autoDownloadSession.current = null;
@@ -395,6 +466,7 @@ export default function App() {
       sessionId: job.sessionId,
       documentId: job.documentId,
       jobId: job.jobId,
+      ...(strictModeRef.current ? { strict: "1" } : {}),
     });
     const url = browser.runtime.getURL(
       `/print-preview.html?${params.toString()}`,
@@ -421,6 +493,18 @@ export default function App() {
     setStatus("Local capture session cleared.");
   }
 
+  const readyStrictDecision = readyJob
+    ? evaluateStrictModePolicy({
+        strictMode,
+        sessionValid: true,
+        coverage:
+          readyJob.coverage ?? (readyJob.incomplete ? "incomplete" : "unknown"),
+        scope: readyJob.scope ?? scope,
+        stopReason: readyJob.stopReason ?? "unproven-edge",
+        diagnostics: readyJob.diagnostics ?? [],
+      })
+    : null;
+
   return (
     <main>
       <h1>GPT to PDF</h1>
@@ -439,6 +523,18 @@ export default function App() {
             <option value="selection">Selected text</option>
             <option value="messages">Selected messages</option>
           </select>
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            aria-label="Strict mode"
+            checked={strictMode}
+            onChange={(e) => {
+              strictModeRef.current = e.target.checked;
+              setStrictMode(e.target.checked);
+            }}
+          />
+          Strict mode
         </label>
         {scope === "messages" && (
           <input
@@ -470,6 +566,9 @@ export default function App() {
             </button>
             <button
               type="button"
+              disabled={
+                readyStrictDecision !== null && !readyStrictDecision.allowed
+              }
               onClick={() => void downloadFromIndexedDb(readyJob)}
             >
               {readyJob.incomplete
