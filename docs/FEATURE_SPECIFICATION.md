@@ -127,3 +127,36 @@ Selection is captured when invoked, before focus/scroll changes; never assume se
 
 ## Proposed defaults (not tested)
 PDF; conversation on ChatGPT/main content on generic sites; A4 portrait, 20 mm margins, 11 pt body, Noto Sans candidate, clean light theme, page numbers, minimal header/footer, TOC for longer structured docs; optional preview; self-contained Markdown assets; strict off. Keep preferences separate from captured data. No claim of exact appearance.
+
+## Static visual content traceability
+
+These V1 clarifications extend CNT, GPT, MAT, CAP and SEC traceability. Implementation and verification remain planned.
+
+| ID | Requirement |
+|---|---|
+| IMG-01 | Preserve accessible supported raster images, including JPEG, PNG, WebP, AVIF and BMP. |
+| IMG-02 | Preserve transparency where supported. |
+| IMG-03 | Preserve safe inline and external SVG, preferring vector where feasible. |
+| IMG-04 | Resolve responsive images from srcset and picture. |
+| IMG-05 | Preserve meaningful CSS backgrounds and exclude decorative clutter. |
+| IMG-06 | Preserve accessible data and Blob URL imagery. |
+| IMG-07 | Preserve visible ChatGPT-generated images where accessible. |
+| IMG-08 | Snapshot canvas where feasible. |
+| IMG-09 | Preserve chart, graph and diagram visuals and accessible data. |
+| IMG-10 | Preserve widget static appearance and accessible structured data. |
+| IMG-11 | Capture lazy-loaded images within approved limits. |
+| IMG-12 | Retrieve authenticated or cross-origin assets only with authorized access. Supplementary external web-search and recommendation-card thumbnail images are excluded from V1 scope without adding origin permissions or cross-origin retrieval (ADR 063); associated titles, descriptions, citations, links, and truthful omission diagnostics (`IMG-18`) remain preserved, and AI-generated images, user-uploaded images, diagrams, charts, mathematical graphics, and other meaningful accessible visual content remain supported without indiscriminately excluding all externally hosted images. |
+| IMG-13 | Preserve static representations of animated images. Playback is outside scope. |
+| IMG-14 | Preserve best-effort static WebGL and 3D snapshots. |
+| IMG-15 | Preserve accessible authorized iframe and shadow DOM images on a best-effort basis. |
+| IMG-16 | Handle large images within validated resource limits. |
+| IMG-17 | Preserve mathematical visual fallbacks and retain original source where available. |
+| IMG-18 | Diagnose inaccessible or unsupported images explicitly. |
+
+## First PDF release vs. deferred feature scope (ADR 064)
+
+All requirement IDs above remain preserved for traceability; none are deleted or marked passed when deferred.
+
+- **Applicable to first ChatGPT-to-PDF release (full or ChatGPT/PDF-scoped):** `CAP-001` (ChatGPT conversation), `CAP-002` (ChatGPT main content), `CAP-003–018`, `CNT-001–020`, `MAT-001–011`, `MAT-013–014`, `GPT-001–012`, `EXP-001`, `EXP-005–006`, `EXP-010` (same-session PDF re-export), `EXP-011`, `EXP-013`, `FMT-001–007`, `FMT-011`, `UI-001`, `UI-003–010`, `UI-012` (only if ever approved; currently unused), `SEC-001–013`, `IMG-01–18` (with ADR 063 exclusion for supplementary external search/recommendation thumbnails).
+- **Deferred to subsequent releases (exclusively DOCX, generic websites, or multi-format export-all):** `EXP-002` (DOCX), `EXP-004` (multi-format export-all), `MAT-012` (native Word OMML), and generic-website portions of `CAP-001–002`. (`EXP-014` direct PDF remains deferred per ADR 035.)
+- **Requires explicit owner decision for first release:** First-release UI visibility of existing Markdown export (`EXP-003`, `EXP-007–008`; implementation and tests preserved), manual intermediate JSON (`EXP-009`), downloadable conversion report (`EXP-012`), native-print header/footer/page-number/TOC expectations (`FMT-008–010`), standalone Settings page (`UI-002`), and strict-mode unknown-coverage blocking policy (`UI-011`).

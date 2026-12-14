@@ -8,15 +8,31 @@ test("production manifest declares only activeTab and scripting for a local MV3 
     await readFile(path.join(build, "manifest.json"), "utf8"),
   );
   expect(manifest.manifest_version).toBe(3);
-  expect(manifest.name).toBe("GPT to PDF");
+  expect(manifest.name).toBe("GPT to PDF — BETA");
+  expect(manifest.version).toBe("1.0.0");
+  expect(manifest.description).toBe(
+    "Export ChatGPT conversations to PDF and Markdown locally. THIS EXTENSION IS FOR BETA TESTING.",
+  );
+  expect(manifest.icons).toEqual({
+    16: "icon/16.png",
+    32: "icon/32.png",
+    48: "icon/48.png",
+    128: "icon/128.png",
+  });
   expect(manifest.action.default_popup).toBe("popup.html");
+  expect(manifest.action.default_icon).toEqual({
+    16: "icon/16.png",
+    32: "icon/32.png",
+    48: "icon/48.png",
+    128: "icon/128.png",
+  });
   expect(manifest.permissions).toEqual(["activeTab", "scripting"]);
+  expect(manifest.background.service_worker).toBe("background.js");
   for (const key of [
     "host_permissions",
     "optional_permissions",
     "optional_host_permissions",
     "content_scripts",
-    "background",
     "web_accessible_resources",
     "externally_connectable",
     "content_security_policy",
@@ -55,15 +71,24 @@ test("installed popup renders in an isolated bundled Chromium profile", async ()
         page.getByRole("heading", { name: "GPT to PDF" }),
       ).toBeVisible();
       await expect(
-        page.getByText(
-          "Capture is available for the POC-01 localhost fixture.",
-        ),
-      ).toBeVisible();
+        page.getByText("Capture is available for the POC-01 localhost fixture."),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", {
+          name: "Capture fixture and download Markdown",
+        }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Capture synthetic conversation" }),
+      ).toHaveCount(0);
+      await expect(page.getByRole("status")).toHaveText(
+        "Open a ChatGPT conversation to start exporting.",
+      );
       await page
-        .getByRole("button", { name: "Capture fixture and download Markdown" })
+        .getByRole("button", { name: "Export ChatGPT to Markdown" })
         .click();
       await expect(page.getByRole("status")).toHaveText(
-        "Open the POC-01 localhost fixture before capturing.",
+        "Open a ChatGPT conversation to start exporting.",
       );
       expect(errors).toEqual([]);
     } finally {
