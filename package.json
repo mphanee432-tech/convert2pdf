@@ -1,9 +1,10 @@
 {
   "name": "gpt-to-pdf",
-  "version": "0.0.1",
+  "version": "1.0.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "GPT to PDF extension initialization preview.",
+  "description": "Export ChatGPT conversations to PDF and Markdown locally. THIS EXTENSION IS FOR BETA TESTING.",
   "packageManager": "pnpm@12.6.0",
   "scripts": {
     "typecheck": "wxt prepare && tsc --noEmit",
@@ -11,6 +12,7 @@
     "format:check": "prettier --check entrypoints src tests experiments/poc-01/serve-fixture.mjs experiments/poc-01/fixture.html \"experiments/poc-02-03/*.{mjs,html,css}\" *.config.* package.json tsconfig.json",
     "test": "vitest run",
     "build": "wxt build -b chrome --mv3",
+    "zip": "wxt zip -b chrome --mv3",
     "test:e2e": "pnpm build && playwright test"
   },
   "dependencies": {

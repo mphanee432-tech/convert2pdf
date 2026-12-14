@@ -1021,4 +1021,22 @@ Executed [m4_01g_compare.mjs](file:///C:/Users/User/.gemini/antigravity/brain/e7
 - **Owner manual Windows Chrome verification (2026-12-13) & deferred defect:**
   - **Result:** **6/6 manual acceptance checks PASSED** (statistics accuracy, warning categorization, strict-mode blocking, normal/valid fallback export, print output exclusion, M7-01/Markdown regression); **targeted automated verification 15/15 PASSED**; **publication authorized**.
   - **Deferred Phase B defect — User prompt numbered-list omission (unresolved, subject to production release criteria):** During live manual verification, the original nine numbered requirements in a user prompt were missing from the exported PDF, accompanied by warning `"Unsupported content: List structure or numbering could not be represented."` and coverage `incomplete (unproven-edge)`. Strict mode correctly blocked both PDF and Markdown exports. Root cause and regression origin remain unverified; deferred to Phase B with owner approval.
-- **Publication & preserved state:** **M7-02 completed and publication authorized (2026-12-13).** M6-01 stash (`773bcf39afebcfa1f4659c35984f99012f9d3311`) and `AGENTS.md` (`D2284497DCE50824F34111C557BF1D01AC4C55C607C7D2B6A61CEC28044A8BFD`) remain untouched.
+- **Publication & preserved state:** **M7-02 completed and published at `877c15e` (2026-12-13).** M6-01 stash (`773bcf39afebcfa1f4659c35984f99012f9d3311`) and `AGENTS.md` (`D2284497DCE50824F34111C557BF1D01AC4C55C607C7D2B6A61CEC28044A8BFD`) remain untouched.
+
+
+### M7-03 — Lifecycle, preview hardening, and selection
+
+- **Baseline:** `feature/m4-pdf-export` @ `877c15e` (`feat(m7-02): add conversion statistics warnings and strict mode`).
+- **Implemented features (zero new dependencies, permissions, or UDM/IndexedDB schema changes):**
+  - `src/application/message-selection.ts`: pure `parseMessageSelection()` supporting single indices (`1`), comma lists (`1, 3, 5`), inclusive ranges (`1-3`), and mixed input (`1, 3-5, 8`); preserves ascending conversation order, deduplicates, enforces `MAX_SELECTED_MESSAGES = 2_000` (aligned with `DEFAULT_LIMITS.messages`), and rejects empty, malformed, zero, negative, reversed, unsafe, and oversized inputs with actionable errors.
+  - `entrypoints/popup/App.tsx`: validates `messages` scope input before ending any existing session or starting capture (never silently falling back to entire conversation); adds concise range guidance (`e.g. 1, 3-5`).
+  - `src/adapters/chatgpt/dynamic.ts`: emits explicit `"missing-content"` omission diagnostic when any requested `selectedMessageIndices` exceed observed conversation length (never silently omitting unlocated messages).
+  - `src/application/preview-lifecycle.ts` & `entrypoints/print-preview/App.tsx`: adds `createRenderGenerationGuard()` (`AbortController` passed to `reconstructDocumentToPrintHtml`, monotonic generation checks after every `await`, guaranteed revocation of uncommitted `blob:` URLs in `finally`), `createInFlightGuard()` + `printing` state preventing duplicate concurrent `handlePrint()` operations (`R14`), and `focus` / `visibilitychange` session revalidation (`R09` / `AC-18`) calling `invalidateSessionPreview()` to abort pending renders, clear DOM/styles/stats/warnings, revoke `blob:` URLs, and disable export when a session is cleared, cancelled, expired, or superseded.
+- **Targeted verification executed (2026-12-13):**
+  - `pnpm typecheck`: **PASS** (exit `0`).
+  - `pnpm lint` (ESLint + Prettier): **PASS** (exit `0`).
+  - Targeted Vitest unit tests (`tests/unit/m7-03-lifecycle-selection.test.ts`, `tests/unit/fidelity-strict-mode.test.ts`, `tests/unit/popup.test.tsx`): **`12/12` PASS** (`10.18 s`, exit `0`).
+  - `pnpm build`: **PASS** (`1.15 MB`, `3.61 s`, exit `0`, manifest `permissions: ["activeTab", "scripting"]` only).
+  - `git diff --check`: **PASS** (exit `0`).
+  - **Blocked / unexecuted browser check:** Windows physical RAM preflight measured **`931.80 MiB < 1,024 MiB`**; targeted installed-extension E2E (`pnpm exec playwright test tests/e2e/chatgpt-markdown.spec.js --grep "M7-03 E2E" --reporter=list`) was **not launched** after fixing its Playwright fixture signature.
+- **Publication & manual acceptance:** Retained locally unpublished pending RAM-unblocked execution of `M7-03 E2E`, owner manual Windows Chrome acceptance, and publication approval. Category D items remain pending separate owner review. M6-01 stash (`773bcf39afebcfa1f4659c35984f99012f9d3311`) and `AGENTS.md` (`D2284497DCE50824F34111C557BF1D01AC4C55C607C7D2B6A61CEC28044A8BFD`) remain untouched.
