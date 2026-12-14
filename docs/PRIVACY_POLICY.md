@@ -1,16 +1,16 @@
 # Privacy Policy — GPT to PDF
 
-**Effective date:** Pending V1 release approval
-**Applies to:** GPT to PDF Chrome Extension (Manifest V3)
+**Effective date:** December 14, 2026
+**Applies to:** GPT to PDF — Public Beta 1.0.0 Chrome Extension (Manifest V3)
 
 ## 1. Local-Only Processing
 
-GPT to PDF operates entirely locally inside your Chrome browser.
+GPT to PDF operates entirely locally inside your Chrome browser. When you initiate an export, accessible conversation content from the active tab is accessed, processed, and temporarily stored locally in your browser strictly to generate your requested PDF or Markdown file. Conversation content is **not** collected remotely by the developer.
 
 - **No remote backend:** Conversation text, code, mathematics, images, and exported documents are never uploaded to any developer server or third-party conversion service.
 - **No accounts or tracking:** The extension does not require sign-in and does not collect analytics, telemetry, crash reports, usage metrics, or browsing history.
 - **No external AI APIs:** Capture and export are deterministic and run locally without sending your content to any external AI service.
-- **No data sale or transfer:** Because the extension collects no user data, it never sells, rents, or transfers user data to third parties.
+- **No data sale or transfer:** Because conversation content is processed strictly locally and not collected remotely by the developer, the extension never sells, rents, or transfers user data to third parties.
 
 ## 2. Permissions Used
 
@@ -40,6 +40,8 @@ GPT to PDF does **not** request `cookies`, `history`, `debugger`, `tabs`, `webRe
 - Executable scripts, inline event handlers, and unsafe URL schemes are stripped or rejected.
 - All runtime libraries (React, Zod, fflate, KaTeX) are bundled locally inside the extension package; no remote code is ever loaded or executed.
 
-## 6. Contact
+## 6. Contact and Support
 
-For privacy questions or support regarding GPT to PDF, contact: `[Owner to insert support email or repository URL prior to Chrome Web Store submission]`.
+For privacy questions, bug reports, or support regarding GPT to PDF, use GitHub Issues: https://github.com/mphanee432-tech/convert2pdf/issues
+
+**Important:** GitHub Issues are public. Do **not** submit private conversations, personal data, API keys, credentials, cookies, session tokens, private exports, or screenshots containing sensitive information in public support requests.

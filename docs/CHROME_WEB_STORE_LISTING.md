@@ -75,9 +75,9 @@ Export user-selected accessible ChatGPT conversation content to local PDF or Mar
   - I do not sell or transfer user data to third parties: **Yes**
   - I do not use or transfer user data for purposes unrelated to the item's single purpose: **Yes**
   - I do not use or transfer user data to determine creditworthiness or for lending purposes: **Yes**
-- **Privacy Policy URL:** `OWNER TO SUPPLY` (public HTTPS link to reviewed `docs/PRIVACY_POLICY.md`)
-- **Support Contact:** `OWNER TO SUPPLY`
-- **GitHub Issues / Website URL:** `OWNER TO SUPPLY` (actual public repository link)
+- **Privacy Policy URL:** `https://mphanee432-tech.github.io/convert2pdf/PRIVACY_POLICY.html`
+- **Support URL:** `https://github.com/mphanee432-tech/convert2pdf/issues`
+- **Homepage / Website URL:** `https://mphanee432-tech.github.io/convert2pdf/` (Repository: `https://github.com/mphanee432-tech/convert2pdf`)
 
 ---
 
@@ -88,7 +88,7 @@ Before uploading the Chrome Web Store ZIP package (`.output/gpt-to-pdf-1.0.0-chr
 - [x] Extension toolbar & management icons (`16×16`, `32×32`, `48×48`, `128×128` PNG in `public/icon/`, registered in `manifest.icons` and `manifest.action.default_icon`); review store icon (`128×128` PNG) for third-party mark resemblance before submission.
 - [x] MIT License (`LICENSE`, `public/LICENSE`, `"license": "MIT"`, ADR 077) and `THIRD-PARTY-NOTICES.txt` bundled in ZIP.
 - [ ] Chrome Web Store screenshots (`1280×800` or `640×400` PNG/JPEG) capturing actual final Beta UI using synthetic, nonprivate content only.
-- [ ] Public HTTPS Privacy Policy URL hosting `docs/PRIVACY_POLICY.md`.
-- [ ] Real GitHub repository/Issues URL and developer support email/contact in `docs/PRIVACY_POLICY.md` and the Chrome Web Store dashboard.
+- [x] Public HTTPS Privacy Policy URL hosting `docs/PRIVACY_POLICY.md` (`https://mphanee432-tech.github.io/convert2pdf/PRIVACY_POLICY.html`).
+- [x] Public GitHub Issues support URL (`https://github.com/mphanee432-tech/convert2pdf/issues`) and homepage URL (`https://mphanee432-tech.github.io/convert2pdf/`); supply developer account email in the Chrome Web Store dashboard as required.
 
 Official guidance: https://developer.chrome.com/docs/webstore/cws-dashboard-distribution
