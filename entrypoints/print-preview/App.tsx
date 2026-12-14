@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
 import {
+  createInFlightGuard,
+  createRenderGenerationGuard,
+} from "../../src/application/preview-lifecycle";
+import {
   NativeDocumentStore,
   openPersistentDocumentReader,
 } from "../../src/infrastructure/storage";
@@ -175,10 +179,14 @@ export default function App() {
   );
   const [statistics, setStatistics] = useState<DocumentStatistics | null>(null);
   const [ready, setReady] = useState(false);
+  const [printing, setPrinting] = useState(false);
 
   const previewHostRef = useRef<HTMLDivElement | null>(null);
   const styleElRef = useRef<HTMLStyleElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
+  const renderGuardRef = useRef(createRenderGenerationGuard());
+  const printGuardRef = useRef(createInFlightGuard());
+  const revalidatingRef = useRef(false);
 
   const revokeAllObjectUrls = useCallback(() => {
     for (const url of objectUrlsRef.current) {
@@ -195,8 +203,21 @@ export default function App() {
     if (styleElRef.current) {
       styleElRef.current.textContent = "";
     }
+    setStatistics(null);
+    setWarningSummary(null);
+    setDiagnostics([]);
     setReady(false);
   }, [revokeAllObjectUrls]);
+
+  const invalidateSessionPreview = useCallback(
+    (result: Extract<SessionVerificationResult, { ok: false }>) => {
+      renderGuardRef.current.invalidate();
+      clearRenderedPreview();
+      setError(formatVerificationError(result));
+      setStatus("Capture session unavailable.");
+    },
+    [clearRenderedPreview],
+  );
 
   const verifyFinalizedSession = useCallback(
     async (query: {
@@ -257,7 +278,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    let cancelled = false;
+    const { id: genId, signal } = renderGuardRef.current.next();
+    const isStale = () => !renderGuardRef.current.isCurrent(genId);
 
     async function loadPreview() {
       const query = parseQuery();
@@ -274,34 +296,41 @@ export default function App() {
       setStatus("Verifying active capture session…");
 
       const swStatus = await verifyFinalizedSession(query);
-      if (cancelled) return;
+      if (isStale()) return;
       if (!swStatus.ok) {
-        clearRenderedPreview();
-        setError(formatVerificationError(swStatus));
-        setStatus("Capture session unavailable.");
+        invalidateSessionPreview(swStatus);
         return;
       }
 
       const store = new NativeDocumentStore();
       await store.open();
+      if (isStale()) {
+        store.close();
+        return;
+      }
+      const createdUrls: string[] = [];
+      let urlsCommitted = false;
       try {
         const reader = await openPersistentDocumentReader(store, {
           sessionId: query.sessionId,
           ownerId: browser.runtime.id,
           documentId: query.documentId,
         });
-        if (cancelled) return;
+        if (isStale()) return;
 
         // Resolve local binary assets into trusted extension-owned blob: URLs.
         // For SVGs, create an export-only theme-adapted Blob copy without mutating stored assets.
         const assetUrlMap = new Map<string, string>();
-        const createdUrls: string[] = [];
         for (const ref of reader.assets) {
+          if (isStale()) return;
           const blob = await reader.getAsset(ref.id);
+          if (isStale()) return;
           if (blob && blob.size === ref.bytes) {
             let renderBlob = blob;
             if (ref.kind === "svg" && ref.mime === "image/svg+xml") {
-              const adapted = adaptSvgForPdfTheme(await blob.text(), theme);
+              const svgSource = await blob.text();
+              if (isStale()) return;
+              const adapted = adaptSvgForPdfTheme(svgSource, theme);
               if (adapted.transformed) {
                 renderBlob = new Blob([adapted.svgText], {
                   type: "image/svg+xml",
@@ -313,10 +342,7 @@ export default function App() {
             assetUrlMap.set(ref.id, url);
           }
         }
-        if (cancelled) {
-          for (const url of createdUrls) URL.revokeObjectURL(url);
-          return;
-        }
+        if (isStale()) return;
 
         const autoFilename = buildSafePdfDocumentTitle(
           reader.header.metadata.title,
@@ -334,16 +360,15 @@ export default function App() {
           fontFamily,
           fontSizePt,
           includeMetadataHeader: true,
+          signal,
           resolveAssetSrc: (assetId) => assetUrlMap.get(assetId),
         });
-        if (cancelled) {
-          for (const url of createdUrls) URL.revokeObjectURL(url);
-          return;
-        }
+        if (isStale()) return;
 
         // Swap object URLs cleanly so previously created blobs are always revoked.
         revokeAllObjectUrls();
         for (const url of createdUrls) objectUrlsRef.current.add(url);
+        urlsCommitted = true;
 
         if (!styleElRef.current) {
           const styleEl = document.createElement("style");
@@ -369,7 +394,7 @@ export default function App() {
           const imgReadiness = await waitForPreviewImages(
             previewHostRef.current,
           );
-          if (cancelled) return;
+          if (isStale()) return;
           decodeFailedCount = imgReadiness.failedCount;
           const rendered = previewHostRef.current.firstElementChild;
           if (
@@ -377,7 +402,7 @@ export default function App() {
             rendered.querySelector("table.pdf-table")
           ) {
             await document.fonts.ready;
-            if (cancelled) return;
+            if (isStale()) return;
             markOversizedTableRows(
               rendered,
               pdfContentDimensions(
@@ -392,6 +417,7 @@ export default function App() {
             );
           }
         }
+        if (isStale()) return;
 
         const combinedDiagnostics: Diagnostic[] = [
           ...reconstructed.diagnostics,
@@ -444,7 +470,7 @@ export default function App() {
           );
         }
       } catch {
-        if (!cancelled) {
+        if (!isStale()) {
           clearRenderedPreview();
           setError(
             "Could not load the finalized capture from local extension storage.",
@@ -452,13 +478,18 @@ export default function App() {
           setStatus("Print preview failed.");
         }
       } finally {
+        if (!urlsCommitted) {
+          for (const url of createdUrls) URL.revokeObjectURL(url);
+        }
         store.close();
       }
     }
 
     void loadPreview();
     return () => {
-      cancelled = true;
+      if (renderGuardRef.current.isCurrent(genId)) {
+        renderGuardRef.current.invalidate();
+      }
     };
   }, [
     paperSize,
@@ -468,9 +499,42 @@ export default function App() {
     fontFamily,
     fontSizePt,
     clearRenderedPreview,
+    invalidateSessionPreview,
     revokeAllObjectUrls,
     verifyFinalizedSession,
   ]);
+
+  useEffect(() => {
+    async function revalidateOnReturn() {
+      if (revalidatingRef.current) return;
+      const query = parseQuery();
+      if (!query) return;
+      revalidatingRef.current = true;
+      try {
+        const stillActive = await verifyFinalizedSession(query);
+        if (!stillActive.ok) {
+          invalidateSessionPreview(stillActive);
+        }
+      } finally {
+        revalidatingRef.current = false;
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void revalidateOnReturn();
+      }
+    };
+    const onFocus = () => {
+      void revalidateOnReturn();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [invalidateSessionPreview, verifyFinalizedSession]);
 
   useEffect(() => {
     const onUnload = () => revokeAllObjectUrls();
@@ -496,37 +560,42 @@ export default function App() {
   });
 
   async function handlePrint() {
-    const query = parseQuery();
-    if (!query) return;
-    const stillActive = await verifyFinalizedSession(query);
-    if (!stillActive.ok) {
-      clearRenderedPreview();
-      setError(formatVerificationError(stillActive));
-      setStatus("Capture session unavailable.");
-      return;
-    }
-    const printDecision = evaluateStrictModePolicy({
-      strictMode,
-      sessionValid: true,
-      coverage: coverage ?? stillActive.status.coverage,
-      scope: docScope,
-      stopReason: stillActive.status.stopReason ?? docStopReason,
-      diagnostics,
-    });
-    if (!printDecision.allowed) {
-      setStatus(
-        `Export blocked by strict mode: ${printDecision.blockingReasons.join(" ")}`,
+    if (!printGuardRef.current.tryEnter()) return;
+    setPrinting(true);
+    try {
+      const query = parseQuery();
+      if (!query) return;
+      const stillActive = await verifyFinalizedSession(query);
+      if (!stillActive.ok) {
+        invalidateSessionPreview(stillActive);
+        return;
+      }
+      const printDecision = evaluateStrictModePolicy({
+        strictMode,
+        sessionValid: true,
+        coverage: coverage ?? stillActive.status.coverage,
+        scope: docScope,
+        stopReason: stillActive.status.stopReason ?? docStopReason,
+        diagnostics,
+      });
+      if (!printDecision.allowed) {
+        setStatus(
+          `Export blocked by strict mode: ${printDecision.blockingReasons.join(" ")}`,
+        );
+        return;
+      }
+      const safePrintTitle = buildSafePdfDocumentTitle(
+        filename.trim() ? filename : defaultTitleRef.current,
       );
-      return;
+      document.title = safePrintTitle;
+      setStatus(
+        "Print dialog opened. Complete Save as PDF in Chrome to save the file.",
+      );
+      window.print();
+    } finally {
+      printGuardRef.current.exit();
+      setPrinting(false);
     }
-    const safePrintTitle = buildSafePdfDocumentTitle(
-      filename.trim() ? filename : defaultTitleRef.current,
-    );
-    document.title = safePrintTitle;
-    setStatus(
-      "Print dialog opened. Complete Save as PDF in Chrome to save the file.",
-    );
-    window.print();
   }
 
   function renderWarningItems(items: readonly StructuredWarning[]) {
@@ -649,7 +718,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => void handlePrint()}
-          disabled={!ready || !strictDecision.allowed}
+          disabled={!ready || printing || !strictDecision.allowed}
         >
           Print / Save as PDF
         </button>

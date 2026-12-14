@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
+import { parseMessageSelection } from "../../src/application/message-selection";
 import {
   evaluateStrictModePolicy,
   StrictModeBlockedError,
@@ -20,11 +21,26 @@ import {
   NativeDocumentStore,
   openPersistentDocumentReader,
 } from "../../src/infrastructure/storage";
-import { captureActiveFixture } from "../../src/poc-01/capture";
-import { requestMarkdownDownload } from "../../src/poc-01/download";
-import { toMarkdown } from "../../src/poc-01/markdown";
 import { safeHttpUrl } from "../../src/poc-01/udm";
-import { openConversationCapture } from "../../src/poc-02-03/chrome-source";
+
+const UNSUPPORTED_SITE_MESSAGE =
+  "Open a ChatGPT conversation to start exporting.";
+
+function isSupportedChatGPTUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    return (
+      url.protocol === "https:" &&
+      url.origin === "https://chatgpt.com" &&
+      !url.username &&
+      !url.password &&
+      /^(?:\/g\/[a-z0-9][a-z0-9_-]*)?\/c\/[a-z0-9-]+\/?$/iu.test(url.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 type SwStatusResponse =
   | {
@@ -184,7 +200,21 @@ export default function App() {
         type: "capture:status",
         ...(sessionId ? { sessionId } : {}),
       });
-      if (!mounted.current || !res?.ok) return;
+      if (!mounted.current) return;
+      if (!res?.ok) {
+        try {
+          const [tab] = await browser.tabs.query({
+            active: true,
+            lastFocusedWindow: true,
+          });
+          if (mounted.current && !isSupportedChatGPTUrl(tab?.url)) {
+            setStatus(UNSUPPORTED_SITE_MESSAGE);
+          }
+        } catch {
+          // Best-effort unsupported-site hint.
+        }
+        return;
+      }
 
       if (res.status === "active") {
         setActiveJob({
@@ -321,6 +351,19 @@ export default function App() {
 
       autoDownloadSession.current = null;
       setReadyJob(null);
+      try {
+        const [tab] = await browser.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        if (mounted.current) {
+          setStatus(
+            isSupportedChatGPTUrl(tab?.url) ? "" : UNSUPPORTED_SITE_MESSAGE,
+          );
+        }
+      } catch {
+        // Best-effort unsupported-site hint when idle.
+      }
     } catch {
       stopPolling();
       if (mounted.current) {
@@ -339,37 +382,6 @@ export default function App() {
     };
   }, []);
 
-  async function capture() {
-    if (busy.current) return;
-    busy.current = true;
-    setRunning(true);
-    setStatus("Capturing the fixture…");
-    setWarnings([]);
-    try {
-      const document = await captureActiveFixture();
-      const messages = [
-        ...new Set(document.diagnostics.map(({ message }) => message)),
-      ];
-      requestMarkdownDownload(toMarkdown(document));
-      setWarnings(messages);
-      setStatus(
-        messages.length
-          ? "Download requested with omissions or fallbacks. Check Chrome Downloads."
-          : "Download requested. Check Chrome Downloads.",
-      );
-    } catch (error) {
-      const message =
-        error instanceof Error &&
-        !/^(Cannot access|No tab|No document|The tab)/u.test(error.message)
-          ? error.message
-          : "Chrome could not access the fixture. Open it and use the toolbar popup.";
-      setStatus(message);
-    } finally {
-      busy.current = false;
-      setRunning(false);
-    }
-  }
-
   async function captureChatGPT() {
     if (busy.current) return;
     busy.current = true;
@@ -382,10 +394,22 @@ export default function App() {
         lastFocusedWindow: true,
       });
       if (tab?.id === undefined || !tab.url || !safeHttpUrl(tab.url)) {
-        setStatus("Open an active ChatGPT conversation tab and try again.");
+        setStatus(UNSUPPORTED_SITE_MESSAGE);
         busy.current = false;
         setRunning(false);
         return;
+      }
+
+      let selectedIndices: number[] | undefined;
+      if (scope === "messages") {
+        const parsed = parseMessageSelection(messageFilter);
+        if (!parsed.ok) {
+          setStatus(parsed.error);
+          busy.current = false;
+          setRunning(false);
+          return;
+        }
+        selectedIndices = parsed.indices;
       }
 
       if (readyJob) {
@@ -396,11 +420,6 @@ export default function App() {
         });
         setReadyJob(null);
       }
-
-      const indices = messageFilter
-        .split(",")
-        .map((part) => Number(part.trim()))
-        .filter((n) => Number.isInteger(n) && n > 0);
 
       const sessionId = crypto.randomUUID();
       const jobId = crypto.randomUUID();
@@ -415,7 +434,7 @@ export default function App() {
         scope,
         sourceUrl: tab.url,
         adapter: "chatgpt",
-        ...(scope === "messages" ? { selectedMessageIndices: indices } : {}),
+        ...(selectedIndices ? { selectedMessageIndices: selectedIndices } : {}),
       });
 
       if (!started?.ok) {
@@ -540,12 +559,27 @@ export default function App() {
           <input
             type="text"
             aria-label="Message numbers"
-            placeholder="e.g. 1, 3"
+            placeholder="e.g. 1, 3-5"
+            title="Enter 1-based message numbers or ranges (for example: 1, 3-5)"
             disabled={running}
             value={messageFilter}
             onChange={(e) => setMessageFilter(e.target.value)}
           />
         )}
+        <ol
+          aria-label="Capture precautions"
+          style={{
+            color: "#d32f2f",
+            fontWeight: 700,
+            margin: "8px 0",
+            paddingLeft: "18px",
+            overflowWrap: "break-word",
+            whiteSpace: "normal",
+          }}
+        >
+          <li>Kindly scroll to the top of the page and then capture.</li>
+          <li>Keep the capturing tab open while capture is on-going.</li>
+        </ol>
         <button type="button" disabled={running} onClick={captureChatGPT}>
           Export ChatGPT to Markdown
         </button>
@@ -589,25 +623,6 @@ export default function App() {
           ))}
         </ul>
       )}
-      <section aria-label="Developer fixtures">
-        <p>Capture is available for the POC-01 localhost fixture.</p>
-        <button type="button" disabled={running} onClick={capture}>
-          Capture fixture and download Markdown
-        </button>
-        <button
-          type="button"
-          disabled={running}
-          onClick={() => {
-            void openConversationCapture().catch(() => {
-              setStatus(
-                "Open an exact POC-02/03 fixture URL in the active tab first.",
-              );
-            });
-          }}
-        >
-          Capture synthetic conversation
-        </button>
-      </section>
     </main>
   );
 }

@@ -506,3 +506,152 @@ test("R4B TERM-01–08: terminal seal protects persisted content and stops at th
     expect(result.scrollCalls.every((top) => top === 0)).toBe(true);
   }
 });
+
+test("Rule A viewport-gated flush: accepts late interior hydration below viewport in a 7-message initial window while still rejecting interior insertion inside already-acknowledged prefix", async ({
+  page,
+}) => {
+  await mount(
+    page,
+    '<div id="host" style="height:600px;overflow:auto;overflow-anchor:none"><div id="window"></div></div>',
+  );
+
+  // 1. Reproduce live 7-message initial window where M2..M7 extend far below the 600px viewport.
+  //    Previously, after 2 unchanged downward steps inside M2, M1..M6 were prematurely acknowledged
+  //    even though M3..M6 had never entered the viewport; late hydration of m5b between m5 and m6
+  //    then failed with `unexpected-insertion ... processed prefix affected true, insertion interior`.
+  const lateHydration = await page.evaluate(async (url) => {
+    const host = document.getElementById("host");
+    const win = document.getElementById("window");
+    let hydrated = false;
+    let acksAtHydration = null;
+    const ack = [];
+
+    const heights = {
+      m1: 200,
+      m2: 2400,
+      m3: 400,
+      m4: 400,
+      m5: 400,
+      m5b: 300,
+      m6: 400,
+      m7: 400,
+    };
+    let lastKey = "";
+    const render = () => {
+      const top = Math.round(host.scrollTop);
+      if (!hydrated && top >= 2200) {
+        hydrated = true;
+        acksAtHydration = [...ack];
+      }
+      const ids = hydrated
+        ? ["m1", "m2", "m3", "m4", "m5", "m5b", "m6", "m7"]
+        : ["m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+      const key = ids.join(",");
+      if (key === lastKey) return;
+      lastKey = key;
+      win.innerHTML = ids
+        .map((id) => {
+          const num = Number.parseInt(id.slice(1), 10);
+          const role =
+            id === "m5b" ? "assistant" : num % 2 ? "user" : "assistant";
+          return `<article data-testid="conversation-turn-${id}" style="min-height:${heights[id]}px"><div data-message-author-role="${role}" data-message-id="${id}"><p>Body ${id}</p></div></article>`;
+        })
+        .join("");
+    };
+    host.scrollTop = 0;
+    render();
+    host.addEventListener("scroll", render);
+    const { captureDynamicChatGPT } = await import(url);
+    const cap = await captureDynamicChatGPT(document, {
+      limits: { sampleMs: 20, waitMs: 1_200, timeMs: 10_000, steps: 80 },
+      async onPersistBlock({ block }) {
+        ack.push(block.provenance.sourceId);
+      },
+    });
+    host.removeEventListener("scroll", render);
+    return {
+      reason: cap.reason,
+      coverage: cap.coverage,
+      ack,
+      acksAtHydration,
+      peakRetainedBlocks: cap.peakRetainedBlocks,
+      orderingDetail:
+        cap.diagnostics.find((d) => d.code === "ordering-detail")?.message ??
+        null,
+    };
+  }, moduleUrl);
+
+  expect(lateHydration.reason, JSON.stringify(lateHydration)).toBe(
+    "unproven-edge",
+  );
+  expect(lateHydration.coverage).toBe("unknown");
+  expect(lateHydration.acksAtHydration).not.toContain("m6");
+  expect(lateHydration.ack).toEqual([
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5",
+    "m5b",
+    "m6",
+    "m7",
+  ]);
+  expect(lateHydration.peakRetainedBlocks).toBeLessThanOrEqual(8);
+
+  // 2. Adversarial check: once m1 and m2 HAVE passed above the viewport and been acknowledged,
+  //    an interior insertion m1b between m1 and m2 MUST still hard-fail with ordering-conflict.
+  const postAckConflict = await page.evaluate(async (url) => {
+    const host = document.getElementById("host");
+    const win = document.getElementById("window");
+    let injected = false;
+    const ack = [];
+
+    const render = () => {
+      const ids = injected
+        ? ["m1", "m1b", "m2", "m3", "m4", "m5", "m6", "m7"]
+        : ["m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+      win.innerHTML =
+        ids
+          .map((id) => {
+            const num = Number.parseInt(id.slice(1), 10);
+            const role =
+              id === "m1b" ? "assistant" : num % 2 ? "user" : "assistant";
+            return `<article data-testid="conversation-turn-${id}" style="min-height:260px"><div data-message-author-role="${role}" data-message-id="${id}"><p>Body ${id}</p></div></article>`;
+          })
+          .join("") + '<div style="height:2400px"></div>';
+    };
+    const onScroll = () => {
+      if (!injected && ack.includes("m2")) {
+        injected = true;
+        render();
+      }
+    };
+    host.scrollTop = 0;
+    render();
+    host.addEventListener("scroll", onScroll);
+    const { captureDynamicChatGPT } = await import(url);
+    const cap = await captureDynamicChatGPT(document, {
+      limits: { sampleMs: 20, waitMs: 1_200, timeMs: 10_000, steps: 80 },
+      async onPersistBlock({ block }) {
+        ack.push(block.provenance.sourceId);
+      },
+    });
+    host.removeEventListener("scroll", onScroll);
+    return {
+      reason: cap.reason,
+      ack,
+      orderingDetail:
+        cap.diagnostics.find((d) => d.code === "ordering-detail")?.message ??
+        null,
+    };
+  }, moduleUrl);
+
+  expect(postAckConflict.reason, JSON.stringify(postAckConflict)).toBe(
+    "ordering-conflict",
+  );
+  expect(postAckConflict.orderingDetail).toContain("unexpected-insertion");
+  expect(postAckConflict.orderingDetail).toContain(
+    "processed prefix affected true",
+  );
+  expect(postAckConflict.orderingDetail).toContain("insertion interior");
+});

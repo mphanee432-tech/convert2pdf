@@ -1,6 +1,8 @@
 import { browser } from "wxt/browser";
 import { captureDynamicChatGPT } from "../src/adapters/chatgpt/dynamic";
 import { buildTextSelectionSnapshot } from "../src/adapters/chatgpt/selection";
+import { encodeChunkToSegments } from "../src/application/chunk-transfer";
+import { checkMessageBounds } from "../src/application/messages";
 import type { AssetReference, Block, CaptureScope } from "../src/document";
 import { safeHttpUrl } from "../src/poc-01/udm";
 
@@ -24,6 +26,18 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + step));
   }
   return btoa(binary);
+}
+
+// Rejection codes indicating the session was already intentionally cancelled or ended in the SW.
+const SW_CANCELLED_REJECTION_CODES: ReadonlySet<string> = new Set([
+  "capture-not-active",
+  "session-mismatch",
+  "session-not-active",
+  "cancelled",
+]);
+
+function normalizeRejectionCode(code: string | undefined): string {
+  return code && /^[a-z0-9-]{2,64}$/u.test(code) ? code : "sw-rejected";
 }
 
 async function sendToSw(message: Record<string, unknown>): Promise<SwResponse> {
@@ -69,6 +83,46 @@ async function sendAssetToSw(
     if (!partAck.ok) return partAck;
   }
   return { ok: true };
+}
+
+// ADR 076: Send normal capture:chunk when within MESSAGE_BOUNDS; otherwise
+// stream bounded capture:chunk-part segments sequentially with SHA-256 verification.
+async function sendChunkToSw(
+  job: ChatGPTJobParams,
+  sequence: number,
+  block: Block,
+): Promise<SwResponse> {
+  const chunk = {
+    chunkIndex: sequence,
+    blocks: [block],
+  };
+  const directMsg = {
+    type: "capture:chunk" as const,
+    sessionId: job.sessionId,
+    jobId: job.jobId,
+    documentId: job.documentId,
+    sequence,
+    chunk,
+  };
+  if (checkMessageBounds(directMsg)) {
+    return sendToSw(directMsg);
+  }
+  const encoded = await encodeChunkToSegments({
+    sessionId: job.sessionId,
+    jobId: job.jobId,
+    documentId: job.documentId,
+    sequence,
+    chunk,
+  });
+  if (!encoded.ok) {
+    return { ok: false, code: encoded.code };
+  }
+  let lastAck: SwResponse = { ok: false, code: "chunk-rejected" };
+  for (const segment of encoded.segments) {
+    lastAck = await sendToSw(segment);
+    if (!lastAck.ok) return lastAck;
+  }
+  return lastAck;
 }
 
 async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
@@ -146,6 +200,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         ? new Set(job.selectedMessageIndices ?? [])
         : undefined;
     let swRejected = false;
+    let swRejectionCode: string | undefined;
     const ac = new AbortController();
     let heartbeatSequence = 0;
     let lastHeartbeatInfo: {
@@ -186,6 +241,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
       });
       if (!ack.ok && !ac.signal.aborted) {
         swRejected = true;
+        swRejectionCode ??= ack.code ?? "sw-rejected";
         ac.abort();
       }
     }
@@ -195,10 +251,11 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         window.clearInterval(heartbeatTimer);
         return;
       }
+      const elapsedMs = Math.round(performance.now() - startedAt);
       void sendHeartbeat({
         ...lastHeartbeatInfo,
         tabHidden: document.visibilityState === "hidden",
-        elapsedMs: Math.round(performance.now() - startedAt),
+        elapsedMs,
       });
     }, 10_000);
 
@@ -225,23 +282,19 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
             const assetAck = await sendAssetToSw(job, ref, blob);
             if (!assetAck.ok) {
               swRejected = true;
+              swRejectionCode ??= assetAck.code ?? "asset-rejected";
               ac.abort();
               throw new Error(assetAck.code ?? "asset-rejected");
             }
           }
-          const chunkAck = await sendToSw({
-            type: "capture:chunk",
-            sessionId: job.sessionId,
-            jobId: job.jobId,
-            documentId: job.documentId,
-            sequence: entry.sequence,
-            chunk: {
-              chunkIndex: entry.sequence,
-              blocks: [entry.block],
-            },
-          });
+          const chunkAck = await sendChunkToSw(
+            job,
+            entry.sequence,
+            entry.block,
+          );
           if (!chunkAck.ok) {
             swRejected = true;
+            swRejectionCode ??= chunkAck.code ?? "chunk-rejected";
             ac.abort();
             throw new Error(chunkAck.code ?? "chunk-rejected");
           }
@@ -262,7 +315,20 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
       window.clearInterval(heartbeatTimer);
     }
 
-    if (swRejected || res.reason === "cancelled") return;
+    if (swRejected) {
+      if (
+        swRejectionCode &&
+        !SW_CANCELLED_REJECTION_CODES.has(swRejectionCode)
+      ) {
+        const safeCode = normalizeRejectionCode(swRejectionCode);
+        await fail(
+          safeCode,
+          `Capture stopped after background worker rejected progress or data (${safeCode}).`,
+        );
+      }
+      return;
+    }
+    if (res.reason === "cancelled") return;
 
     if (res.trace) {
       await sendToSw({

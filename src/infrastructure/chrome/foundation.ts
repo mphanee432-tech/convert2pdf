@@ -1,7 +1,8 @@
 import { browser } from "wxt/browser";
 import type { Browser } from "wxt/browser";
 import {
-  checkMessageBounds,
+  ChunkTransferAssembler,
+  diagnoseMessageBoundsViolation,
   extensionMessageSchema,
   isAllowedMessageSender,
   SessionLifecycleManager,
@@ -133,12 +134,14 @@ export function registerFoundation(): void {
   let queue = Promise.resolve();
   let pendingMessages = 0;
   const pendingAssets = new Map<string, PendingAssetTransfer>();
+  const pendingChunks = new ChunkTransferAssembler();
   const sessionAssetBytes = new Map<string, number>();
 
   function clearSessionTransfers(sessionId: string) {
     for (const [key, entry] of pendingAssets) {
       if (entry.sessionId === sessionId) pendingAssets.delete(key);
     }
+    pendingChunks.clearSession(sessionId);
     sessionAssetBytes.delete(sessionId);
   }
 
@@ -487,7 +490,8 @@ export function registerFoundation(): void {
     if (sender.role === "content-script" && !record?.job.source)
       return rejected("unbound-source");
     if (
-      request.type === "capture:chunk" &&
+      (request.type === "capture:chunk" ||
+        request.type === "capture:chunk-part") &&
       record &&
       sender.role === "content-script"
     ) {
@@ -500,7 +504,9 @@ export function registerFoundation(): void {
       expected.lastValidatedDigest = checkpoint.lastChunkDigest;
     }
     const validated = validateExtensionMessage(raw, sender, expected);
-    if (!validated.ok) return rejected(validated.code);
+    if (!validated.ok) {
+      return rejected(validated.code);
+    }
     const message = validated.message;
     const now = Date.now();
 
@@ -575,6 +581,44 @@ export function registerFoundation(): void {
       switch (message.type) {
         case "capture:chunk": {
           const ack = await store.appendChunkAtomic({ ...message, ...context });
+          if (active?.sessionId === sessionId) {
+            const persisted = message.sequence + 1;
+            activeProgress = {
+              traversalPhase: "extracting",
+              capturedUnits: Math.max(
+                activeProgress?.capturedUnits ?? 0,
+                persisted,
+              ),
+              chunksPersisted: persisted,
+              ...(activeProgress?.tabHidden !== undefined
+                ? { tabHidden: activeProgress.tabHidden }
+                : {}),
+              elapsedMs: activeProgress?.elapsedMs ?? 0,
+            };
+          }
+          return {
+            ...accepted,
+            ack,
+          };
+        }
+        case "capture:chunk-part": {
+          if (active?.sessionId !== sessionId) {
+            return rejected("capture-not-active");
+          }
+          const step = await pendingChunks.receive(message);
+          if (!step.ok) {
+            return rejected(step.code);
+          }
+          if (!step.complete) {
+            return { ...accepted, staged: true, partIndex: step.partIndex };
+          }
+          const ack = await store.appendChunkAtomic({
+            ...context,
+            jobId: message.jobId,
+            documentId: message.documentId,
+            sequence: message.sequence,
+            chunk: step.chunk,
+          });
           if (active?.sessionId === sessionId) {
             const persisted = message.sequence + 1;
             activeProgress = {
@@ -853,7 +897,8 @@ export function registerFoundation(): void {
       respond(rejected("unauthorized-sender"));
       return;
     }
-    if (!checkMessageBounds(message) || pendingMessages >= 32) {
+    const boundsViolation = diagnoseMessageBoundsViolation(message);
+    if (boundsViolation !== null || pendingMessages >= 32) {
       respond(rejected("message-budget-exceeded"));
       return;
     }

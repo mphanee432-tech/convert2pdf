@@ -44,8 +44,18 @@ export function readMath(
   }
 
   // Renderer twins can be hidden from ordinary text traversal. Bound their raw DOM before inspecting it.
+  // For KaTeX, skip descending into the decorative visual twin (.katex-html) which readMath() never parses,
+  // while keeping .katex-mathml and all semantic MathML/LaTeX descendants strictly bounded.
   let nodes = 0;
   let units = 0;
+  function isDecorativeKatexHtmlTwin(node: Node): boolean {
+    return (
+      katex &&
+      node instanceof Element &&
+      node.classList.contains("katex-html") &&
+      Boolean(node.parentElement?.classList.contains("katex"))
+    );
+  }
   function bounded(node: Node, depth: number): boolean {
     signal?.throwIfAborted();
     const size = node.nodeName.length + (node.nodeValue?.length ?? 0);
@@ -53,6 +63,9 @@ export function readMath(
     budget.units -= size;
     budget.nodes--;
     if (++nodes > 4096 || budget.nodes < 0 || depth > 32) return false;
+    if (isDecorativeKatexHtmlTwin(node)) {
+      return units <= 65_536 && budget.units >= 0;
+    }
     if (node instanceof Element) {
       if (node.attributes.length > 32) return false;
       for (const attr of node.attributes) {

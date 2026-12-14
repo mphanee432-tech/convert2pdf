@@ -134,6 +134,72 @@ const headings: ReadonlyMap<string, 1 | 2 | 3 | 4 | 5 | 6> = new Map([
   ["h6", 6],
 ]);
 
+export type OrderedListNumberingResolution =
+  | { kind: "native"; start: number }
+  | { kind: "explicit-fallback"; itemNumbers: number[] }
+  | { kind: "unsupported" };
+
+export function resolveOrderedListNumbering(input: {
+  ordered: boolean;
+  reversed: boolean;
+  startAttr: string | null;
+  domStart?: number;
+  itemValueAttrs: readonly (string | null)[];
+}): OrderedListNumberingResolution {
+  if (!input.ordered) return { kind: "native", start: 1 };
+  if (input.reversed) return { kind: "unsupported" };
+
+  const trimmedStart = input.startAttr?.trim() ?? "";
+  let baseStart = 1;
+  if (trimmedStart !== "") {
+    if (!/^[+-]?\d+$/u.test(trimmedStart)) return { kind: "unsupported" };
+    baseStart = Number.parseInt(trimmedStart, 10);
+  } else if (
+    typeof input.domStart === "number" &&
+    Number.isInteger(input.domStart)
+  ) {
+    baseStart = input.domStart;
+  }
+
+  if (
+    !Number.isInteger(baseStart) ||
+    baseStart < -999_999_999 ||
+    baseStart > 999_999_999
+  ) {
+    return { kind: "unsupported" };
+  }
+
+  const resolvedNumbers: number[] = [];
+  let nextExpected = baseStart;
+  for (const rawVal of input.itemValueAttrs) {
+    const trimmed = rawVal?.trim() ?? "";
+    if (trimmed !== "") {
+      if (!/^[+-]?\d+$/u.test(trimmed)) return { kind: "unsupported" };
+      const parsed = Number.parseInt(trimmed, 10);
+      if (
+        !Number.isInteger(parsed) ||
+        parsed < -999_999_999 ||
+        parsed > 999_999_999
+      ) {
+        return { kind: "unsupported" };
+      }
+      resolvedNumbers.push(parsed);
+      nextExpected = parsed + 1;
+    } else {
+      resolvedNumbers.push(nextExpected);
+      nextExpected++;
+    }
+  }
+
+  if (resolvedNumbers.length === 0) return { kind: "unsupported" };
+  const first = resolvedNumbers[0]!;
+  const isContiguous = resolvedNumbers.every((n, idx) => n === first + idx);
+  if (isContiguous && first >= 1 && first <= 999_999_999) {
+    return { kind: "native", start: first };
+  }
+  return { kind: "explicit-fallback", itemNumbers: resolvedNumbers };
+}
+
 export function captureChatGPTDocument(
   source: Document = document,
   signal?: AbortSignal,
@@ -142,6 +208,7 @@ export function captureChatGPTDocument(
     beforeMessage?: (
       message: Element,
       walk: (parent: Node, visit: (node: Node) => boolean) => void,
+      sourceId?: string,
     ) => void;
     assets?: AssetCollector;
     batch?: ExtractionBatch;
@@ -158,12 +225,12 @@ export function captureChatGPTDocument(
   const documentId = crypto.randomUUID();
   const capturedAt = new Date().toISOString();
   let order = 0;
-  const mathBudget = { nodes: 16_384, units: 262_144 };
   const observed = observeChatGPT(
     source,
     signal,
     (message, metadata, context) => {
       const { walk, count, isControl, isTurnAction } = context;
+      const mathBudget = { nodes: 16_384, units: 262_144 };
       const msgDiags: Diagnostic[] = [];
       const msgDiagKeys = new Set<string>();
       const issue = (code: string, msg: string) => {
@@ -180,7 +247,7 @@ export function captureChatGPTDocument(
       if (metadata.sourceId) {
         diagnosticsByMessageId.set(metadata.sourceId, msgDiags);
       }
-      traversal?.beforeMessage?.(message, walk);
+      traversal?.beforeMessage?.(message, walk, metadata.sourceId);
       const isAcknowledged = Boolean(
         metadata.sourceId && traversal?.acknowledgedIds?.has(metadata.sourceId),
       );
@@ -222,9 +289,18 @@ export function captureChatGPTDocument(
         };
       }
 
-      function unsupported(element: Element, reason: string): Block {
+      function unsupported(
+        element: Element,
+        reason: string,
+        inertText?: string,
+      ): Block {
         issue("unsupported-content", reason);
-        return { ...base(element, true), type: "unsupported", reason };
+        return {
+          ...base(element, true),
+          type: "unsupported",
+          reason,
+          ...(inertText ? { inertText: inertText.slice(0, 100_000) } : {}),
+        };
       }
 
       const citationSelector = [
@@ -1421,9 +1497,10 @@ export function captureChatGPTDocument(
         let area = 0;
         let invalid = false;
 
-        function row(element: Element) {
+        function row(rowEl: Element, remainingGroupRows?: number) {
           const cells: TableCell[] = [];
-          direct(element, (node) => {
+          direct(rowEl, (node) => {
+            if (node.nodeType === Node.COMMENT_NODE) return;
             if (
               node.nodeType === Node.TEXT_NODE &&
               !/[^\t\r\n\f ]/u.test(node.nodeValue ?? "")
@@ -1433,10 +1510,23 @@ export function captureChatGPTDocument(
               invalid = true;
               return;
             }
-            const rowSpan = Number(node.getAttribute("rowspan") ?? 1);
+            const rawRowSpanAttr = node.getAttribute("rowspan");
+            let rowSpan = Number(rawRowSpanAttr ?? 1);
+            // M6-02 D04: HTML5 rowspan="0" spans all remaining rows in the current row group.
+            if (
+              rawRowSpanAttr !== null &&
+              rawRowSpanAttr.trim() === "0" &&
+              remainingGroupRows !== undefined &&
+              remainingGroupRows >= 1
+            ) {
+              rowSpan = remainingGroupRows;
+            } else if (rowSpan !== node.rowSpan) {
+              invalid = true;
+              return;
+            }
             const colSpan = Number(node.getAttribute("colspan") ?? 1);
             if (
-              rowSpan !== node.rowSpan ||
+              !Number.isInteger(rowSpan) ||
               rowSpan < 1 ||
               rowSpan > 256 ||
               colSpan !== node.colSpan ||
@@ -1461,7 +1551,17 @@ export function captureChatGPTDocument(
           rows.push(cells);
         }
 
+        // Count direct <tr> children on <table> for D04 rowspan="0" outside explicit row groups.
+        const directTableRows: Element[] = [];
         direct(element, (node) => {
+          if (node instanceof Element && node.matches("tr")) {
+            directTableRows.push(node);
+          }
+        });
+        let directRowIdx = 0;
+
+        direct(element, (node) => {
+          if (node.nodeType === Node.COMMENT_NODE) return;
           if (
             node.nodeType === Node.TEXT_NODE &&
             !/[^\t\r\n\f ]/u.test(node.nodeValue ?? "")
@@ -1471,18 +1571,33 @@ export function captureChatGPTDocument(
             invalid = true;
             return;
           }
-          if (node.matches("tr")) row(node);
-          else if (node.matches("thead, tbody, tfoot")) {
+          // M6-02 D05: Ignore <colgroup> / <col> column metadata elements cleanly.
+          if (node.matches("colgroup, col")) return;
+          if (node.matches("tr")) {
+            const remaining = Math.max(
+              1,
+              directTableRows.length - directRowIdx,
+            );
+            directRowIdx++;
+            row(node, remaining);
+          } else if (node.matches("thead, tbody, tfoot")) {
             const firstRow = rows.length;
+            const groupTrs: Element[] = [];
             direct(node, (child) => {
-              if (child instanceof Element && child.matches("tr")) row(child);
-              else if (
+              if (child.nodeType === Node.COMMENT_NODE) return;
+              if (child instanceof Element && child.matches("tr")) {
+                groupTrs.push(child);
+              } else if (
                 child instanceof Element ||
                 (child.nodeType === Node.TEXT_NODE &&
                   /[^\t\r\n\f ]/u.test(child.nodeValue ?? ""))
-              )
+              ) {
                 invalid = true;
+              }
             });
+            for (let i = 0; i < groupTrs.length; i++) {
+              row(groupTrs[i]!, groupTrs.length - i);
+            }
             if (
               rows
                 .slice(firstRow)
@@ -1639,36 +1754,127 @@ export function captureChatGPTDocument(
         }
         if (element.matches("ol, ul")) {
           const ordered = element.matches("ol");
-          const start = ordered
-            ? Number(element.getAttribute("start") ?? 1)
-            : 1;
           const items: Block[][] = [];
-          let invalid =
-            element.hasAttribute("reversed") ||
-            (element instanceof HTMLOListElement && start !== element.start) ||
-            !Number.isInteger(start) ||
-            start < 1 ||
-            start > 999_999_999;
-          direct(element, (node) => {
-            if (
-              node.nodeType === Node.TEXT_NODE &&
-              !/[^\t\r\n\f ]/u.test(node.nodeValue ?? "")
-            )
-              return;
-            if (
-              !(node instanceof Element) ||
-              !node.matches("li") ||
-              node.hasAttribute("value")
-            )
-              invalid = true;
-            else items.push(nonempty(node));
-          });
-          if (invalid || !items.length)
+          const itemValueAttrs: (string | null)[] = [];
+          let structureInvalid = false;
+
+          const collectListChildren = (container: Element) => {
+            direct(container, (node) => {
+              if (node.nodeType === Node.COMMENT_NODE) return;
+              if (
+                node.nodeType === Node.TEXT_NODE &&
+                !/[^\t\r\n\f ]/u.test(node.nodeValue ?? "")
+              )
+                return;
+              if (!(node instanceof Element)) {
+                structureInvalid = true;
+                return;
+              }
+              if (node.matches("li")) {
+                items.push(nonempty(node));
+                itemValueAttrs.push(
+                  ordered ? (count(node.getAttribute("value")) ?? null) : null,
+                );
+                return;
+              }
+              if (node.matches("div")) {
+                collectListChildren(node);
+                return;
+              }
+              if (node.matches("ol, ul")) {
+                const nested = block(node);
+                const prev = items.at(-1);
+                if (prev) prev.push(nested);
+                else {
+                  items.push([nested]);
+                  itemValueAttrs.push(null);
+                }
+                return;
+              }
+              structureInvalid = true;
+            });
+          };
+          collectListChildren(element);
+
+          if (structureInvalid || !items.length) {
+            const rawFallback = count(element.textContent)?.trim();
             return unsupported(
               element,
               "List structure or numbering could not be represented.",
+              rawFallback || undefined,
             );
-          return { ...origin, type: "list", ordered, start, items };
+          }
+
+          const numbering = resolveOrderedListNumbering({
+            ordered,
+            reversed: element.hasAttribute("reversed"),
+            startAttr: ordered
+              ? (count(element.getAttribute("start")) ?? null)
+              : null,
+            domStart:
+              typeof HTMLOListElement !== "undefined" &&
+              element instanceof HTMLOListElement
+                ? element.start
+                : undefined,
+            itemValueAttrs,
+          });
+
+          if (numbering.kind === "unsupported") {
+            const rawFallback = count(element.textContent)?.trim();
+            return unsupported(
+              element,
+              "List structure or numbering could not be represented.",
+              rawFallback || undefined,
+            );
+          }
+
+          if (numbering.kind === "explicit-fallback") {
+            issue(
+              "unsupported-content",
+              "List numbering could not be represented natively; explicit item numbers were preserved.",
+            );
+            const prefixedItems = items.map((itemBlocks, idx) => {
+              const prefixText = `${numbering.itemNumbers[idx]}. `;
+              const first = itemBlocks[0];
+              if (first && first.type === "paragraph") {
+                return [
+                  {
+                    ...first,
+                    children: [
+                      { type: "text" as const, value: prefixText },
+                      ...first.children,
+                    ],
+                  },
+                  ...itemBlocks.slice(1),
+                ];
+              }
+              return [
+                {
+                  ...base(element),
+                  type: "paragraph" as const,
+                  children: [
+                    { type: "text" as const, value: prefixText.trim() },
+                  ],
+                },
+                ...itemBlocks,
+              ];
+            });
+            return {
+              ...origin,
+              type: "list",
+              ordered: false,
+              start: 1,
+              items: prefixedItems,
+            };
+          }
+
+          return {
+            ...origin,
+            type: "list",
+            ordered,
+            start: numbering.start,
+            items,
+          };
         }
         if (element.matches("dl")) {
           const items: Block[][] = [];

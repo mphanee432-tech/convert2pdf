@@ -2539,3 +2539,266 @@ test("IMG-12B E2E (B-R14/B-R15/B-R16): cancelling during stalled image retrieval
   expect(hasBlobImg).toBe(true);
   await previewPage.close();
 });
+
+test("M7-03 E2E: validates message ranges, exports selected messages and selected text to PDF Preview, enforces R09 focus invalidation and R14 concurrency/print guards", async ({
+  page,
+  context,
+  profile,
+}) => {
+  const helper = await createPopupHelper(context, page, profile);
+
+  await context.route("https://chatgpt.com/c/m703-selection*", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `<!doctype html>
+      <html lang="en">
+        <head><meta charset="utf-8"><title>M7-03 Selection Chat</title></head>
+        <body>
+          <main><div id="scroller" style="height: 480px; overflow-y: auto;">
+            <article data-testid="conversation-turn-1">
+              <div data-message-author-role="user" data-message-id="m1"><p>Message One Alpha</p></div>
+            </article>
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant" data-message-id="m2"><p>Message Two Bravo SelectedSnippetHere</p></div>
+            </article>
+            <article data-testid="conversation-turn-3">
+              <div data-message-author-role="user" data-message-id="m3"><p>Message Three Charlie</p></div>
+            </article>
+            <article data-testid="conversation-turn-4">
+              <div data-message-author-role="assistant" data-message-id="m4"><p>Message Four Delta</p></div>
+            </article>
+          </div></main>
+        </body>
+      </html>`,
+    }),
+  );
+
+  await page.goto("https://chatgpt.com/c/m703-selection");
+  let popup = await helper.openPopup();
+
+  // 1. Invalid message range rejected before capture starts (never falls back to entire conversation)
+  await popup.evaluate(`
+    (() => {
+      const sel = document.querySelector('select[aria-label="Capture scope"]');
+      const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setVal.call(sel, 'messages');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean(document.querySelector('input[aria-label=\"Message numbers\"]'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const input = document.querySelector('input[aria-label="Message numbers"]');
+      const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setVal.call(input, '5-3');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+  `);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("reversed");
+  expect(helper.completed.length).toBe(0);
+
+  // 2. Valid range "1, 3-4" exports ONLY messages 1, 3, 4 in order to PDF Print Preview
+  await popup.evaluate(`
+    (() => {
+      const input = document.querySelector('input[aria-label="Message numbers"]');
+      const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setVal.call(input, '1, 3-4');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+  `);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(1);
+
+  const previewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const previewPage = await previewPromise;
+  await previewPage.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+
+  const previewText = await previewPage.evaluate(
+    "document.querySelector('.pdf-document')?.textContent ?? ''",
+  );
+  expect(previewText).toContain("Message One Alpha");
+  expect(previewText).not.toContain("Message Two Bravo");
+  expect(previewText).toContain("Message Three Charlie");
+  expect(previewText).toContain("Message Four Delta");
+  expect(previewText.indexOf("Message One Alpha")).toBeLessThan(
+    previewText.indexOf("Message Three Charlie"),
+  );
+  expect(previewText.indexOf("Message Three Charlie")).toBeLessThan(
+    previewText.indexOf("Message Four Delta"),
+  );
+
+  // 3. Rapid settings changes (R14) settle on the latest requested settings without recapture
+  await previewPage.selectOption('select[aria-label="Paper size"]', "A3");
+  await previewPage.selectOption('select[aria-label="Theme"]', "dark");
+  await previewPage.selectOption('select[aria-label="Paper size"]', "Letter");
+  await previewPage.selectOption('select[aria-label="Theme"]', "light");
+  await expect
+    .poll(() =>
+      previewPage.evaluate(() => ({
+        hasLetter: (
+          document.querySelector("style[data-pdf-print-style]")?.textContent ??
+          ""
+        ).includes("size: Letter;"),
+        theme:
+          document.querySelector(".pdf-document")?.getAttribute("data-theme") ??
+          null,
+      })),
+    )
+    .toEqual({ hasLetter: true, theme: "light" });
+
+  // 4. Duplicate rapid print requests (R14) trigger at most 1 window.print() while verification is pending
+  await previewPage.evaluate(() => {
+    window.__printCalls = 0;
+    window.print = () => {
+      window.__printCalls += 1;
+    };
+    const btn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Print / Save as PDF"),
+    );
+    btn?.click();
+    btn?.click();
+  });
+  await expect
+    .poll(() => previewPage.evaluate(() => window.__printCalls))
+    .toBe(1);
+
+  // 5. Clear session in popup -> returning focus to open Print Preview automatically invalidates it (R09)
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+      btn.click();
+    })()
+  `);
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Local capture session cleared.");
+
+  await previewPage.bringToFront();
+  await previewPage.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect
+    .poll(() =>
+      previewPage.evaluate(
+        "document.querySelector('.preview-error[role=alert]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("no longer active");
+  expect(
+    await previewPage.evaluate(
+      "document.querySelector('.preview-sheet')?.children.length ?? -1",
+    ),
+  ).toBe(0);
+  expect(
+    await previewPage
+      .locator('button:has-text("Print / Save as PDF")')
+      .isDisabled(),
+  ).toBe(true);
+  await previewPage.close();
+
+  // 6. Selected-text scope -> PDF Print Preview exports only selected text and works under Strict mode ON
+  await page.bringToFront();
+  await page.evaluate(() => {
+    const p = document.querySelector('[data-message-id="m2"] p');
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  });
+  popup = await helper.openPopup();
+  await popup.evaluate(`
+    (() => {
+      const sel = document.querySelector('select[aria-label="Capture scope"]');
+      const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setVal.call(sel, 'selection');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+  `);
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      btn.click();
+    })()
+  `);
+  await expect.poll(() => helper.completed.length, { timeout: 20_000 }).toBe(2);
+
+  const selPreviewPromise = context.waitForEvent("page");
+  await popup.evaluate(`
+    (() => {
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)');
+      btn.click();
+    })()
+  `);
+  const selPreviewPage = await selPreviewPromise;
+  await selPreviewPage.waitForLoadState("load");
+  await expect
+    .poll(() =>
+      selPreviewPage.evaluate(
+        "document.querySelector('[role=status]')?.textContent ?? ''",
+      ),
+    )
+    .toContain("Preview ready");
+  const selText = await selPreviewPage.evaluate(
+    "document.querySelector('.pdf-document')?.textContent ?? ''",
+  );
+  expect(selText).toContain("SelectedSnippetHere");
+  expect(selText).not.toContain("Message One Alpha");
+  // ADR 075: selection scope with zero omissions remains exportable in Strict mode
+  await selPreviewPage.locator('input[aria-label="Strict mode"]').check();
+  expect(
+    await selPreviewPage
+      .locator('button:has-text("Print / Save as PDF")')
+      .isDisabled(),
+  ).toBe(false);
+  await selPreviewPage.close();
+});

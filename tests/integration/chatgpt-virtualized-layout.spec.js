@@ -314,26 +314,47 @@ test("M2-BUG-002: captures two-message greeting surrounded by >20k-node and >48-
     });
 
     // 2. Genuine oversized conversation INSIDE <main> stops safely with specific metric + stage diagnostic.
-    document.body.innerHTML = `
+    // Also exercise exact 199,999 / 200,000 / 200,001 character boundaries (accounting for document.title).
+    const prevTitle = document.title;
+    document.title = "";
+    const renderSingleMessage = (charCount) => {
+      document.body.innerHTML = `
       <main>
         <div data-virtualized-turn="" data-turn-key="big-1">
           <div data-accepted-prompt-id="big-u1">
-            <div data-user-message-bubble=""><p>${"x".repeat(120_005)}</p></div>
+            <div data-user-message-bubble=""><p>${"x".repeat(charCount)}</p></div>
           </div>
         </div>
       </main>
     `;
+    };
+    // Account for counted turn/message identity attributes ("big-1" + "big-u1" = 11 chars).
+    const attrChars = "big-1".length + "big-u1".length;
+    renderSingleMessage(199_999 - attrChars);
+    const belowLimit = stat.observeChatGPT(document);
+    renderSingleMessage(200_000 - attrChars);
+    const atLimit = stat.observeChatGPT(document);
+    renderSingleMessage(200_001 - attrChars);
     const overChars = stat.observeChatGPT(document);
     const overCharsDyn = await dyn.captureDynamicChatGPT(document, {
       allowDetailsExpansion: false,
       limits: { sampleMs: 30, waitMs: 500, timeMs: 3000, steps: 5 },
     });
+    document.title = prevTitle;
 
     return {
       detection: obs.detection,
       ids: obs.messages.map((m) => m.sourceId),
       dynBlockCount: captured.snapshot?.blocks.length ?? 0,
       dynJson: JSON.stringify(captured.snapshot),
+      belowLimitDetection: belowLimit.detection,
+      belowLimitStaticLimit: belowLimit.diagnostics.some(
+        (d) => d.code === "static-limit",
+      ),
+      atLimitDetection: atLimit.detection,
+      atLimitStaticLimit: atLimit.diagnostics.some(
+        (d) => d.code === "static-limit",
+      ),
       overCharsCode: overChars.diagnostics.at(-1)?.code,
       overCharsMsg: overChars.diagnostics.at(-1)?.message,
       overCharsDynReason: overCharsDyn.reason,
@@ -349,13 +370,17 @@ test("M2-BUG-002: captures two-message greeting surrounded by >20k-node and >48-
   expect(outcome.dynJson).toContain("Hello!");
   expect(outcome.dynJson).toContain("Hi there! How can I help you today?");
   expect(outcome.dynJson).not.toContain("Unrelated deep UI");
+  expect(outcome.belowLimitDetection).toBe("conversation");
+  expect(outcome.belowLimitStaticLimit).toBe(false);
+  expect(outcome.atLimitDetection).toBe("conversation");
+  expect(outcome.atLimitStaticLimit).toBe(false);
   expect(outcome.overCharsCode).toBe("static-limit");
   expect(outcome.overCharsMsg).toMatch(
-    /characters limit \(\d+ > 120000\) during message-read/u,
+    /characters limit \(\d+ > 200000\) during message-read/u,
   );
   expect(outcome.overCharsDynReason).toBe("data-limit");
   expect(outcome.overCharsDynDiag).toMatch(
-    /characters limit \(\d+ > 120000\) during message-read/u,
+    /characters limit \(\d+ > 200000\) during message-read/u,
   );
 });
 
@@ -704,8 +729,8 @@ test("M2-08D4: extracts large non-virtualized conversation (>120k chars) in boun
     const stat = await import("https://chatgpt.com/bundle/static.js");
     const dyn = await import("https://chatgpt.com/bundle/dynamic.js");
 
-    // 1. Large non-virtualized conversation: 12 turns = 24 messages x ~7,500 chars (~180,000 chars total > 120,000).
-    const filler = "Alpha beta gamma తెలుగు e\u0301 0123456789 ".repeat(185); // ~7,400 chars per message
+    // 1. Large non-virtualized conversation: 12 turns = 24 messages x ~8,750 chars (~210,000 chars total > 200,000).
+    const filler = "Alpha beta gamma తెలుగు e\u0301 0123456789 ".repeat(230); // ~8,740 chars per message
     const largeHtml = Array.from(
       { length: 12 },
       (_, i) => `
@@ -726,10 +751,10 @@ test("M2-08D4: extracts large non-virtualized conversation (>120k chars) in boun
     const totalChars = (document.querySelector("main")?.textContent ?? "")
       .length;
 
-    // Unbatched static observation still enforces the 120,000-character safeguard.
+    // Unbatched static observation still enforces the 200,000-character safeguard.
     const unbatched = stat.observeChatGPT(document);
 
-    // Incremental batched extraction succeeds cleanly within per-batch 120,000-char safeguards.
+    // Incremental batched extraction succeeds cleanly within per-batch 200,000-char safeguards.
     const persistedIds = [];
     const sequences = [];
     const t0 = performance.now();
@@ -770,11 +795,11 @@ test("M2-08D4: extracts large non-virtualized conversation (>120k chars) in boun
       },
     });
 
-    // 4. Single oversized message (>120,000 chars in one message) fails explicitly with static-limit.
+    // 4. Single oversized message (>2,000,000 chars in one message) fails explicitly with static-limit.
     document.body.innerHTML = `<main>
       <div data-virtualized-turn="" data-turn-key="huge-1">
         <div data-accepted-prompt-id="huge-u1">
-          <div data-user-message-bubble=""><p>${"z".repeat(125_000)}</p></div>
+          <div data-user-message-bubble=""><p>${"z".repeat(2_000_001)}</p></div>
         </div>
       </div>
     </main>`;
@@ -808,7 +833,7 @@ test("M2-08D4: extracts large non-virtualized conversation (>120k chars) in boun
 
   console.log("M2-08D4_BATCHED_METRICS " + JSON.stringify(metrics));
 
-  expect(metrics.totalChars).toBeGreaterThan(120_000);
+  expect(metrics.totalChars).toBeGreaterThan(200_000);
   expect(metrics.unbatchedCode).toBe("static-limit");
   expect(metrics.batchedReason).toBe("unproven-edge");
   expect(metrics.persistedCount).toBe(24);
@@ -822,7 +847,7 @@ test("M2-08D4: extracts large non-virtualized conversation (>120k chars) in boun
   expect(metrics.conflictReason).toBe("ordering-conflict");
   expect(metrics.oversizedReason).toBe("data-limit");
   expect(metrics.oversizedDiag).toMatch(
-    /Static observation exceeded characters limit \(\d+ > 120000\) during message-read\./u,
+    /Static observation exceeded characters limit \(\d+ > 2000000\) during message-read\./u,
   );
 });
 

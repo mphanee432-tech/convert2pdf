@@ -1,6 +1,6 @@
 import {
   assertStrictModeAllowed,
-  computeStatisticsFromParts,
+  createStatisticsAccumulator,
   summarizeWarnings,
   type AssetReference,
   type Block,
@@ -1348,11 +1348,11 @@ export async function reconstructDocumentToPrintHtml(
     }
   }
 
-  const collectedBlocks: Readonly<Block>[] = [];
+  const statsAcc = createStatisticsAccumulator();
   const renderedBlocks: string[] = [];
   for await (const block of reader.blocks()) {
     signal?.throwIfAborted();
-    collectedBlocks.push(block);
+    statsAcc.addBlock(block);
     renderedBlocks.push(renderBlock(block));
   }
 
@@ -1361,8 +1361,7 @@ export async function reconstructDocumentToPrintHtml(
     reader.header.coverage,
     reader.header.stopReason,
   );
-  const statistics = computeStatisticsFromParts({
-    blocks: collectedBlocks,
+  const statistics = statsAcc.finalize({
     assets: reader.assets,
     diagnostics,
     coverage: reader.header.coverage,

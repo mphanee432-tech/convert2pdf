@@ -385,14 +385,7 @@ export function assertStrictModeAllowed(
   return decision;
 }
 
-export function computeStatisticsFromParts(input: {
-  blocks: readonly Readonly<Block>[];
-  assets: readonly Readonly<AssetReference>[];
-  diagnostics: readonly Diagnostic[];
-  coverage: CoverageStatus;
-  scope: CaptureScope;
-  stopReason: string;
-}): DocumentStatistics {
+export function createStatisticsAccumulator() {
   let totalBlocks = 0;
   let totalMessages = 0;
   const messagesByRole = { user: 0, assistant: 0, other: 0 };
@@ -400,13 +393,6 @@ export function computeStatisticsFromParts(input: {
   let mathExpressions = 0;
   let tables = 0;
   let visualAssetReferences = 0;
-
-  const uniqueVisualAssetIds = new Set<string>();
-  for (const ref of input.assets) {
-    if (VISUAL_ASSET_KINDS.has(ref.kind)) {
-      uniqueVisualAssetIds.add(ref.id);
-    }
-  }
 
   const walkInlines = (inlines: readonly Inline[] | undefined) => {
     if (!inlines) return;
@@ -486,45 +472,75 @@ export function computeStatisticsFromParts(input: {
     }
   };
 
-  for (const block of input.blocks) {
-    walkBlock(block);
-  }
-
-  const warningSummary = summarizeWarnings(
-    input.diagnostics,
-    input.coverage,
-    input.stopReason,
-  );
-
   return {
-    totalBlocks,
-    totalMessages,
-    messagesByRole,
-    codeBlocks,
-    mathExpressions,
-    tables,
-    uniqueVisualAssets: uniqueVisualAssetIds.size,
-    visualAssetReferences,
-    warningsCount: warningSummary.totalCount,
-    omissionsCount: warningSummary.omissions.length,
-    fallbacksCount: warningSummary.fallbacks.length,
-    informationalCount: warningSummary.informational.length,
-    coverage: input.coverage,
-    scope: input.scope,
-    sourceTotalKnown: input.coverage === "known-complete",
+    addBlock(block: Readonly<Block>): void {
+      walkBlock(block);
+    },
+    finalize(input: {
+      assets: readonly Readonly<AssetReference>[];
+      diagnostics: readonly Diagnostic[];
+      coverage: CoverageStatus;
+      scope: CaptureScope;
+      stopReason: string;
+    }): DocumentStatistics {
+      const uniqueVisualAssetIds = new Set<string>();
+      for (const ref of input.assets) {
+        if (VISUAL_ASSET_KINDS.has(ref.kind)) {
+          uniqueVisualAssetIds.add(ref.id);
+        }
+      }
+
+      const warningSummary = summarizeWarnings(
+        input.diagnostics,
+        input.coverage,
+        input.stopReason,
+      );
+
+      return {
+        totalBlocks,
+        totalMessages,
+        messagesByRole: { ...messagesByRole },
+        codeBlocks,
+        mathExpressions,
+        tables,
+        uniqueVisualAssets: uniqueVisualAssetIds.size,
+        visualAssetReferences,
+        warningsCount: warningSummary.totalCount,
+        omissionsCount: warningSummary.omissions.length,
+        fallbacksCount: warningSummary.fallbacks.length,
+        informationalCount: warningSummary.informational.length,
+        coverage: input.coverage,
+        scope: input.scope,
+        sourceTotalKnown: input.coverage === "known-complete",
+      };
+    },
   };
+}
+
+export function computeStatisticsFromParts(input: {
+  blocks: readonly Readonly<Block>[];
+  assets: readonly Readonly<AssetReference>[];
+  diagnostics: readonly Diagnostic[];
+  coverage: CoverageStatus;
+  scope: CaptureScope;
+  stopReason: string;
+}): DocumentStatistics {
+  const acc = createStatisticsAccumulator();
+  for (const block of input.blocks) {
+    acc.addBlock(block);
+  }
+  return acc.finalize(input);
 }
 
 export async function computeDocumentStatistics(
   reader: DocumentReader,
   extraDiagnostics: readonly Diagnostic[] = [],
 ): Promise<DocumentStatistics> {
-  const blocks: Readonly<Block>[] = [];
+  const acc = createStatisticsAccumulator();
   for await (const block of reader.blocks()) {
-    blocks.push(block);
+    acc.addBlock(block);
   }
-  return computeStatisticsFromParts({
-    blocks,
+  return acc.finalize({
     assets: reader.assets,
     diagnostics: [...reader.diagnostics, ...extraDiagnostics],
     coverage: reader.header.coverage,

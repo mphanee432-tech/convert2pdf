@@ -21,6 +21,14 @@ export const MESSAGE_BOUNDS = {
   maxEstimatedBytes: 512 * 1024,
 } as const;
 
+// Derived segmented chunk transfer bounds (ADR 076, mirroring ADR 044 90 KiB base64 segments
+// and aligned with UDM PROVISIONAL_VALIDATION_LIMITS.maxCharsPerCall = 2_000_000).
+export const CHUNK_SEGMENT_BYTES = 90 * 1024;
+export const MAX_SEGMENTED_CHUNK_BYTES = 2 * 1024 * 1024;
+export const MAX_CHUNK_PARTS = Math.ceil(
+  MAX_SEGMENTED_CHUNK_BYTES / CHUNK_SEGMENT_BYTES,
+);
+
 export type MessageBounds = {
   maxDepth?: number;
   maxNodes?: number;
@@ -146,6 +154,25 @@ export const extensionMessageSchema = z.discriminatedUnion("type", [
     chunkDigest: sha256Hex.optional(),
   }),
   z.strictObject({
+    type: z.literal("capture:chunk-part"),
+    sessionId: idToken,
+    jobId: idToken,
+    documentId: z.uuid(),
+    sequence: z.number().int().min(0).max(1_000_000),
+    partIndex: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_CHUNK_PARTS - 1),
+    totalParts: z.number().int().min(2).max(MAX_CHUNK_PARTS),
+    totalBytes: z.number().int().min(1).max(MAX_SEGMENTED_CHUNK_BYTES),
+    sha256: sha256Hex,
+    base64: z
+      .base64()
+      .min(4)
+      .max(128 * 1024),
+  }),
+  z.strictObject({
     type: z.literal("capture:asset"),
     sessionId: idToken,
     jobId: idToken,
@@ -252,6 +279,7 @@ const ALLOWED_ROLES: Record<ExtensionMessageType, ReadonlySet<SenderRole>> = {
   "export:request": new Set(["extension-ui"]),
   "session:end": new Set(["extension-ui"]),
   "capture:chunk": new Set(["content-script"]),
+  "capture:chunk-part": new Set(["content-script"]),
   "capture:asset": new Set(["content-script"]),
   "document:read": new Set(["extension-ui"]),
   "capture:progress": new Set(["content-script"]),
@@ -316,24 +344,37 @@ export function createChunkAck(params: {
   };
 }
 
-export function checkMessageBounds(
+export type MessageBoundsViolation = "depth" | "nodes" | "bytes";
+
+export function diagnoseMessageBoundsViolation(
   raw: unknown,
   bounds?: MessageBounds,
-): boolean {
+): MessageBoundsViolation | null {
   const maxDepth = bounds?.maxDepth ?? MESSAGE_BOUNDS.maxDepth;
   const maxNodes = bounds?.maxNodes ?? MESSAGE_BOUNDS.maxNodes;
   const maxBytes =
     bounds?.maxEstimatedBytes ?? MESSAGE_BOUNDS.maxEstimatedBytes;
   let nodes = 0;
   let estimatedBytes = 0;
+  let violation: MessageBoundsViolation | null = null;
 
   function visit(value: unknown, depth: number): boolean {
-    if (depth > maxDepth) return false;
-    if (++nodes > maxNodes) return false;
+    if (depth > maxDepth) {
+      violation = "depth";
+      return false;
+    }
+    if (++nodes > maxNodes) {
+      violation = "nodes";
+      return false;
+    }
 
     if (typeof value === "string") {
       estimatedBytes += value.length * 2;
-      return estimatedBytes <= maxBytes;
+      if (estimatedBytes > maxBytes) {
+        violation = "bytes";
+        return false;
+      }
+      return true;
     }
     if (
       typeof value === "number" ||
@@ -342,11 +383,18 @@ export function checkMessageBounds(
       value === undefined
     ) {
       estimatedBytes += 8;
-      return estimatedBytes <= maxBytes;
+      if (estimatedBytes > maxBytes) {
+        violation = "bytes";
+        return false;
+      }
+      return true;
     }
     if (Array.isArray(value)) {
       estimatedBytes += 16;
-      if (estimatedBytes > maxBytes) return false;
+      if (estimatedBytes > maxBytes) {
+        violation = "bytes";
+        return false;
+      }
       for (const item of value) {
         if (!visit(item, depth + 1)) return false;
       }
@@ -354,19 +402,34 @@ export function checkMessageBounds(
     }
     if (typeof value === "object") {
       estimatedBytes += 32;
-      if (estimatedBytes > maxBytes) return false;
+      if (estimatedBytes > maxBytes) {
+        violation = "bytes";
+        return false;
+      }
       for (const key of Object.keys(value)) {
         estimatedBytes += key.length * 2;
-        if (estimatedBytes > maxBytes) return false;
+        if (estimatedBytes > maxBytes) {
+          violation = "bytes";
+          return false;
+        }
         const prop = Object.getOwnPropertyDescriptor(value, key)?.value;
         if (!visit(prop, depth + 1)) return false;
       }
       return true;
     }
+    violation = "bytes";
     return false;
   }
 
-  return visit(raw, 0);
+  visit(raw, 0);
+  return violation;
+}
+
+export function checkMessageBounds(
+  raw: unknown,
+  bounds?: MessageBounds,
+): boolean {
+  return diagnoseMessageBoundsViolation(raw, bounds) === null;
 }
 
 export type ValidatedMessageResult =
@@ -540,7 +603,7 @@ export function validateExtensionMessage(
     };
   }
 
-  if (msg.type === "capture:chunk") {
+  if (msg.type === "capture:chunk" || msg.type === "capture:chunk-part") {
     if (
       expected.captureState !== undefined &&
       expected.captureState !== "capturing" &&
@@ -557,7 +620,7 @@ export function validateExtensionMessage(
     const seqStatus = classifySequence(
       msg.sequence,
       lastSeq,
-      msg.chunkDigest,
+      msg.type === "capture:chunk" ? msg.chunkDigest : undefined,
       expected.lastValidatedDigest,
     );
     if (seqStatus === "conflicting-or-stale-duplicate") {

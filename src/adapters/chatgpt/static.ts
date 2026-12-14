@@ -28,6 +28,7 @@ export type ChatGPTObservation = {
 export type ExtractionBatch = {
   startMessageIndex: number;
   maxMessages: number;
+  maxCharacters?: number;
 };
 
 type MessageReader = (
@@ -41,6 +42,31 @@ type MessageReader = (
     isTurnAction: (element: Element) => boolean;
   },
 ) => void;
+
+// Owner-approved per-operation static capture character limit (increased from 120_000 to 200_000).
+export const MAX_CAPTURE_CHARACTERS = 200_000;
+
+// Bounded single-message incremental extraction ceiling, aligned with UDM
+// PROVISIONAL_VALIDATION_LIMITS.maxCharsPerCall (2_000_000) and ADR 076 (2 MiB).
+export const MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS = 2_000_000;
+
+export function isWithinCaptureCharacterLimit(characters: number): boolean {
+  return characters <= MAX_CAPTURE_CHARACTERS;
+}
+
+export function resolveEffectiveCaptureCharacterLimit(
+  batch?: ExtractionBatch,
+): number {
+  if (
+    batch?.maxMessages === 1 &&
+    typeof batch.maxCharacters === "number" &&
+    Number.isInteger(batch.maxCharacters) &&
+    batch.maxCharacters >= MAX_CAPTURE_CHARACTERS
+  ) {
+    return Math.min(batch.maxCharacters, MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS);
+  }
+  return MAX_CAPTURE_CHARACTERS;
+}
 
 // Kept self-contained so the same code can run in the source document's isolated world.
 export function observeChatGPT(
@@ -213,11 +239,17 @@ export function observeChatGPT(
   }
   let stage = "region-discovery";
   let nodes = 0;
+  const effectiveMaxCharacters = resolveEffectiveCaptureCharacterLimit(batch);
   let characters = 0;
   function count(value: string | null) {
     characters += value?.length ?? 0;
-    if (characters > 120_000)
-      throw new LimitExceededError("characters", characters, 120_000, stage);
+    if (characters > effectiveMaxCharacters)
+      throw new LimitExceededError(
+        "characters",
+        characters,
+        effectiveMaxCharacters,
+        stage,
+      );
     return value ?? undefined;
   }
 

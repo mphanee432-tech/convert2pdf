@@ -204,6 +204,32 @@ function readExplicitLineNumberToken(lineEl: Element): LineNumberToken {
   return { kind: "none" };
 }
 
+const CM6_PADDING_GAP_THRESHOLD_PX = 40;
+
+function readPaddingPx(
+  el: Element,
+  side: "paddingTop" | "paddingBottom",
+): number {
+  const view = el.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === "function") {
+    const raw = view.getComputedStyle(el)?.[side];
+    if (raw) {
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const style = el.getAttribute("style") ?? "";
+  const cssProp = side === "paddingTop" ? "padding-top" : "padding-bottom";
+  const match = new RegExp(`(?:^|;)\\s*${cssProp}\\s*:\\s*([0-9.]+)px`, "iu").exec(
+    style,
+  );
+  if (match) {
+    const parsed = Number.parseFloat(match[1]!);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
 export function extractCodeMirrorSnapshot(
   cmContent: Element,
   extractLineText: (lineEl: Element) => {
@@ -261,6 +287,29 @@ export function extractCodeMirrorSnapshot(
     hasTrailingGap = true;
   }
 
+  // CodeMirror 6 DocView also represents unmounted leading/trailing viewport lines
+  // via significant padding-top / padding-bottom (>= 40px) on .cm-content without
+  // inserting .cm-gap child divs. Detect this only when a verified scrollable code
+  // container exists so ordinary non-scrollable styling never triggers false gaps.
+  if (
+    (!hasLeadingGap || !hasTrailingGap) &&
+    lines.length > 0 &&
+    findNestedCodeScroller(cmContent) !== null
+  ) {
+    if (
+      !hasLeadingGap &&
+      readPaddingPx(cmContent, "paddingTop") >= CM6_PADDING_GAP_THRESHOLD_PX
+    ) {
+      hasLeadingGap = true;
+    }
+    if (
+      !hasTrailingGap &&
+      readPaddingPx(cmContent, "paddingBottom") >= CM6_PADDING_GAP_THRESHOLD_PX
+    ) {
+      hasTrailingGap = true;
+    }
+  }
+
   return {
     lines,
     lineNumbers,
@@ -273,29 +322,173 @@ export function extractCodeMirrorSnapshot(
   };
 }
 
-function findNestedCodeScroller(cmContent: Element): Element | null {
-  // Strictly bound nested scroller discovery to the intended code editor container.
-  // Never walk up into outer conversation scrollers (<main>, <article>, <body>, etc.).
+const MAX_OUTER_CODE_WRAPPER_HOPS = 8;
+
+const FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR = [
+  "main",
+  '[role="main"]',
+  "article",
+  "body",
+  "html",
+  "section",
+  '[data-testid^="conversation-turn-"]',
+  "[data-virtualized-turn]",
+  "[data-turn-key]",
+  "[data-message-author-role]",
+  "[data-message-id]",
+  "[data-user-message-bubble]",
+  "[data-final-response]",
+  "[data-response-body]",
+  "[data-dil-response]",
+].join(", ");
+
+const NON_CODE_CONTENT_SELECTOR = [
+  "p",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "ul",
+  "ol",
+  "dl",
+  "table",
+  "blockquote",
+  "hr",
+  "figure",
+  "img",
+  "picture",
+  "canvas",
+  "math",
+  ".katex",
+  "mjx-container",
+  "[data-math]",
+  "form",
+  "iframe",
+  "textarea",
+].join(", ");
+
+function isVerticallyScrollable(
+  element: Element,
+  view: Window | null | undefined,
+): boolean {
+  if (
+    element.clientHeight <= 0 ||
+    element.scrollHeight <= element.clientHeight + 1
+  ) {
+    return false;
+  }
+  if (!view) return true;
+  const style = view.getComputedStyle(element);
+  return /^(auto|scroll|overlay)$/u.test(style.overflowY);
+}
+
+function isVerifiedCodeSpecificWrapper(
+  candidate: Element,
+  editorBoundary: Element,
+): boolean {
+  if (candidate.matches(FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR)) return false;
+  if (candidate.querySelector(FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR)) {
+    return false;
+  }
+
+  // Must not contain another code editor or <pre> outside this editorBoundary
+  // (allow an ancestor <pre> that directly wraps this editorBoundary).
+  for (const other of candidate.querySelectorAll(".cm-editor, pre")) {
+    if (
+      other !== editorBoundary &&
+      !editorBoundary.contains(other) &&
+      !other.contains(editorBoundary)
+    ) {
+      return false;
+    }
+  }
+
+  // Must not contain non-code prose/block content outside editorBoundary.
+  for (const block of candidate.querySelectorAll(NON_CODE_CONTENT_SELECTOR)) {
+    if (!editorBoundary.contains(block)) {
+      return false;
+    }
+  }
+
+  // Inspect direct/nested sibling text outside editorBoundary: allow only
+  // whitespace, copy-button controls, or a short language header label (<= 32 chars).
+  let nonButtonHeaderChars = 0;
+  let valid = true;
+  let visited = 0;
+  function inspectOutside(container: Element) {
+    for (const child of container.childNodes) {
+      if (!valid || ++visited > 256) {
+        valid = false;
+        return;
+      }
+      if (child === editorBoundary) continue;
+      if (child instanceof Element && editorBoundary.contains(child)) continue;
+      if (child instanceof Element && child.contains(editorBoundary)) {
+        inspectOutside(child);
+        continue;
+      }
+      if (child.nodeType === Node.COMMENT_NODE) continue;
+      if (child.nodeType === Node.TEXT_NODE) {
+        const txt = (child.nodeValue ?? "").trim();
+        if (!txt) continue;
+        nonButtonHeaderChars += txt.length;
+        if (
+          nonButtonHeaderChars > 64 ||
+          !/^[a-z0-9+#._/:() -]+$/iu.test(txt)
+        ) {
+          valid = false;
+          return;
+        }
+        continue;
+      }
+      if (child instanceof Element) {
+        if (child.matches('button, [role="button"], [role="toolbar"], svg')) {
+          continue;
+        }
+        inspectOutside(child);
+      }
+    }
+  }
+  inspectOutside(candidate);
+  return valid;
+}
+
+export function findNestedCodeScroller(cmContent: Element): Element | null {
+  // Strictly bound nested scroller discovery to the intended code editor container,
+  // or—if its internal scroller has no vertical scroll capacity—a verified
+  // code-specific wrapper ancestor outside .cm-editor.
+  // Never walk up into conversation-, message-, page-level, or unrelated scrollers.
   const boundary = cmContent.closest(".cm-editor") ?? cmContent.closest("pre");
   if (!boundary) return null;
   const view = cmContent.ownerDocument?.defaultView;
+
+  // Pass 1: Prefer a genuinely scrollable container inside the editor boundary.
   let cur: Element | null = cmContent.parentElement;
   while (cur && boundary.contains(cur)) {
-    if (cur.matches('main, [role="main"], article, body, html')) break;
-    if (cur.matches(".cm-scroller")) return cur;
-    if (view) {
-      const style = view.getComputedStyle(cur);
-      if (
-        /^(auto|scroll|overlay)$/u.test(style.overflowY) &&
-        cur.clientHeight > 0 &&
-        cur.scrollHeight > cur.clientHeight + 1
-      ) {
-        return cur;
-      }
+    if (cur.matches(FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR)) break;
+    if (isVerticallyScrollable(cur, view)) {
+      return cur;
     }
     if (cur === boundary) break;
     cur = cur.parentElement;
   }
+
+  // Pass 2: Bounded walk outside .cm-editor/<pre> for a verified code-specific wrapper.
+  let outer: Element | null = boundary.parentElement;
+  for (let hop = 0; hop < MAX_OUTER_CODE_WRAPPER_HOPS && outer; hop++) {
+    if (outer.matches(FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR)) break;
+    if (isVerticallyScrollable(outer, view)) {
+      if (isVerifiedCodeSpecificWrapper(outer, boundary)) {
+        return outer;
+      }
+      break;
+    }
+    if (outer.querySelector(FORBIDDEN_SCROLLER_BOUNDARY_SELECTOR)) break;
+    outer = outer.parentElement;
+  }
+
   return null;
 }
 
@@ -391,6 +584,7 @@ export async function recoverVirtualizedCodeMirror(
     let noProgress = 0;
     let overlapRetries = 0;
     let lastValidScrollTop = scroller.scrollTop;
+    let prevLoopScrollTop = scroller.scrollTop;
 
     while (steps <= maxSteps) {
       signal?.throwIfAborted();
@@ -664,9 +858,15 @@ export async function recoverVirtualizedCodeMirror(
           }
         }
 
-        if (added > 0) noProgress = 0;
-        else noProgress++;
+        const scrollAdvanced =
+          Math.abs(scroller.scrollTop - prevLoopScrollTop) >= 0.5;
+        if (added > 0) {
+          noProgress = 0;
+        } else if (!scrollAdvanced) {
+          noProgress++;
+        }
       }
+      prevLoopScrollTop = scroller.scrollTop;
 
       if (
         totalChars > maxChars ||

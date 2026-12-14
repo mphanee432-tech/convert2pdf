@@ -287,7 +287,7 @@ test("missing title, duplicate identity and resource limits reject the snapshot"
         turn(2, "user", "one", "<p>Second</p>"),
       "duplicate-identity",
     ],
-    [turn(1, "user", "one", "x".repeat(120_001)), "static-limit"],
+    [turn(1, "user", "one", "x".repeat(200_001)), "static-limit"],
     [
       turn(1, "user", "one", "<div>".repeat(55) + "x" + "</div>".repeat(55)),
       "static-limit",

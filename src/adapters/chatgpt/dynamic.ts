@@ -18,7 +18,10 @@ import {
   captureChatGPTDocument,
   type VisualOccurrenceDescriptor,
 } from "./semantic";
-import { observeChatGPT } from "./static";
+import {
+  MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+  observeChatGPT,
+} from "./static";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
 import { recoverVirtualizedCodeMirror } from "./codemirror";
@@ -43,6 +46,95 @@ const defaults = {
   messages: 150,
   characters: 120_000,
 };
+
+// Owner-approved total conversation character budget for incremental capture
+// (distinct from per-batch/static MAX_CAPTURE_CHARACTERS = 200_000 and 25 MiB byte ceiling).
+export const MAX_CONVERSATION_CHARACTERS = 2_000_000;
+
+export function isWithinConversationCharacterLimit(
+  characters: number,
+): boolean {
+  return characters <= MAX_CONVERSATION_CHARACTERS;
+}
+
+function countInlineCharacters(items: readonly Inline[] | undefined): number {
+  if (!items) return 0;
+  let total = 0;
+  for (const item of items) {
+    switch (item.type) {
+      case "text":
+      case "inline-code":
+        total += item.value.length;
+        break;
+      case "inline-math":
+        total +=
+          item.math.originalLatex?.length ??
+          item.math.originalMathml?.length ??
+          0;
+        break;
+      case "inline-image":
+        total += item.alt?.length ?? 0;
+        break;
+      case "link":
+        total += countInlineCharacters(item.children);
+        break;
+    }
+  }
+  return total;
+}
+
+export function countBlockCharacters(block: Readonly<Block>): number {
+  switch (block.type) {
+    case "heading":
+    case "paragraph":
+      return countInlineCharacters(block.children);
+    case "code":
+      return block.value.length;
+    case "equation":
+      return (
+        block.math.originalLatex?.length ??
+        block.math.originalMathml?.length ??
+        0
+      );
+    case "list": {
+      let total = 0;
+      for (const item of block.items) {
+        for (const child of item) {
+          total += countBlockCharacters(child);
+        }
+      }
+      return total;
+    }
+    case "table": {
+      let total = countInlineCharacters(block.caption);
+      for (const row of block.rows) {
+        for (const cell of row) {
+          for (const child of cell.children) {
+            total += countBlockCharacters(child);
+          }
+        }
+      }
+      return total;
+    }
+    case "image":
+      return (block.alt?.length ?? 0) + countInlineCharacters(block.caption);
+    case "unsupported":
+      return block.inertText?.length ?? 0;
+    case "conversation-message":
+    case "blockquote":
+    case "figure":
+    case "widget": {
+      let total =
+        block.type === "figure" ? countInlineCharacters(block.caption) : 0;
+      for (const child of block.children) {
+        total += countBlockCharacters(child);
+      }
+      return total;
+    }
+    case "horizontal-rule":
+      return 0;
+  }
+}
 
 // Provisional experimental total-document budgets for incremental IndexedDB persistence
 // (not validated 1,000-page guarantees; per-window static safeguards remain unchanged).
@@ -199,6 +291,7 @@ type Record = {
   mountedCodeContinuityHash?: string;
   categories: CategoryFingerprints;
   serializedBytes: number;
+  extractedChars: number;
   visualDescriptors?: VisualOccurrenceDescriptor[];
   diagnostics?: Diagnostic[];
   continuityDiag?: ContinuityDiag;
@@ -872,6 +965,31 @@ function pause(ms: number, signal?: AbortSignal) {
   });
 }
 
+export function getHostViewportBottom(
+  scrollHost: Element,
+  doc: Document,
+): number {
+  const isDocumentScroller =
+    scrollHost === doc.scrollingElement ||
+    scrollHost === doc.documentElement ||
+    scrollHost === doc.body;
+  if (isDocumentScroller) {
+    return doc.defaultView?.innerHeight || scrollHost.clientHeight;
+  }
+  return scrollHost.getBoundingClientRect().bottom;
+}
+
+export function isMessageRectBelowViewport(
+  rect: { top: number; bottom: number; height: number },
+  viewportBottom: number,
+  tolerancePx = 1,
+): boolean {
+  return (
+    rect.bottom > viewportBottom + tolerancePx &&
+    (rect.height > 0 || rect.top > viewportBottom + tolerancePx)
+  );
+}
+
 export async function captureDynamicChatGPT(
   source: Document = document,
   options: {
@@ -966,6 +1084,7 @@ export async function captureDynamicChatGPT(
   const persistedAssetIds = new Set<string>();
   const acknowledgedIds = new Set<string>();
   const durablyPersistedIds = new Set<string>();
+  const observedMessageElements = new Map<string, Element>();
   const diagnostics = new Map<string, Diagnostic>();
   const acknowledgedDiagnostics = new Map<string, Diagnostic>();
   function warn(code: string, message: string) {
@@ -1171,12 +1290,14 @@ export async function captureDynamicChatGPT(
     const now = performance.now();
     if (!force && now - lastHeartbeatAt < 10_000) return;
     lastHeartbeatAt = now;
+    const elapsedMs = Math.max(0, Math.round(now - start));
+    const phase = topEdgeReached ? "extracting" : "positioning";
     onHeartbeat({
-      traversalPhase: topEdgeReached ? "extracting" : "positioning",
+      traversalPhase: phase,
       capturedUnits: ordered.length,
       chunksPersisted: persistedSequence,
       tabHidden: source.visibilityState === "hidden",
-      elapsedMs: Math.round(now - start),
+      elapsedMs,
     });
   }
 
@@ -1812,7 +1933,10 @@ export async function captureDynamicChatGPT(
         }
       }
 
-      async function flushPersistedBlocks(holdBack = FLUSH_HOLD_BACK) {
+      async function flushPersistedBlocks(
+        holdBack = FLUSH_HOLD_BACK,
+        forceMemoryBound = false,
+      ) {
         if (!onPersistBlock || !topEdgeReached || !header) return;
         if (!initialWindowConfirmed && holdBack > 0) return;
         const ackBefore = persistedSequence;
@@ -1829,6 +1953,28 @@ export async function captureDynamicChatGPT(
             }
           }
         }
+        // Strengthen Rule A: during downward traversal (within bounded memory),
+        // never irreversibly acknowledge a message whose live DOM element still
+        // extends below the current viewport bottom. This prevents premature
+        // acknowledgment of unvisited below-viewport messages before ChatGPT
+        // finishes lazily hydrating interior turns as the viewport approaches.
+        const memoryBoundFlush =
+          forceMemoryBound || ordered.length - nextPersistIndex > batchSize;
+        if (holdBack > 0 && !bottomEdgeReached && host && !memoryBoundFlush) {
+          const viewportBottom = getHostViewportBottom(host, source);
+          for (let idx = nextPersistIndex; idx < flushUntil; idx++) {
+            const candidate = ordered[idx];
+            if (!candidate) continue;
+            const element = observedMessageElements.get(candidate.id);
+            if (element && element.isConnected) {
+              const rect = element.getBoundingClientRect();
+              if (isMessageRectBelowViewport(rect, viewportBottom)) {
+                flushUntil = idx;
+                break;
+              }
+            }
+          }
+        }
         while (nextPersistIndex < flushUntil) {
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const rec = ordered[nextPersistIndex];
@@ -1836,6 +1982,7 @@ export async function captureDynamicChatGPT(
           nextPersistIndex++;
           if (rec) {
             acknowledgedIds.add(rec.id);
+            observedMessageElements.delete(rec.id);
             for (const d of rec.diagnostics ?? []) {
               acknowledgedDiagnostics.set(`${d.code}:${d.message}`, d);
             }
@@ -1933,12 +2080,18 @@ export async function captureDynamicChatGPT(
                 batch: {
                   startMessageIndex: batchStart,
                   maxMessages: batchSize,
+                  ...(batchSize === 1
+                    ? { maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS }
+                    : {}),
                 },
                 acknowledgedIds,
               }
             : {}),
           onRegion,
-          beforeMessage(message, walk) {
+          beforeMessage(message, walk, sourceId) {
+            if (sourceId?.trim()) {
+              observedMessageElements.set(sourceId, message);
+            }
             if (!allowDetailsExpansion) return;
             const id = message.getAttribute("data-message-id");
             if (!id?.trim()) return;
@@ -2490,6 +2643,7 @@ export async function captureDynamicChatGPT(
               : {}),
             categories,
             serializedBytes,
+            extractedChars: countBlockCharacters(block),
             ...(storedDescriptors?.length
               ? { visualDescriptors: storedDescriptors }
               : {}),
@@ -3163,6 +3317,19 @@ export async function captureDynamicChatGPT(
           );
           throw new CaptureStop("data-limit");
         }
+        if (incremental) {
+          const mergedChars = merged.ordered.reduce(
+            (count, record) => count + record.extractedChars,
+            0,
+          );
+          if (!isWithinConversationCharacterLimit(mergedChars)) {
+            warn(
+              "dynamic-limit",
+              `Dynamic capture exceeded total-conversation characters limit (${mergedChars} > ${MAX_CONVERSATION_CHARACTERS}) during window-merge.`,
+            );
+            throw new CaptureStop("data-limit");
+          }
+        }
         const orderedLengthBeforeMerge = ordered.length;
         ordered = merged.ordered;
         for (const item of result.unscopedDiagnostics ?? []) {
@@ -3253,7 +3420,10 @@ export async function captureDynamicChatGPT(
               });
             }
           }
-          await flushPersistedBlocks();
+          await flushPersistedBlocks(
+            FLUSH_HOLD_BACK,
+            batchStart > 0 || totalVisible > batchSize,
+          );
         } else if (tracer && reconcileMetrics) {
           tracer.record({
             kind: "reconcile",
@@ -3433,7 +3603,15 @@ export async function captureDynamicChatGPT(
                   assets: new AssetCollector(),
                   acknowledgedIds,
                   deferVirtualizedCodeRecovery: true,
-                  batch: { startMessageIndex: 0, maxMessages: batchSize },
+                  batch: {
+                    startMessageIndex: 0,
+                    maxMessages: batchSize,
+                    ...(batchSize === 1
+                      ? {
+                          maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+                        }
+                      : {}),
+                  },
                 });
                 if (
                   result.visibleMessageIds?.join("\0") !== ids.join("\0") ||
@@ -3594,6 +3772,7 @@ export async function captureDynamicChatGPT(
     view?.removeEventListener("pagehide", pagehide);
     active.delete(source);
     lastKnownTurns = [];
+    observedMessageElements.clear();
     readinessRetries.clear();
     activeReadinessRetryIds.clear();
     if (incremental) {
@@ -3644,6 +3823,21 @@ export async function captureDynamicChatGPT(
       reason,
       "Dynamic capture stopped before coverage could be established.",
     );
+  if (selectedMessageIndices && selectedMessageIndices.size > 0) {
+    const missingRequested = [...selectedMessageIndices]
+      .filter((idx) => idx > ordered.length)
+      .sort((a, b) => a - b);
+    if (missingRequested.length > 0) {
+      const previewList =
+        missingRequested.length <= 10
+          ? missingRequested.join(", ")
+          : `${missingRequested.slice(0, 10).join(", ")} (+${missingRequested.length - 10} more)`;
+      warn(
+        "missing-content",
+        `Requested message numbers could not be located: ${previewList} (conversation had ${ordered.length} observed messages).`,
+      );
+    }
+  }
   const finalDiagnostics = collectAllDiagnostics();
   let coverage: CoverageStatus = classifyDynamicCoverage({
     stopReason: reason,
