@@ -87,7 +87,7 @@ test("installed popup renders in an isolated bundled Chromium profile", async ()
         "Open a ChatGPT conversation to start exporting.",
       );
       await page
-        .getByRole("button", { name: "Export ChatGPT to Markdown" })
+        .getByRole("button", { name: "Export ChatGPT to Markdown/PDF" })
         .click();
       await expect(page.getByRole("status")).toHaveText(
         "Open a ChatGPT conversation to start exporting.",

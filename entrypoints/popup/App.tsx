@@ -570,7 +570,7 @@ export default function App() {
           <li>Keep the capturing tab open while capture is on-going.</li>
         </ol>
         <button type="button" disabled={running} onClick={captureChatGPT}>
-          Export ChatGPT to Markdown
+          Export ChatGPT to Markdown/PDF
         </button>
         {activeJob && (
           <button type="button" onClick={() => void cancelActive()}>

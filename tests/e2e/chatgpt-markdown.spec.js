@@ -252,7 +252,7 @@ async function createPopupHelper(context, page, profile, { extensionId } = {}) {
     await expect
       .poll(() =>
         evaluate(
-          "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown'))",
+          "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF'))",
         ),
       )
       .toBe(true);
@@ -295,7 +295,7 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   // 1. Entire conversation (contains >90 KiB PNG repeated twice -> downloads valid .zip)
   await evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -350,7 +350,7 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   `);
   await evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -392,7 +392,7 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   `);
   await evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -427,7 +427,7 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   `);
   await evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -521,7 +521,7 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -583,7 +583,7 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -614,7 +614,7 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   // 3. Source navigation stops active capture and cleans up session
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -638,7 +638,7 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -734,7 +734,7 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
 
   await evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -781,7 +781,7 @@ test("M2-BUG-001 E2E: installed extension exports Markdown from observed virtual
     )
     .toBe(true);
   await retry.evaluate(`[...document.querySelectorAll('button')]
-    .find(b => b.textContent === 'Export ChatGPT to Markdown').click()`);
+    .find(b => b.textContent === 'Export ChatGPT to Markdown/PDF').click()`);
   const status = () =>
     retry.evaluate("chrome.runtime.sendMessage({ type: 'capture:status' })");
   // The six-message window holds back only its last message.
@@ -889,7 +889,7 @@ test("M2-08D3 E2E: installed extension exports Markdown from a ChatGPT Project c
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -913,7 +913,7 @@ test("M2-08D3 E2E: installed extension exports Markdown from a ChatGPT Project c
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -970,7 +970,7 @@ test("M2-08D-FIX E2E: capture survives tab switch and popup closure, shows ready
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1108,7 +1108,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   const startCapture = () =>
     popup.evaluate(`
     [...document.querySelectorAll('button')]
-      .find(b => b.textContent === 'Export ChatGPT to Markdown').click()
+      .find(b => b.textContent === 'Export ChatGPT to Markdown/PDF').click()
   `);
   await startCapture();
   await expect
@@ -1137,7 +1137,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1243,7 +1243,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1298,7 +1298,7 @@ test("M2-08D-ST-FIX3 E2E (FIX3-AC-10 & FIX3-AC-12): incomplete window-gap requir
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1363,7 +1363,7 @@ test("M2-08D-COV-FIX E2E (COV-10): distinguishes ready-with-warnings, ready-with
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1402,7 +1402,7 @@ test("M2-08D-COV-FIX E2E (COV-10): distinguishes ready-with-warnings, ready-with
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1431,7 +1431,7 @@ test("M2-08D-COV-FIX E2E (COV-10): distinguishes ready-with-warnings, ready-with
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1535,7 +1535,7 @@ test("M2-08D-OMISSION-FIX E2E (OMF-AC-15): verifies semantic recovery, nested co
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1580,7 +1580,7 @@ test("M2-08D-OMISSION-FIX E2E (OMF-AC-15): verifies semantic recovery, nested co
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1694,7 +1694,7 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -1979,7 +1979,7 @@ test("M4-01 E2E (M4-01-AC-06/07/08/09/10): exports Markdown and PDF Print Previe
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2059,7 +2059,7 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2209,7 +2209,7 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2235,7 +2235,7 @@ test("M4-01A E2E (R01/R02/R03/R06/R09/R10/R12): reopened popup Markdown download
     .toBe("Capture cancelled.");
   expect(
     await popup.evaluate(
-      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent?.includes('PDF')))",
+      "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Export PDF (Print Preview)' || b.textContent === 'Preview partial PDF anyway'))",
     ),
   ).toBe(false);
 
@@ -2332,7 +2332,7 @@ test("M4-01E E2E: captures live-like virtualized generated-image turn with h4[da
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2414,7 +2414,7 @@ test("M4-01E E2E: captures live-like virtualized generated-image turn with h4[da
   popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2492,7 +2492,7 @@ test("IMG-12B E2E (B-R14/B-R15/B-R16): cancelling during stalled image retrieval
   let popup = await helper.openPopup();
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2525,7 +2525,7 @@ test("IMG-12B E2E (B-R14/B-R15/B-R16): cancelling during stalled image retrieval
   delayImage = false;
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2631,7 +2631,7 @@ test("M7-03 E2E: validates message ranges, exports selected messages and selecte
   `);
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2656,7 +2656,7 @@ test("M7-03 E2E: validates message ranges, exports selected messages and selecte
   `);
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2793,7 +2793,7 @@ test("M7-03 E2E: validates message ranges, exports selected messages and selecte
   `);
   await popup.evaluate(`
     (() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
       btn.click();
     })()
   `);
@@ -2885,7 +2885,7 @@ for (const [layout, turns] of Object.entries(FAILURE_DIAGNOSTIC_LAYOUTS)) {
           },
         });
         [...document.querySelectorAll('button')]
-          .find(b => b.textContent === 'Export ChatGPT to Markdown').click();
+          .find(b => b.textContent === 'Export ChatGPT to Markdown/PDF').click();
       })()
     `);
 
@@ -3067,7 +3067,7 @@ test.describe("with Chromium background timer throttling enabled", () => {
           let popup = await helper.openPopup();
           await popup.evaluate(`
             (() => {
-              const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+              const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
               btn.click();
             })()
           `);
@@ -3253,7 +3253,7 @@ test.describe("with Chromium background timer throttling enabled", () => {
     let popup = await helper.openPopup();
     await popup.evaluate(`
       (() => {
-        const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+        const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown/PDF');
         btn.click();
       })()
     `);
