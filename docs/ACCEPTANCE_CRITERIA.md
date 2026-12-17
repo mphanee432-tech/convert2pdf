@@ -55,3 +55,19 @@ No deferred criterion is marked passed, and no historical acceptance criterion i
 | AC-18 | **A** | `SEC-010–012` / `FX-12` | Full gate applies with zero relaxation (cleanup on end/cancel/error/expiry, SW restart, tab navigation/close, `R09`/`R14` lifecycle verification). |
 | AC-19 | **B** | `EXP-011` / `FX-13` | Applicable to ChatGPT-to-PDF: 100/500/1,000 actual PDF-page benchmark target retained pending actual M8 validation on Windows hardware, plus segmentation consent or clear failure; DOCX/generic benchmarks deferred. |
 | AC-20 | **A** | `G10 / G12` / audit | Full gate applies (FOSS dependency/font license inventory, locked installs, security audit, Chrome Web Store policy compliance, no unauthorized scope changes). |
+
+## Public Beta Owner Acceptance Decision (17 December 2026)
+
+**Live Functional and Fidelity Acceptance: PARTIAL PASS**
+
+- **Verified:**
+  - Latest 82-page live PDF successfully generated.
+  - Previously missing `Python Agent` and `verify_gemini.py` code endings are present.
+  - Representative tables, mathematics, multilingual content, code, and SVG diagrams rendered successfully.
+- **Outstanding (retained in known-issues backlog; not marked passed):**
+  - Shared-conversation `unproven-edge` incomplete-coverage warning.
+  - Cross-origin image capture limitations (ADR 063).
+  - Live interactive 1,000-page Chrome export verification.
+  - Remaining live compatibility and completeness acceptance tests.
+
+**Owner decision (17 December 2026):** The owner accepts the documented partial fidelity and performance status for **Public Beta distribution**. Do not reopen development for these limitations at this stage; prioritize remediation based on actual user feedback, except for critical security, privacy, or confirmed content-loss defects requiring immediate attention. All outstanding items remain in the known-issues backlog, no unverified acceptance criterion is marked passed, and no guaranteed complete capture or 1,000-page live export support is claimed. This approval applies to Public Beta, not unconditional full production acceptance.
