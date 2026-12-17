@@ -1,6 +1,6 @@
 # GPT to PDF — BETA
 
-> **Public Beta 1.0.0 (Planned — Not Yet Published):** GPT to PDF is a free, independent, local-only Chrome Manifest V3 extension for exporting accessible **ChatGPT** conversations to **PDF and Markdown**. Generic websites and DOCX export are deferred. See [docs/BETA_RELEASE.md](docs/BETA_RELEASE.md) for Beta scope, known limitations, acceptance gates, and feedback guidance.
+> **Public Beta 1.0.1 (Release Candidate):** GPT to PDF is a free, independent, local-only Chrome Manifest V3 extension for exporting accessible **ChatGPT** conversations to **PDF and Markdown**. Generic websites and DOCX export are deferred. See [docs/BETA_RELEASE.md](docs/BETA_RELEASE.md) for Beta scope, known limitations, acceptance gates, and feedback guidance.
 
 Standalone, local-only Chrome Manifest V3 extension for capturing long ChatGPT conversations and exporting high-fidelity PDF and Markdown.
 
@@ -97,7 +97,7 @@ For browser automation on Windows, configure Playwright's browser path if needed
 | [docs/TECHNOLOGY_STACK.md](docs/TECHNOLOGY_STACK.md) | Baseline, libraries and evaluation |
 | [docs/DOCUMENT_MODEL.md](docs/DOCUMENT_MODEL.md) | UDM contracts and schema invariants |
 | [docs/SECURITY_PRIVACY.md](docs/SECURITY_PRIVACY.md) | Threat model and data lifecycle |
-| [docs/BETA_RELEASE.md](docs/BETA_RELEASE.md) | Public Beta 1.0.0 scope, gates and feedback policy |
+| [docs/BETA_RELEASE.md](docs/BETA_RELEASE.md) | Public Beta 1.0.1 scope, gates and feedback policy |
 | [docs/PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md) | Chrome Web Store privacy policy |
 | [docs/CHROME_WEB_STORE_LISTING.md](docs/CHROME_WEB_STORE_LISTING.md) | Chrome Web Store listing & compliance metadata |
 | [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md) | Fixtures, methodology and verification |

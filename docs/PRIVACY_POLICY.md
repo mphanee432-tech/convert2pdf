@@ -1,7 +1,7 @@
 # Privacy Policy — GPT to PDF
 
 **Effective date:** December 14, 2026
-**Applies to:** GPT to PDF — Public Beta 1.0.0 Chrome Extension (Manifest V3)
+**Applies to:** GPT to PDF — Public Beta 1.0.1 Chrome Extension (Manifest V3)
 
 ## 1. Local-Only Processing
 

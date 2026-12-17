@@ -1,4 +1,4 @@
-# GPT to PDF — Public Beta 1.0.0
+# GPT to PDF — Public Beta 1.0.1
 
 Decision approved: 2026-12-14. Status: planned public Beta; not yet published. Final acceptance and publication authorization remain required.
 

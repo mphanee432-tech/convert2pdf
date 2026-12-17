@@ -7,7 +7,7 @@
 ## 1. Store Listing Metadata
 
 - **Extension Name:** `GPT to PDF — BETA`
-- **Version:** `1.0.0` (numeric Chrome Web Store version; synced with `package.json` and built `manifest.json`)
+- **Version:** `1.0.1` (numeric Chrome Web Store version; synced with `package.json` and built `manifest.json`)
 - **Visibility:** Public
 - **Category:** Productivity (choose the applicable productivity category offered by the dashboard)
 - **Language:** English
@@ -83,7 +83,7 @@ Export user-selected accessible ChatGPT conversation content to local PDF or Mar
 
 ## 5. Pre-Submission Owner Asset Checklist
 
-Before uploading the Chrome Web Store ZIP package (`.output/gpt-to-pdf-1.0.0-chrome.zip`), the owner should verify:
+Before uploading the Chrome Web Store ZIP package (`.output/gpt-to-pdf-1.0.1-chrome.zip`), the owner should verify:
 
 - [x] Extension toolbar & management icons (`16×16`, `32×32`, `48×48`, `128×128` PNG in `public/icon/`, registered in `manifest.icons` and `manifest.action.default_icon`); review store icon (`128×128` PNG) for third-party mark resemblance before submission.
 - [x] MIT License (`LICENSE`, `public/LICENSE`, `"license": "MIT"`, ADR 077) and `THIRD-PARTY-NOTICES.txt` bundled in ZIP.
