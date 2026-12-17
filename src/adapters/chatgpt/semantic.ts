@@ -242,7 +242,9 @@ export function captureChatGPTDocument(
     signal,
     (message, metadata, context) => {
       const { walk, count, isControl, isTurnAction } = context;
-      const mathBudget = { nodes: 16_384, units: 262_144 };
+      // Per-message math inspection budget (ADR 086): scaled 4x to support dense
+      // equation-heavy messages while remaining strictly bounded within ADR 083.
+      const mathBudget = { nodes: 65_536, units: 1_048_576 };
       const msgCollector = metadata.sourceId
         ? createBoundedDiagnosticCollector(MAX_STATUS_DIAGNOSTICS)
         : undefined;

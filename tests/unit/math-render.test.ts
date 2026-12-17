@@ -355,20 +355,32 @@ describe("M4-02 Native MathML first + validated offline KaTeX fallback", () => {
         },
       }),
     );
-    const result = await reconstructDocumentToPrintHtml(
-      createDocumentReader(makeMathSnapshot(snapshots)),
-    );
+    const snapshot = makeMathSnapshot([]);
+    const streamingReader = {
+      header: snapshot.header,
+      assets: snapshot.assets,
+      styles: [],
+      diagnostics: snapshot.diagnostics,
+      async *blocks() {
+        for (const block of snapshots) yield block;
+      },
+      async getAsset() {
+        return undefined;
+      },
+    };
+    const result = await reconstructDocumentToPrintHtml(streamingReader);
+    const limit = KATEX_RENDER_LIMITS.maxEquationsPerDocument;
     expect(result.diagnostics.slice(-2)).toEqual([
       expect.objectContaining({
-        blockId: "eq-budget-500",
+        blockId: `eq-budget-${limit}`,
         message: expect.stringContaining("equation rendering budget"),
       }),
       expect.objectContaining({
-        blockId: "eq-budget-501",
+        blockId: `eq-budget-${limit + 1}`,
         message: expect.stringContaining("equation rendering budget"),
       }),
     ]);
-    expect(result.html).toContain(">  x_{500} &lt; y  </div>");
-    expect(result.html).toContain(">  x_{501} &lt; y  </div>");
+    expect(result.html).toContain(`>  x_{${limit}} &lt; y  </div>`);
+    expect(result.html).toContain(`>  x_{${limit + 1}} &lt; y  </div>`);
   });
 });

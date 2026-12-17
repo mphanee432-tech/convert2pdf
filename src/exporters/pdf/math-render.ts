@@ -1,10 +1,17 @@
 import katex from "katex";
 
+// Bounded offline KaTeX MathML fallback ceilings (ADR 062 / ADR 086):
+// - Actual Chromium A4 pagination fits ~14.6 equations/page on dense math-heavy
+//   conversations (~15,000 equations / ~12.7M sanitized chars across 1,000 pages).
+// - 20,000 equations / 40,000,000 aggregate sanitized MathML chars support
+//   1,000 actual A4 math-heavy pages with headroom while remaining bounded.
+// - Per-equation security bounds (8,192 input chars, brace depth 48, maxExpand
+//   1,000, maxSize 10, trust: false, fresh macros: {}) remain unchanged.
 export const KATEX_RENDER_LIMITS = {
   maxLatexInputChars: 8_192,
   maxBraceDepth: 48,
-  maxEquationsPerDocument: 500,
-  maxAggregateOutputChars: 2_000_000,
+  maxEquationsPerDocument: 20_000,
+  maxAggregateOutputChars: 40_000_000,
   maxExpand: 1_000,
   maxSize: 10,
 } as const;

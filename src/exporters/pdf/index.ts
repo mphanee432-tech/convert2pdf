@@ -2,6 +2,7 @@ export {
   buildPdfPrintCss,
   buildSafePdfDocumentTitle,
   escapeHtml,
+  MATHML_SANITIZER_LIMITS,
   normalizePdfPrintOptions,
   pdfContentDimensions,
   PDF_FONT_SIZE_OPTIONS,

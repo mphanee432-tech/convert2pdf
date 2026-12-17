@@ -316,6 +316,17 @@ function isSafeLocalAssetSrc(src: string): boolean {
 
 const SAFE_ANNOTATION_ENCODING_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/iu;
 
+// Presentation MathML sanitizer bounds (ADR 086):
+// - maxChars (100,000) aligns directly with UDM mathContentSchema.max(100_000).
+// - maxTags (10,000) accommodates large valid matrices/derivations (e.g. 20x20
+//   matrix = 60,282 chars / 6,462 tags) while rejecting tag-bomb payloads.
+// - maxDepth (32) preserves existing nesting protection aligned with math.ts.
+export const MATHML_SANITIZER_LIMITS = {
+  maxChars: 100_000,
+  maxTags: 10_000,
+  maxDepth: 32,
+} as const;
+
 /**
  * Strict allowlisted presentation MathML validator and normalizer.
  * Rejects scripts, handlers, external URLs, styles, entities, annotation-xml, and malformed nesting.
@@ -325,7 +336,7 @@ export function sanitizePresentationMathML(markup: string): string | null {
   const trimmed = markup.trim();
   if (
     !trimmed ||
-    trimmed.length > 32_768 ||
+    trimmed.length > MATHML_SANITIZER_LIMITS.maxChars ||
     !/^<math(?:\s[^<>]*)?>/iu.test(trimmed) ||
     !/<\/math>$/iu.test(trimmed)
   ) {
@@ -352,7 +363,7 @@ export function sanitizePresentationMathML(markup: string): string | null {
   for (const token of tokens) {
     if (token === "<" || token === ">") return null;
     if (token.startsWith("<")) {
-      if (++tagCount > 1_024) return null;
+      if (++tagCount > MATHML_SANITIZER_LIMITS.maxTags) return null;
       const closeMatch = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/u.exec(token);
       if (closeMatch) {
         const name = closeMatch[1]!.toLowerCase();
@@ -411,7 +422,7 @@ export function sanitizePresentationMathML(markup: string): string | null {
 
       if (!SAFE_MATHML_TAGS.has(name)) return null;
       if (stack.length === 0 && name !== "math") return null;
-      if (stack.length > 32) return null;
+      if (stack.length > MATHML_SANITIZER_LIMITS.maxDepth) return null;
 
       if (stack[stack.length - 1] === "semantics") {
         semanticsHasPresentation[semanticsHasPresentation.length - 1] = true;
