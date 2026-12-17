@@ -3,9 +3,13 @@ import type {
   RestorationReport,
 } from "../../application/job-state";
 import {
+  createBoundedDiagnosticCollector,
+  MAX_RETAINED_DIAGNOSTICS,
+  MAX_STATUS_DIAGNOSTICS,
   parseDocumentSnapshot,
   type AssetReference,
   type Block,
+  type BoundedDiagnosticCollector,
   type CaptureScope,
   type CoverageStatus,
   type Diagnostic,
@@ -324,6 +328,7 @@ type Record = {
   extractedChars: number;
   visualDescriptors?: VisualOccurrenceDescriptor[];
   diagnostics?: Diagnostic[];
+  diagnosticCollector?: BoundedDiagnosticCollector;
   continuityDiag?: ContinuityDiag;
 };
 
@@ -473,16 +478,14 @@ function reconcileUpdatedRecordDiagnostics(
   prior: Record,
   incoming: Record,
 ): Diagnostic[] {
-  const merged = new Map<string, Diagnostic>();
+  const merged = createBoundedDiagnosticCollector(MAX_STATUS_DIAGNOSTICS);
   const incomingList = incoming.diagnostics ?? [];
   for (const d of incomingList) {
-    if (merged.size < 32) merged.set(`${d.code}:${d.message}`, d);
+    merged.add(d, { deduplicateOnly: true });
   }
   const hasRecoveredContent = hasSupportedMessageContent(incoming.block);
   const incomingCodes = new Set(incomingList.map((d) => d.code));
   for (const prev of prior.diagnostics ?? []) {
-    const key = `${prev.code}:${prev.message}`;
-    if (merged.has(key)) continue;
     // Resolve earlier omission only with positive evidence of recovery of the affected content.
     if (
       prev.code === "unsupported-content" &&
@@ -497,9 +500,9 @@ function reconcileUpdatedRecordDiagnostics(
     ) {
       continue;
     }
-    if (merged.size < 32) merged.set(key, prev);
+    merged.add(prev, { deduplicateOnly: true });
   }
-  return [...merged.values()];
+  return merged.snapshot().diagnostics;
 }
 
 async function computeSemanticContinuityHash(
@@ -843,6 +846,7 @@ function merge(
         chosen = {
           ...record,
           diagnostics: reconcileUpdatedRecordDiagnostics(chosen, record),
+          diagnosticCollector: undefined,
         };
       } else {
         conflict(
@@ -1147,14 +1151,21 @@ export async function captureDynamicChatGPT(
   const acknowledgedIds = new Set<string>();
   const durablyPersistedIds = new Set<string>();
   const observedMessageElements = new Map<string, Element>();
-  const diagnostics = new Map<string, Diagnostic>();
-  const acknowledgedDiagnostics = new Map<string, Diagnostic>();
+  const diagnostics = createBoundedDiagnosticCollector(
+    MAX_RETAINED_DIAGNOSTICS,
+  );
+  const acknowledgedDiagnostics = createBoundedDiagnosticCollector(
+    MAX_RETAINED_DIAGNOSTICS,
+  );
   function warn(code: string, message: string) {
-    diagnostics.set(code + ":" + message, {
-      code,
-      message,
-      severity: "warning",
-    });
+    diagnostics.add(
+      {
+        code,
+        message,
+        severity: "warning",
+      },
+      { deduplicateOnly: true },
+    );
   }
   function warnUnverifiedAcknowledgedCode() {
     warn(
@@ -1163,15 +1174,19 @@ export async function captureDynamicChatGPT(
     );
   }
   function collectAllDiagnostics(): Diagnostic[] {
-    const combined = new Map<string, Diagnostic>();
-    for (const [key, item] of diagnostics) combined.set(key, item);
-    for (const [key, item] of acknowledgedDiagnostics) combined.set(key, item);
+    const combined = createBoundedDiagnosticCollector(MAX_RETAINED_DIAGNOSTICS);
+    combined.mergeFrom(diagnostics);
+    combined.mergeFrom(acknowledgedDiagnostics);
     for (const rec of ordered) {
-      for (const item of rec.diagnostics ?? []) {
-        combined.set(`${item.code}:${item.message}`, item);
+      if (rec.diagnosticCollector) {
+        combined.mergeFrom(rec.diagnosticCollector);
+      } else {
+        for (const item of rec.diagnostics ?? []) {
+          combined.add(item);
+        }
       }
     }
-    return [...combined.values()];
+    return combined.snapshot().diagnostics;
   }
 
   const start = performance.now();
@@ -1372,7 +1387,8 @@ export async function captureDynamicChatGPT(
       chunksPersisted: persistedSequence,
       estimatedTotal: null,
       elapsedMs: Math.round(performance.now() - start),
-      coverage: diagnostics.size ? "incomplete" : "unknown",
+      coverage:
+        diagnostics.stats().totalInputCount > 0 ? "incomplete" : "unknown",
     });
     stage = previousStage;
   }
@@ -2132,9 +2148,14 @@ export async function captureDynamicChatGPT(
           if (rec) {
             acknowledgedIds.add(rec.id);
             observedMessageElements.delete(rec.id);
-            for (const d of rec.diagnostics ?? []) {
-              acknowledgedDiagnostics.set(`${d.code}:${d.message}`, d);
+            if (rec.diagnosticCollector) {
+              acknowledgedDiagnostics.mergeFrom(rec.diagnosticCollector);
+            } else {
+              for (const d of rec.diagnostics ?? []) {
+                acknowledgedDiagnostics.add(d);
+              }
             }
+            rec.diagnosticCollector = undefined;
             rec.diagnostics = undefined;
             if (tracer) flushedIds.push(rec.id);
           }
@@ -2527,9 +2548,19 @@ export async function captureDynamicChatGPT(
               });
             }
             if (msgId) {
-              const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
-              list.push(...codeDiagnostics);
-              result.diagnosticsByMessageId?.set(msgId, list);
+              const collector =
+                result.diagnosticCollectorsByMessageId?.get(msgId);
+              if (collector) {
+                for (const diag of codeDiagnostics) collector.add(diag);
+                result.diagnosticsByMessageId?.set(
+                  msgId,
+                  collector.snapshot().diagnostics,
+                );
+              } else {
+                const list = result.diagnosticsByMessageId?.get(msgId) ?? [];
+                list.push(...codeDiagnostics);
+                result.diagnosticsByMessageId?.set(msgId, list);
+              }
             } else {
               for (const diag of codeDiagnostics) warn(diag.code, diag.message);
             }
@@ -2828,15 +2859,24 @@ export async function captureDynamicChatGPT(
             }),
           );
           stage = "fingerprint-message";
-          const recDiagMap = new Map<string, Diagnostic>();
-          for (const d of result.diagnosticsByMessageId?.get(id) ?? []) {
-            if (recDiagMap.size < 32)
-              recDiagMap.set(`${d.code}:${d.message}`, d);
+          const recCollector = createBoundedDiagnosticCollector(
+            MAX_STATUS_DIAGNOSTICS,
+          );
+          const msgCollector = result.diagnosticCollectorsByMessageId?.get(id);
+          if (msgCollector) {
+            recCollector.mergeFrom(msgCollector);
+          } else {
+            for (const d of result.diagnosticsByMessageId?.get(id) ?? []) {
+              recCollector.add(d);
+            }
           }
           for (const d of failedAssetsByMsgId.get(id) ?? []) {
-            if (recDiagMap.size < 32)
-              recDiagMap.set(`${d.code}:${d.message}`, d);
+            recCollector.add(d);
           }
+          const recDiagSnapshot =
+            recCollector.stats().totalInputCount > 0
+              ? recCollector.snapshot().diagnostics
+              : [];
           if (signal?.aborted) throw new CaptureStop("cancelled");
           window.push({
             id,
@@ -2852,8 +2892,11 @@ export async function captureDynamicChatGPT(
             ...(storedDescriptors?.length
               ? { visualDescriptors: storedDescriptors }
               : {}),
-            ...(recDiagMap.size > 0
-              ? { diagnostics: [...recDiagMap.values()] }
+            ...(recDiagSnapshot.length > 0
+              ? {
+                  diagnostics: recDiagSnapshot,
+                  diagnosticCollector: recCollector,
+                }
               : {}),
             ...(continuityDiag ? { continuityDiag } : {}),
           });
@@ -4113,7 +4156,10 @@ export async function captureDynamicChatGPT(
   }
   const resolvedDiagnostics = collectAllDiagnostics();
   if (incremental) {
-    for (const rec of ordered) rec.diagnostics = undefined;
+    for (const rec of ordered) {
+      rec.diagnostics = undefined;
+      rec.diagnosticCollector = undefined;
+    }
   }
   const diagTraceSummary = summarizeDiagnosticsForTrace(resolvedDiagnostics);
   const trace: CaptureTrace | undefined = tracer?.finalize({
@@ -4164,7 +4210,8 @@ export async function captureDynamicChatGPT(
       initialConfirmationObservations,
       retainedUnflushedCount: Math.max(0, ordered.length - nextPersistIndex),
       peakRetainedRecordDiagnostics,
-      acknowledgedDiagnosticCount: acknowledgedDiagnostics.size,
+      acknowledgedDiagnosticCount:
+        acknowledgedDiagnostics.stats().retainedCount,
       finalRetainedBlobs: assetCollector?.retainedBlobCount() ?? 0,
       finalRetainedRecordDiagnostics: ordered.reduce(
         (n, rec) => n + (rec.diagnostics?.length ?? 0),

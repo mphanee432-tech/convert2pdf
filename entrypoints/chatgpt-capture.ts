@@ -3,7 +3,13 @@ import { captureDynamicChatGPT } from "../src/adapters/chatgpt/dynamic";
 import { buildTextSelectionSnapshot } from "../src/adapters/chatgpt/selection";
 import { encodeChunkToSegments } from "../src/application/chunk-transfer";
 import { checkMessageBounds } from "../src/application/messages";
-import type { AssetReference, Block, CaptureScope } from "../src/document";
+import {
+  boundDiagnostics,
+  MAX_RETAINED_DIAGNOSTICS,
+  type AssetReference,
+  type Block,
+  type CaptureScope,
+} from "../src/document";
 import { safeHttpUrl } from "../src/poc-01/udm";
 
 type ChatGPTJobParams = {
@@ -165,6 +171,13 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         await fail("empty-selection", "No text selected in the active tab.");
         return;
       }
+      const boundedSelectionDiagnostics = boundDiagnostics(
+        built.snapshot.diagnostics,
+        MAX_RETAINED_DIAGNOSTICS,
+      );
+      const selectionCoverage = boundedSelectionDiagnostics.hasAnyOmission
+        ? "incomplete"
+        : built.snapshot.header.coverage;
       const completeAck = await sendToSw({
         type: "capture:complete",
         sessionId: job.sessionId,
@@ -180,10 +193,10 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
             scope: "selection",
             ...(safeHttpUrl(location.href) ? { safeUrl: location.href } : {}),
           },
-          coverage: built.snapshot.header.coverage,
+          coverage: selectionCoverage,
           stopReason: built.snapshot.header.stopReason,
         },
-        diagnostics: built.snapshot.diagnostics.slice(0, 500),
+        diagnostics: boundedSelectionDiagnostics.diagnostics,
         restoration: { status: "not-needed" },
       });
       if (!completeAck.ok) {
@@ -461,6 +474,13 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
       return;
     }
 
+    const boundedDynamicDiagnostics = boundDiagnostics(
+      res.diagnostics,
+      MAX_RETAINED_DIAGNOSTICS,
+    );
+    const dynamicCoverage = boundedDynamicDiagnostics.hasAnyOmission
+      ? "incomplete"
+      : res.coverage;
     const completeAck = await sendToSw({
       type: "capture:complete",
       sessionId: job.sessionId,
@@ -476,10 +496,10 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
           scope: job.scope,
           ...(safeHttpUrl(location.href) ? { safeUrl: location.href } : {}),
         },
-        coverage: res.coverage,
+        coverage: dynamicCoverage,
         stopReason: res.reason,
       },
-      diagnostics: res.diagnostics.slice(0, 500),
+      diagnostics: boundedDynamicDiagnostics.diagnostics,
       restoration: { status: res.restoration?.status ?? "not-needed" },
     });
     if (!completeAck.ok) {

@@ -1,7 +1,10 @@
 import {
+  createBoundedDiagnosticCollector,
+  MAX_STATUS_DIAGNOSTICS,
   parseDocumentChunk,
   parseDocumentSnapshot,
   UDM_SCHEMA_VERSION,
+  type BoundedDiagnosticCollector,
 } from "../../document";
 import type {
   Block,
@@ -224,7 +227,10 @@ export function captureChatGPTDocument(
 ) {
   const blocks: Block[] = [];
   const visualsByMessageId = new Map<string, VisualOccurrenceDescriptor[]>();
-  const diagnosticsByMessageId = new Map<string, Diagnostic[]>();
+  const diagnosticCollectorsByMessageId = new Map<
+    string,
+    BoundedDiagnosticCollector
+  >();
   const scopedDiagKeys = new Set<string>();
   const emptyMessageIds = new Set<string>();
   const pendingVirtualizedCode: PendingVirtualizedCode[] = [];
@@ -237,21 +243,19 @@ export function captureChatGPTDocument(
     (message, metadata, context) => {
       const { walk, count, isControl, isTurnAction } = context;
       const mathBudget = { nodes: 16_384, units: 262_144 };
-      const msgDiags: Diagnostic[] = [];
-      const msgDiagKeys = new Set<string>();
+      const msgCollector = metadata.sourceId
+        ? createBoundedDiagnosticCollector(MAX_STATUS_DIAGNOSTICS)
+        : undefined;
       const issue = (code: string, msg: string) => {
         const key = `${code}:${msg}`;
-        if (metadata.sourceId) {
+        if (metadata.sourceId && msgCollector) {
           scopedDiagKeys.add(key);
-          if (!msgDiagKeys.has(key) && msgDiags.length < 32) {
-            msgDiagKeys.add(key);
-            msgDiags.push({ code, message: msg, severity: "warning" });
-          }
+          msgCollector.add({ code, message: msg, severity: "warning" });
         }
         context.issue(code, msg);
       };
-      if (metadata.sourceId) {
-        diagnosticsByMessageId.set(metadata.sourceId, msgDiags);
+      if (metadata.sourceId && msgCollector) {
+        diagnosticCollectorsByMessageId.set(metadata.sourceId, msgCollector);
       }
       traversal?.beforeMessage?.(message, walk, metadata.sourceId);
       const isAcknowledged = Boolean(
@@ -2039,6 +2043,10 @@ export function captureChatGPTDocument(
     assets: [],
     diagnostics: observed.diagnostics,
   };
+  const diagnosticsByMessageId = new Map<string, Diagnostic[]>();
+  for (const [id, collector] of diagnosticCollectorsByMessageId) {
+    diagnosticsByMessageId.set(id, collector.snapshot().diagnostics);
+  }
   const unscopedDiagnostics = observed.diagnostics.filter(
     (d) => !scopedDiagKeys.has(`${d.code}:${d.message}`),
   );
@@ -2049,6 +2057,7 @@ export function captureChatGPTDocument(
       detection: observed.detection,
       diagnostics: observed.diagnostics,
       diagnosticsByMessageId,
+      diagnosticCollectorsByMessageId,
       unscopedDiagnostics,
       emptyMessageIds,
       pendingVirtualizedCode,
@@ -2075,6 +2084,7 @@ export function captureChatGPTDocument(
     detection: observed.detection,
     diagnostics: snapshot.diagnostics,
     diagnosticsByMessageId,
+    diagnosticCollectorsByMessageId,
     unscopedDiagnostics,
     emptyMessageIds,
     pendingVirtualizedCode,

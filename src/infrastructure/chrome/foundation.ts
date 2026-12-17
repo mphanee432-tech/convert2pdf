@@ -13,7 +13,11 @@ import type {
   ExpectedJobContext,
   TrustedSenderContext,
 } from "../../application";
-import type { AssetReference } from "../../document";
+import {
+  boundDiagnostics,
+  MAX_STATUS_DIAGNOSTICS,
+  type AssetReference,
+} from "../../document";
 import { safeHttpUrl } from "../../poc-01/udm";
 
 const MAX_ASSET_BYTES = 5 * 1024 * 1024;
@@ -424,24 +428,15 @@ export function registerFoundation(): void {
           stopReason = reader.header.stopReason;
           coverage = reader.header.coverage;
           if (reader.diagnostics.length > 0) {
-            const seen = new Set<string>();
-            const bounded: {
-              code: string;
-              message: string;
-              severity: string;
-            }[] = [];
-            for (const diag of reader.diagnostics) {
-              const key = `${diag.code}:${diag.message}`;
-              if (seen.has(key)) continue;
-              seen.add(key);
-              bounded.push({
-                code: diag.code,
-                message: diag.message,
-                severity: diag.severity,
-              });
-              if (bounded.length >= 32) break;
-            }
-            diagnosticsSummary = bounded;
+            const bounded = boundDiagnostics(
+              reader.diagnostics,
+              MAX_STATUS_DIAGNOSTICS,
+            );
+            diagnosticsSummary = bounded.diagnostics.map((diag) => ({
+              code: diag.code,
+              message: diag.message,
+              severity: diag.severity,
+            }));
           }
         } catch {
           // Header lookup is best-effort for UI status display.
