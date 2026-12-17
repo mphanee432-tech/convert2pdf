@@ -11,6 +11,17 @@ type MessageObservation = MessageMetadata & {
   parts: { kind: "text" | "preformatted"; value: string }[];
 };
 
+export type AmbiguousMessageSubReason =
+  "role" | "nested-turn" | "no-content-root";
+
+export type AmbiguousMessageDiagnostic = {
+  subReason: AmbiguousMessageSubReason;
+  hasContentRoot: boolean;
+  contentRootVisible: boolean;
+  hydrating: boolean;
+  hasPlaceholderSlot: boolean;
+};
+
 export type ChatGPTObservation = {
   detection:
     | "conversation"
@@ -23,19 +34,31 @@ export type ChatGPTObservation = {
   diagnostics: Diagnostic[];
   totalVisibleMessages?: number;
   visibleMessageIds?: string[];
+  hydrating?: boolean;
+  ambiguousDiagnostic?: AmbiguousMessageDiagnostic;
 };
 
 export type ExtractionBatch = {
   startMessageIndex: number;
   maxMessages: number;
   maxCharacters?: number;
+  maxNodes?: number;
+};
+
+export type ObservationWalkBudget = {
+  checkDepth: (depth: number) => void;
+  visitNode: () => void;
 };
 
 type MessageReader = (
   message: Element,
   metadata: MessageMetadata,
   context: {
-    walk: (parent: Node, visit: (node: Node) => boolean) => void;
+    walk: (
+      parent: Node,
+      visit: (node: Node) => boolean,
+      recoveryBudget?: ObservationWalkBudget,
+    ) => void;
     count: (value: string | null) => string | undefined;
     issue: (code: string, message: string) => void;
     isControl: (element: Element) => boolean;
@@ -45,10 +68,17 @@ type MessageReader = (
 
 // Owner-approved per-operation static capture character limit (increased from 120_000 to 200_000).
 export const MAX_CAPTURE_CHARACTERS = 200_000;
+export const MAX_OBSERVATION_NODES = 20_000;
+export const MAX_OBSERVATION_DEPTH = 48;
 
 // Bounded single-message incremental extraction ceiling, aligned with UDM
 // PROVISIONAL_VALIDATION_LIMITS.maxCharsPerCall (2_000_000) and ADR 076 (2 MiB).
 export const MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS = 2_000_000;
+
+// Bounded single-message DOM observation ceiling for incremental batchSize === 1
+// message-read fallback (ADR 083). Unbatched reads, normal batches, and
+// turn-discovery remain capped at MAX_OBSERVATION_NODES (20_000).
+export const MAX_SINGLE_MESSAGE_OBSERVATION_NODES = 200_000;
 
 export function isWithinCaptureCharacterLimit(characters: number): boolean {
   return characters <= MAX_CAPTURE_CHARACTERS;
@@ -68,7 +98,35 @@ export function resolveEffectiveCaptureCharacterLimit(
   return MAX_CAPTURE_CHARACTERS;
 }
 
+export function resolveEffectiveObservationNodeLimit(
+  batch?: ExtractionBatch,
+): number {
+  if (
+    batch?.maxMessages === 1 &&
+    typeof batch.maxNodes === "number" &&
+    Number.isInteger(batch.maxNodes) &&
+    batch.maxNodes >= MAX_OBSERVATION_NODES
+  ) {
+    return Math.min(batch.maxNodes, MAX_SINGLE_MESSAGE_OBSERVATION_NODES);
+  }
+  return MAX_OBSERVATION_NODES;
+}
+
 // Kept self-contained so the same code can run in the source document's isolated world.
+export const TRUSTED_CHATGPT_ORIGIN = "https://chatgpt.com";
+
+export function isTrustedChatGPTOrigin(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const url = URL.parse(raw);
+  return Boolean(
+    url &&
+    url.protocol === "https:" &&
+    url.origin === TRUSTED_CHATGPT_ORIGIN &&
+    !url.username &&
+    !url.password,
+  );
+}
+
 export function observeChatGPT(
   source: Document = document,
   signal?: AbortSignal,
@@ -89,40 +147,31 @@ export function observeChatGPT(
 
   const view = source.defaultView;
   const url = URL.parse(source.URL);
-  if (
-    !view ||
-    view !== view.top ||
-    !url ||
-    url.protocol !== "https:" ||
-    url.origin !== "https://chatgpt.com" ||
-    url.username ||
-    url.password
-  )
+  if (!view || view !== view.top || !url || !isTrustedChatGPTOrigin(source.URL))
     return result;
 
-  // Accept standalone (/c/<id>) and Project (/g/<project-id-or-slug>/c/<id>) conversations only.
-  if (
-    !/^(?:\/g\/[a-z0-9][a-z0-9_-]*)?\/c\/[a-z0-9-]+\/?$/iu.test(url.pathname)
-  ) {
-    result.detection = "non-conversation";
-    return result;
-  }
-
-  // Provisional live-site markers (legacy + observed virtualized ChatGPT DOM).
+  // Verified live-site markers across article-based, virtualized, and transcript-based ChatGPT layouts (ADR 080/082).
+  // Conversation detection is independent of URL pathnames on the trusted origin.
   // No synthetic branch or ordering attributes.
   const mainSelector = "main, [role=main]";
   const legacyTurnSelector = 'article[data-testid^="conversation-turn-"]';
   const virtualTurnSelector = "[data-virtualized-turn], [data-turn-key]";
-  const turnSelector = `${legacyTurnSelector}, ${virtualTurnSelector}`;
+  const transcriptContainerSelector = "ol[data-conversation-transcript]";
+  const transcriptTurnSelector =
+    "ol[data-conversation-transcript] li[data-message-role]";
+  const turnSelector = `${legacyTurnSelector}, ${virtualTurnSelector}, ${transcriptTurnSelector}`;
   const legacyRoleSelector = "[data-message-author-role]";
   const virtualUserSelector = "[data-user-message-bubble]";
   const virtualAssistantOuterSelector =
     "[data-final-response], [data-response-body], [data-dil-response]";
-  const roleSelector = `${legacyRoleSelector}, ${virtualUserSelector}, ${virtualAssistantOuterSelector}`;
+  const transcriptRoleSelector = "li[data-message-role]";
+  const roleSelector = `${legacyRoleSelector}, ${virtualUserSelector}, ${virtualAssistantOuterSelector}, ${transcriptRoleSelector}`;
   const streamSelector = '[data-testid="stop-button"]';
   const excluded = [
     '[hidden], [inert], [aria-hidden="true"], nav, aside, script, style, template, noscript',
     '[role=navigation], [role=menu], [data-testid="thought-summary"]',
+    "[data-message-attribution], [data-message-actions], [data-message-intervention]",
+    "[data-assistant-placeholder-slot], [data-conversation-ads-supplement], [data-conversation-inline-beacon-slot]",
   ].join(",");
   const controls =
     "form, button, [role=button], [role=toolbar], input, select, textarea";
@@ -134,7 +183,7 @@ export function observeChatGPT(
   ].join(",");
 
   const messageBoundarySelector =
-    "[data-message-author-role], [data-user-message-bubble], [data-response-body], [data-final-response], [data-dil-response], article, main";
+    "[data-message-author-role], [data-user-message-bubble], [data-user-message-copy], [data-assistant-markdown-root], [data-response-body], [data-final-response], [data-dil-response], li[data-message-role], article, main";
 
   function isNearCodeContainer(element: Element): boolean {
     if (element.closest("pre")) return true;
@@ -240,6 +289,7 @@ export function observeChatGPT(
   let stage = "region-discovery";
   let nodes = 0;
   const effectiveMaxCharacters = resolveEffectiveCaptureCharacterLimit(batch);
+  const effectiveMessageReadNodes = resolveEffectiveObservationNodeLimit(batch);
   let characters = 0;
   function count(value: string | null) {
     characters += value?.length ?? 0;
@@ -277,15 +327,33 @@ export function observeChatGPT(
     return !stopAt;
   }
 
-  function walk(parent: Node, visit: (node: Node) => boolean, depth = 0) {
+  function walk(
+    parent: Node,
+    visit: (node: Node) => boolean,
+    depth = 0,
+    recoveryBudget?: ObservationWalkBudget,
+  ) {
     signal?.throwIfAborted();
-    if (depth > 48) throw new LimitExceededError("depth", depth, 48, stage);
+    if (recoveryBudget) recoveryBudget.checkDepth(depth);
+    else if (depth > MAX_OBSERVATION_DEPTH)
+      throw new LimitExceededError(
+        "depth",
+        depth,
+        MAX_OBSERVATION_DEPTH,
+        stage,
+      );
     for (let node = parent.firstChild; node; node = node.nextSibling) {
       signal?.throwIfAborted();
-      if (++nodes > 20_000)
-        throw new LimitExceededError("nodes", nodes, 20_000, stage);
+      const maxNodesForStage =
+        stage === "message-read" || stage === "turn-inspection"
+          ? effectiveMessageReadNodes
+          : MAX_OBSERVATION_NODES;
+      if (recoveryBudget) recoveryBudget.visitNode();
+      else if (++nodes > maxNodesForStage)
+        throw new LimitExceededError("nodes", nodes, maxNodesForStage, stage);
       if (node instanceof Element && !visible(node)) continue;
-      if (visit(node) && node.firstChild) walk(node, visit, depth + 1);
+      if (visit(node) && node.firstChild)
+        walk(node, visit, depth + 1, recoveryBudget);
     }
   }
 
@@ -311,6 +379,22 @@ export function observeChatGPT(
     }
 
     stage = "turn-discovery";
+    const candidateTranscripts = main.querySelectorAll(
+      transcriptContainerSelector,
+    );
+    let visibleTranscripts = 0;
+    const transcriptCap = Math.min(candidateTranscripts.length, 16);
+    for (let i = 0; i < transcriptCap; i++) {
+      const candidate = candidateTranscripts[i];
+      if (candidate && visibleInTree(candidate, main)) visibleTranscripts++;
+    }
+    if (visibleTranscripts > 1) {
+      issue(
+        "conversation-boundary",
+        "Expected one accessible conversation region.",
+      );
+      return result;
+    }
     const turns: Element[] = [];
     const stopCandidate = main.querySelector(streamSelector);
     let streaming = Boolean(
@@ -323,7 +407,9 @@ export function observeChatGPT(
         if (
           node.getAttribute("aria-busy") === "true" ||
           node.getAttribute("data-talvt-turn-state") === "streaming" ||
-          node.getAttribute("data-talvt-turn-state") === "pending"
+          node.getAttribute("data-talvt-turn-state") === "pending" ||
+          node.getAttribute("data-message-complete") === "false" ||
+          Boolean(node.querySelector('[data-message-complete="false"]'))
         )
           streaming = true;
         if (turns.length === 150)
@@ -335,10 +421,18 @@ export function observeChatGPT(
       return !node.matches(controls);
     });
     onRegion?.(main, turns);
-    if (unscoped || !turns.length) {
+    if (unscoped) {
       issue(
         "conversation-turns",
         "Conversation messages could not be assigned to supported turns.",
+      );
+      return result;
+    }
+    if (!turns.length) {
+      result.detection = "non-conversation";
+      issue(
+        "non-conversation",
+        "No conversation messages detected. Open a conversation or allow the conversation to finish loading, then try again.",
       );
       return result;
     }
@@ -487,8 +581,16 @@ export function observeChatGPT(
     function resolveTurnKey(
       turn: Element,
       isLegacy: boolean,
+      isTranscript: boolean,
     ): string | undefined {
       if (isLegacy) return count(turn.getAttribute("data-testid"))?.trim();
+      if (isTranscript) {
+        return (
+          count(turn.getAttribute("id"))?.trim() ||
+          count(turn.getAttribute("data-message-id"))?.trim() ||
+          undefined
+        );
+      }
       const direct =
         count(turn.getAttribute("data-turn-key"))?.trim() ||
         count(turn.getAttribute("data-content-search-turn-key"))?.trim();
@@ -511,7 +613,9 @@ export function observeChatGPT(
     for (const turn of turns) {
       stage = "turn-inspection";
       const isLegacyTurn = turn.matches(legacyTurnSelector);
-      const turnKey = resolveTurnKey(turn, isLegacyTurn);
+      const isTranscriptTurn =
+        !isLegacyTurn && turn.matches(transcriptTurnSelector);
+      const turnKey = resolveTurnKey(turn, isLegacyTurn, isTranscriptTurn);
       if (
         !turnKey ||
         seenTurns.has(turnKey) ||
@@ -561,6 +665,125 @@ export function observeChatGPT(
           role,
           ...(sourceId?.trim() ? { sourceId } : {}),
         });
+      } else if (isTranscriptTurn) {
+        const role = count(turn.getAttribute("data-message-role"))?.trim();
+        const recordAmbiguous = (
+          subReason: AmbiguousMessageSubReason,
+          roleHint?: string,
+        ) => {
+          const contentRootSelector =
+            roleHint === "user"
+              ? "[data-user-message-copy], [data-user-message-bubble]"
+              : roleHint === "assistant"
+                ? "[data-assistant-markdown-root], [data-assistant-markdown]"
+                : "[data-user-message-copy], [data-user-message-bubble], [data-assistant-markdown-root], [data-assistant-markdown]";
+          const contentRootEl = turn.querySelector(contentRootSelector);
+          result.ambiguousDiagnostic ??= {
+            subReason,
+            hasContentRoot: Boolean(contentRootEl),
+            contentRootVisible: Boolean(
+              contentRootEl && visibleInTree(contentRootEl, turn),
+            ),
+            hydrating: Boolean(result.hydrating),
+            hasPlaceholderSlot: Boolean(
+              turn.querySelector("[data-assistant-placeholder-slot]"),
+            ),
+          };
+          issue(
+            "ambiguous-message",
+            `A turn has missing or ambiguous message role or branch evidence (${subReason}).`,
+          );
+        };
+        if (role !== "user" && role !== "assistant") {
+          recordAmbiguous("role", role);
+          continue;
+        }
+        let nestedTurn = false;
+        walk(turn, (node) => {
+          if (!(node instanceof Element) || node.matches(controls))
+            return false;
+          if (
+            node.matches(turnSelector) ||
+            node.matches("li[data-message-role]")
+          ) {
+            nestedTurn = true;
+            return false;
+          }
+          if (node.matches("time[datetime]")) timeElements.push(node);
+          if (role === "user") {
+            if (node.matches("[data-user-message-copy]")) {
+              const sourceId = resolveAncestorId(node, turn, [
+                "data-message-id",
+                "id",
+              ]);
+              extracted.push({
+                element: node,
+                role: "user",
+                ...(sourceId ? { sourceId } : {}),
+              });
+              return false;
+            }
+            if (node.matches("[data-user-message-bubble]")) {
+              if (hasVisibleDescendant(node, "[data-user-message-copy]"))
+                return true;
+              const sourceId = resolveAncestorId(node, turn, [
+                "data-message-id",
+                "id",
+              ]);
+              extracted.push({
+                element: node,
+                role: "user",
+                ...(sourceId ? { sourceId } : {}),
+              });
+              return false;
+            }
+            return true;
+          }
+          if (node.matches("[data-assistant-markdown-root]")) {
+            if (isExcludedThinkingOnlyContainer(node)) return false;
+            const sourceId = resolveAncestorId(node, turn, [
+              "data-message-id",
+              "id",
+            ]);
+            extracted.push({
+              element: node,
+              role: "assistant",
+              ...(sourceId ? { sourceId } : {}),
+            });
+            return false;
+          }
+          if (node.matches("[data-assistant-markdown]")) {
+            if (isExcludedThinkingOnlyContainer(node)) return false;
+            const sourceId = resolveAncestorId(node, turn, [
+              "data-message-id",
+              "id",
+            ]);
+            extracted.push({
+              element: node,
+              role: "assistant",
+              ...(sourceId ? { sourceId } : {}),
+            });
+            return false;
+          }
+          return true;
+        });
+        if (nestedTurn) {
+          recordAmbiguous("nested-turn", role);
+          continue;
+        }
+        if (extracted.length === 0) {
+          if (isExcludedThinkingOnlyContainer(turn)) continue;
+          if (
+            role === "assistant" &&
+            (turn.getAttribute("aria-busy") === "true" ||
+              Boolean(turn.querySelector("[data-assistant-placeholder-slot]")))
+          ) {
+            result.hydrating = true;
+            continue;
+          }
+          recordAmbiguous("no-content-root", role);
+          continue;
+        }
       } else {
         let nestedLegacyTurn = false;
         walk(turn, (node) => {
@@ -708,7 +931,8 @@ export function observeChatGPT(
       stage = "message-read";
       if (readMessage) {
         readMessage(message, metadata, {
-          walk,
+          walk: (parent, visit, recoveryBudget) =>
+            walk(parent, visit, 0, recoveryBudget),
           count,
           issue,
           isControl: (element) => element.matches(controls),

@@ -14,7 +14,7 @@ type ChatGPTJobParams = {
   selectedMessageIndices?: number[];
 };
 
-type SwResponse = { ok: boolean; code?: string };
+type SwResponse = { ok: boolean; code?: string; detail?: string };
 
 // 90 KiB raw -> 120 KiB base64, strictly within extensionMessageSchema's 128 KiB base64 cap.
 const ASSET_SEGMENT_BYTES = 90 * 1024;
@@ -201,6 +201,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         : undefined;
     let swRejected = false;
     let swRejectionCode: string | undefined;
+    let swRejectionDetail: string | undefined;
     const ac = new AbortController();
     let heartbeatSequence = 0;
     let lastHeartbeatInfo: {
@@ -242,6 +243,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
       if (!ack.ok && !ac.signal.aborted) {
         swRejected = true;
         swRejectionCode ??= ack.code ?? "sw-rejected";
+        swRejectionDetail ??= ack.detail;
         ac.abort();
       }
     }
@@ -283,6 +285,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
             if (!assetAck.ok) {
               swRejected = true;
               swRejectionCode ??= assetAck.code ?? "asset-rejected";
+              swRejectionDetail ??= assetAck.detail;
               ac.abort();
               throw new Error(assetAck.code ?? "asset-rejected");
             }
@@ -295,6 +298,7 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
           if (!chunkAck.ok) {
             swRejected = true;
             swRejectionCode ??= chunkAck.code ?? "chunk-rejected";
+            swRejectionDetail ??= chunkAck.detail;
             ac.abort();
             throw new Error(chunkAck.code ?? "chunk-rejected");
           }
@@ -321,9 +325,15 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         !SW_CANCELLED_REJECTION_CODES.has(swRejectionCode)
       ) {
         const safeCode = normalizeRejectionCode(swRejectionCode);
+        const safeDetail =
+          swRejectionDetail && swRejectionDetail.length <= 100
+            ? swRejectionDetail
+            : swRejectionDetail?.slice(0, 100);
         await fail(
           safeCode,
-          `Capture stopped after background worker rejected progress or data (${safeCode}).`,
+          safeDetail
+            ? `Capture stopped after background worker rejected progress or data (${safeCode}: ${safeDetail}).`
+            : `Capture stopped after background worker rejected progress or data (${safeCode}).`,
         );
       }
       return;
@@ -366,10 +376,22 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
         );
         return;
       }
+      const INVALID_SOURCE_DIAGNOSTIC_CODES = new Set([
+        "conversation-boundary",
+        "conversation-turns",
+        "non-conversation",
+        "document-title-required",
+        "document-validation",
+      ]);
+      const invalidSourceCode = res.diagnostics.find(({ code }) =>
+        INVALID_SOURCE_DIAGNOSTIC_CODES.has(code),
+      )?.code;
       const reasonMap: Record<string, { code: string; message: string }> = {
         "invalid-source": {
-          code: "unsupported-page",
-          message: "No supported ChatGPT conversation found on this page.",
+          code: invalidSourceCode ?? "unsupported-page",
+          message: invalidSourceCode
+            ? `No supported ChatGPT conversation found on this page (${invalidSourceCode}).`
+            : "No supported ChatGPT conversation found on this page.",
         },
         "missing-identity": {
           code: "missing-identity",
@@ -425,12 +447,16 @@ async function runChatGPTJob(job: ChatGPTJobParams): Promise<void> {
           message: "A capture is already active for this document.",
         },
       };
-      const mapped = reasonMap[res.reason] ?? {
-        code: "capture-failed",
-        message:
-          res.diagnostics[0]?.message ??
-          `Capture failed (${res.reason || "unknown"}).`,
-      };
+      const failureDiagnostic = res.diagnostics.find(
+        ({ code }) => code === res.failure?.code,
+      );
+      const mapped = failureDiagnostic ??
+        reasonMap[res.reason] ?? {
+          code: res.reason,
+          message:
+            res.diagnostics[0]?.message ??
+            `Capture failed (${res.reason || "unknown"}).`,
+        };
       await fail(mapped.code, mapped.message);
       return;
     }

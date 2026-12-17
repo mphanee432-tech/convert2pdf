@@ -43,11 +43,15 @@ export type StorageErrorCode =
 
 export class StorageError extends Error {
   readonly code: StorageErrorCode;
+  readonly detail?: string;
 
-  constructor(code: StorageErrorCode, message: string) {
+  constructor(code: StorageErrorCode, message: string, detail?: string) {
     super(message);
     this.name = "StorageError";
     this.code = code;
+    if (detail !== undefined) {
+      this.detail = detail;
+    }
   }
 }
 

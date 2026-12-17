@@ -1,10 +1,16 @@
-import { parseDocumentChunk, type DocumentChunk } from "../document";
+import {
+  documentChunkSchema,
+  enforceUdmBudget,
+  UdmBudgetError,
+  type DocumentChunk,
+} from "../document";
 import { sha256HexFromBytes } from "../infrastructure/storage/invariants";
 import {
   checkMessageBounds,
   CHUNK_SEGMENT_BYTES,
   MAX_CHUNK_PARTS,
   MAX_SEGMENTED_CHUNK_BYTES,
+  summarizeValidationFailure,
 } from "./messages";
 
 export type ChunkPartMessage = {
@@ -140,6 +146,7 @@ export type ChunkSegmentReceiveResult =
         | "chunk-size-mismatch"
         | "chunk-integrity-mismatch"
         | "malformed-message";
+      detail?: string;
     };
 
 /**
@@ -265,22 +272,63 @@ export class ChunkTransferAssembler {
       );
       parsed = JSON.parse(jsonText);
     } catch {
-      return { ok: false, code: "malformed-message" };
+      return {
+        ok: false,
+        code: "malformed-message",
+        detail: summarizeValidationFailure({
+          stage: "chunk-reassembly",
+          rawMessageType: "capture:chunk-part",
+          kind: "json-decode",
+        }),
+      };
     }
 
     try {
-      const validatedChunk = parseDocumentChunk(parsed);
-      if (validatedChunk.chunkIndex !== existing.sequence) {
-        return { ok: false, code: "malformed-message" };
-      }
+      enforceUdmBudget(parsed);
+    } catch (error) {
       return {
-        ok: true,
-        complete: true,
-        chunk: validatedChunk,
-        totalBytes: existing.totalBytes,
+        ok: false,
+        code: "malformed-message",
+        detail: summarizeValidationFailure({
+          stage: "chunk-reassembly",
+          rawMessageType: "capture:chunk-part",
+          kind:
+            error instanceof UdmBudgetError ? error.code : "schema-validation",
+        }),
       };
-    } catch {
-      return { ok: false, code: "malformed-message" };
     }
+
+    const chunkParsed = documentChunkSchema.safeParse(parsed);
+    if (!chunkParsed.success) {
+      return {
+        ok: false,
+        code: "malformed-message",
+        detail: summarizeValidationFailure({
+          stage: "chunk-reassembly",
+          rawMessageType: "capture:chunk-part",
+          kind: "schema-validation",
+          issues: chunkParsed.error.issues,
+        }),
+      };
+    }
+    const validatedChunk = chunkParsed.data;
+    if (validatedChunk.chunkIndex !== existing.sequence) {
+      return {
+        ok: false,
+        code: "malformed-message",
+        detail: summarizeValidationFailure({
+          stage: "chunk-reassembly",
+          rawMessageType: "capture:chunk-part",
+          kind: "schema-validation",
+          issues: [{ path: ["chunkIndex"], code: "invalid_value" }],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      complete: true,
+      chunk: validatedChunk,
+      totalBytes: existing.totalBytes,
+    };
   }
 }

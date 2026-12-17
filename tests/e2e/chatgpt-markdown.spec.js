@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { attachPopup } from "./chrome-action.js";
+import { usingNativeTiming } from "./native-timing.js";
 
 // Valid 1x1 transparent PNG (67 bytes), padded with a valid PNG ancillary tEXt chunk to ~135 KiB
 // (>90 KiB single-message IPC bound) so multi-segment asset transfer is exercised end-to-end.
@@ -129,6 +130,7 @@ function startFixtureServer() {
 }
 
 const test = base.extend({
+  normalTimerScheduling: [false, { option: true }],
   profile: async ({}, use) => {
     const profiles = "D:/DevCache/Playwright/gpt-to-pdf-profiles";
     await mkdir(profiles, { recursive: true });
@@ -139,8 +141,12 @@ const test = base.extend({
       await rm(profile, { recursive: true, force: true, maxRetries: 4 });
     }
   },
-  context: async ({ profile }, use) => {
+  context: async ({ normalTimerScheduling, profile }, use) => {
     const build = path.resolve(".output/chrome-mv3");
+    if (normalTimerScheduling) {
+      await usingNativeTiming(profile, build, use);
+      return;
+    }
     const context = await chromium.launchPersistentContext(profile, {
       channel: "chromium",
       headless: false,
@@ -171,13 +177,16 @@ test.afterAll(async () => {
   );
 });
 
-async function createPopupHelper(context, page, profile) {
-  const worker =
-    context
-      .serviceWorkers()
-      .find((item) => item.url().endsWith("/background.js")) ??
-    (await context.waitForEvent("serviceworker"));
-  const id = new URL(worker.url()).hostname;
+async function createPopupHelper(context, page, profile, { extensionId } = {}) {
+  let id = extensionId;
+  if (!id) {
+    const worker =
+      context
+        .serviceWorkers()
+        .find((item) => item.url().endsWith("/background.js")) ??
+      (await context.waitForEvent("serviceworker"));
+    id = new URL(worker.url()).hostname;
+  }
   const popupUrl = `chrome-extension://${id}/popup.html`;
   const session = await context.browser().newBrowserCDPSession();
 
@@ -281,7 +290,7 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
 
   await page.goto("https://chatgpt.com/c/m2-07-chat");
   const helper = await createPopupHelper(context, page, profile);
-  const { evaluate } = await helper.openPopup();
+  let { evaluate } = await helper.openPopup();
 
   // 1. Entire conversation (contains >90 KiB PNG repeated twice -> downloads valid .zip)
   await evaluate(`
@@ -430,7 +439,15 @@ test("M2-07 integrated E2E: exports entire, main, selected messages and selected
   expect(selectionMd).toContain("selected snippet text");
   expect(selectionMd).not.toContain("Third closing message.");
 
-  // 5. Session cleanup via Clear session button
+  // 5. Session cleanup via Clear session button (reacquire native popup after downloads)
+  ({ evaluate } = await helper.openPopup());
+  await expect
+    .poll(() =>
+      evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
   await evaluate(`
     (() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
@@ -546,6 +563,14 @@ test("M2-07 integrated E2E: survives popup closure via SW + IndexedDB, handles c
   expect(strFromU8(rehydratedZip["M2-07-Integrated-Test-Chat.md"])).toContain(
     "First user prompt",
   );
+  popup = await helper.openPopup();
+  await expect
+    .poll(() =>
+      popup.evaluate(
+        "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session'))",
+      ),
+    )
+    .toBe(true);
   await popup.evaluate(`
     (() => {
       const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
@@ -898,7 +923,9 @@ test("M2-08D3 E2E: installed extension exports Markdown from a ChatGPT Project c
         popup.evaluate("document.querySelector('[role=status]')?.textContent"),
       { timeout: 15_000 },
     )
-    .toBe("No supported ChatGPT conversation found on this page.");
+    .toBe(
+      "No supported ChatGPT conversation found on this page (conversation-boundary).",
+    );
   expect(helper.completed.length).toBe(1);
 
   const unexpected = requests.filter(
@@ -2801,4 +2828,490 @@ test("M7-03 E2E: validates message ranges, exports selected messages and selecte
       .isDisabled(),
   ).toBe(false);
   await selPreviewPage.close();
+});
+
+const FAILURE_DIAGNOSTIC_LAYOUTS = {
+  article: `<article data-testid="conversation-turn-1">
+    <div data-message-author-role="user" data-message-id="private-fixture-id">
+      <p>Private fixture text.</p>
+    </div>
+  </article>`,
+  virtualized: `<div data-virtualized-turn="" data-turn-key="tk-1" data-talvt-turn-state="idle">
+    <div data-accepted-prompt-id="private-fixture-id">
+      <div data-user-message-bubble="" data-user-message-has-prompt="true">
+        <div data-thread-reading-passage=""><p>Private fixture text.</p></div>
+      </div>
+    </div>
+  </div>`,
+  transcript: `<ol data-conversation-transcript="">
+    <li id="private-fixture-id" data-message-role="user">
+      <div data-user-message-bubble="">
+        <div data-user-message-copy=""><p>Private fixture text.</p></div>
+      </div>
+    </li>
+  </ol>`,
+};
+
+for (const [layout, turns] of Object.entries(FAILURE_DIAGNOSTIC_LAYOUTS)) {
+  test(`shows safe failure diagnostics for the ${layout} layout`, async ({
+    context,
+    page,
+    profile,
+  }) => {
+    const url = "https://chatgpt.com/uc/private-fixture-url";
+    await page.route(url, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><title>Diagnostic fixture</title><main>${turns}</main>`,
+      }),
+    );
+    await page.goto(url);
+    const helper = await createPopupHelper(context, page, profile);
+    const popup = await helper.openPopup();
+
+    // Inject into the extension's isolated world using the fixture's activeTab grant.
+    await popup.evaluate(`
+      (async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => {
+            crypto.subtle.digest = () => {
+              const error = new TypeError("private-fixture-message <p>private</p>");
+              error.name = "private-fixture-name";
+              error.stack = "private-fixture-stack";
+              throw error;
+            };
+          },
+        });
+        [...document.querySelectorAll('button')]
+          .find(b => b.textContent === 'Export ChatGPT to Markdown').click();
+      })()
+    `);
+
+    const code = "capture-failed-unexpected-exception";
+    const stage = "fingerprint-message";
+    const exceptionType = "TypeError";
+    const statusText = () =>
+      popup.evaluate("document.querySelector('[role=status]').textContent");
+    await expect
+      .poll(statusText)
+      .toContain(`${code}, stage ${stage}, ${exceptionType}`);
+    const failure = await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:status' })",
+    );
+    expect(failure).toMatchObject({ status: "failed", code });
+    expect(failure.message).toBe(await statusText());
+
+    const { trace } = await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:trace' })",
+    );
+    expect(trace.summary).toMatchObject({
+      stopReason: "capture-failed",
+      failure: { code, stage, exceptionType },
+      coverage: "incomplete",
+      cleanupCompleted: true,
+    });
+    expect(JSON.stringify([failure.message, trace])).not.toMatch(
+      /private-fixture|Private fixture text|<p>|https:\/\//u,
+    );
+    expect(helper.downloads).toHaveLength(0);
+  });
+}
+
+function buildBackgroundTimerChatHtml({
+  missingLastId,
+  messageCount = 6,
+  disableBackgroundFallback = false,
+}) {
+  const messages = Array.from({ length: messageCount }, (_, index) => {
+    const num = index + 1;
+    const isLast = num === messageCount;
+    return {
+      id: missingLastId && isLast ? null : `bt-${num}`,
+      role: num % 2 === 1 ? "user" : "assistant",
+      text:
+        num % 2 === 1
+          ? `Background timer prompt ${num}.`
+          : `Background timer answer ${num}.`,
+    };
+  });
+  const title = disableBackgroundFallback
+    ? "Background Timer Stale Virtualizer Chat"
+    : missingLastId
+      ? "Background Timer Missing ID Chat"
+      : "Background Timer Unknown Coverage Chat";
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>${title}</title></head>
+<body>
+  <main>
+    <div id="scroller" style="height: 360px; overflow-y: auto; overflow-anchor: none;">
+      <div id="top-spacer" style="height: 0px;"></div>
+      <div id="window"></div>
+      <div id="bottom-spacer" style="height: 0px;"></div>
+    </div>
+  </main>
+  <script>
+    const MESSAGES = ${JSON.stringify(messages)};
+    const DISABLE_BG_FALLBACK = ${JSON.stringify(disableBackgroundFallback)};
+    const ITEM_HEIGHT = 240;
+    const WINDOW_SIZE = 4;
+    const sc = document.getElementById("scroller");
+    const topSpacer = document.getElementById("top-spacer");
+    const win = document.getElementById("window");
+    const bottomSpacer = document.getElementById("bottom-spacer");
+    let renderedStart = -1;
+    let lastScrollTop = -1;
+
+    function render() {
+      const maxStart = MESSAGES.length - WINDOW_SIZE;
+      const start = Math.max(0, Math.min(maxStart, Math.floor(sc.scrollTop / ITEM_HEIGHT)));
+      if (start === renderedStart) return;
+      renderedStart = start;
+      topSpacer.style.height = (start * ITEM_HEIGHT) + "px";
+      bottomSpacer.style.height = ((MESSAGES.length - start - WINDOW_SIZE) * ITEM_HEIGHT) + "px";
+      win.innerHTML = MESSAGES.slice(start, start + WINDOW_SIZE)
+        .map((m, offset) => {
+          const idAttr = m.id ? ' data-message-id="' + m.id + '"' : "";
+          return '<article data-testid="conversation-turn-' + (start + offset + 1) + '" style="height:' + ITEM_HEIGHT + 'px;box-sizing:border-box;">' +
+            '<div data-message-author-role="' + m.role + '"' + idAttr + '><p>' + m.text + "</p></div>" +
+          "</article>";
+        })
+        .join("");
+    }
+
+    function onScroll() {
+      if (lastScrollTop === sc.scrollTop) return;
+      lastScrollTop = sc.scrollTop;
+      render();
+    }
+
+    sc.addEventListener("scroll", onScroll);
+    // Match experiments/poc-02-03/fixture.mjs: a background fixture may defer paint-driven scroll events.
+    if (!DISABLE_BG_FALLBACK) {
+      setInterval(onScroll, 45);
+    }
+    render();
+    sc.scrollTop = ITEM_HEIGHT;
+    lastScrollTop = sc.scrollTop;
+    render();
+    document.documentElement.dataset.ready = "yes";
+  </script>
+</body>
+</html>`;
+}
+
+test.describe("with Chromium background timer throttling enabled", () => {
+  test.use({ normalTimerScheduling: true });
+  for (const visibility of ["hidden", "visible"]) {
+    test(
+      "terminates missing-identity and unknown-coverage captures with the source " +
+        visibility,
+      async ({ context, page, profile }) => {
+        const otherTab = await context.newPage();
+        await otherTab.goto("chrome://extensions/");
+        const extensionId = await otherTab
+          .locator("extensions-item")
+          .filter({ hasText: "GPT to PDF" })
+          .getAttribute("id");
+        expect(extensionId).toMatch(/^[a-p]{32}$/u);
+        await otherTab.goto(
+          `chrome-extension://${extensionId}/print-preview.html`,
+        );
+
+        await context.route("https://chatgpt.com/**", (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/c/native-timing-missing") {
+            return route.fulfill({
+              status: 200,
+              contentType: "text/html; charset=utf-8",
+              body: buildBackgroundTimerChatHtml({ missingLastId: true }),
+            });
+          }
+          if (url.pathname === "/c/native-timing-unknown") {
+            return route.fulfill({
+              status: 200,
+              contentType: "text/html; charset=utf-8",
+              body: buildBackgroundTimerChatHtml({ missingLastId: false }),
+            });
+          }
+          return route.fulfill({ status: 404, body: "Not found" });
+        });
+
+        const helper = await createPopupHelper(context, page, profile, {
+          extensionId,
+        });
+        const actual = [];
+
+        for (const scenario of [
+          {
+            route: "missing",
+            url: "https://chatgpt.com/c/native-timing-missing",
+          },
+          {
+            route: "unknown",
+            url: "https://chatgpt.com/c/native-timing-unknown",
+          },
+        ]) {
+          await page.goto(scenario.url);
+          await expect(page.locator("html")).toHaveAttribute(
+            "data-ready",
+            "yes",
+          );
+          const originalScrollTop = await page.evaluate(
+            () => document.getElementById("scroller").scrollTop,
+          );
+          expect(originalScrollTop).toBe(240);
+
+          let popup = await helper.openPopup();
+          await popup.evaluate(`
+            (() => {
+              const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+              btn.click();
+            })()
+          `);
+          await expect
+            .poll(
+              () =>
+                popup.evaluate(
+                  "chrome.runtime.sendMessage({ type: 'capture:status' }).then(r => r?.status)",
+                ),
+              { timeout: 10_000 },
+            )
+            .toMatch(/^(active|finalized|failed)$/);
+          await helper.closePopup();
+
+          await (visibility === "visible" ? page : otherTab).bringToFront();
+          await expect
+            .poll(() => page.evaluate(() => document.visibilityState))
+            .toBe(visibility);
+          await expect
+            .poll(() => otherTab.evaluate(() => document.visibilityState))
+            .toBe(visibility === "visible" ? "hidden" : "visible");
+
+          let terminalStatus;
+          await expect
+            .poll(
+              async () => {
+                terminalStatus = await otherTab.evaluate(() =>
+                  chrome.runtime.sendMessage({ type: "capture:status" }),
+                );
+                return terminalStatus?.status;
+              },
+              { timeout: 35_000 },
+            )
+            .toMatch(/^(finalized|failed)$/);
+
+          expect(await page.evaluate(() => document.visibilityState)).toBe(
+            visibility,
+          );
+          expect(await otherTab.evaluate(() => document.visibilityState)).toBe(
+            visibility === "visible" ? "hidden" : "visible",
+          );
+          expect(
+            await page.evaluate(
+              () => document.getElementById("scroller").scrollTop,
+            ),
+          ).toBe(originalScrollTop);
+
+          popup = await helper.openPopup();
+          const { trace } = await popup.evaluate(
+            "chrome.runtime.sendMessage({ type: 'capture:trace' })",
+          );
+          actual.push({
+            route: scenario.route,
+            status: terminalStatus.status,
+            code: terminalStatus.code ?? null,
+            stopReason: trace.summary.stopReason,
+            coverage: trace.summary.coverage,
+            restoration: trace.summary.restoration,
+            cleanupCompleted: trace.summary.cleanupCompleted,
+            knownCount: trace.summary.knownCount,
+            acknowledgedCount: trace.summary.acknowledgedCount,
+          });
+
+          if (scenario.route === "missing") {
+            expect(helper.downloads).toHaveLength(0);
+          } else {
+            await expect
+              .poll(() =>
+                popup.evaluate(
+                  "Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Download Markdown'))",
+                ),
+              )
+              .toBe(true);
+            await popup.evaluate(`
+              (() => {
+                const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Download Markdown');
+                btn.click();
+              })()
+            `);
+            await expect
+              .poll(() => helper.completed.length, { timeout: 15_000 })
+              .toBe(1);
+            const md = await readFile(
+              path.join(profile, helper.completed[0]),
+              "utf8",
+            );
+            for (let i = 1; i <= 6; i++) {
+              const marker =
+                i % 2 === 1
+                  ? `Background timer prompt ${i}.`
+                  : `Background timer answer ${i}.`;
+              expect(md).toContain(marker);
+            }
+            expect(md).toContain(
+              "Capture coverage is `unknown` (`unproven-edge`)",
+            );
+            await popup.evaluate(`
+              (() => {
+                const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Clear session');
+                btn.click();
+              })()
+            `);
+            await expect
+              .poll(() =>
+                popup.evaluate(
+                  "document.querySelector('[role=status]')?.textContent ?? ''",
+                ),
+              )
+              .toContain("Local capture session cleared.");
+          }
+          await helper.closePopup();
+        }
+
+        expect(actual).toEqual([
+          {
+            route: "missing",
+            status: "failed",
+            code: "missing-identity",
+            stopReason: "missing-identity",
+            coverage: "incomplete",
+            restoration: "restored",
+            cleanupCompleted: true,
+            knownCount: 5,
+            acknowledgedCount: expect.any(Number),
+          },
+          {
+            route: "unknown",
+            status: "finalized",
+            code: null,
+            stopReason: "unproven-edge",
+            coverage: "unknown",
+            restoration: "restored",
+            cleanupCompleted: true,
+            knownCount: 6,
+            acknowledgedCount: 6,
+          },
+        ]);
+        await otherTab.close();
+      },
+    );
+  }
+
+  test("terminates safely with incomplete coverage when hidden virtualized content fails to update", async ({
+    context,
+    page,
+    profile,
+  }) => {
+    const otherTab = await context.newPage();
+    await otherTab.goto("chrome://extensions/");
+    const extensionId = await otherTab
+      .locator("extensions-item")
+      .filter({ hasText: "GPT to PDF" })
+      .getAttribute("id");
+    expect(extensionId).toMatch(/^[a-p]{32}$/u);
+    await otherTab.goto(`chrome-extension://${extensionId}/print-preview.html`);
+
+    await context.route("https://chatgpt.com/**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/c/native-timing-stale") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          body: buildBackgroundTimerChatHtml({
+            missingLastId: false,
+            messageCount: 8,
+            disableBackgroundFallback: true,
+          }),
+        });
+      }
+      return route.fulfill({ status: 404, body: "Not found" });
+    });
+
+    await page.goto("https://chatgpt.com/c/native-timing-stale");
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "yes");
+    const originalScrollTop = await page.evaluate(
+      () => document.getElementById("scroller").scrollTop,
+    );
+    expect(originalScrollTop).toBe(240);
+
+    const helper = await createPopupHelper(context, page, profile, {
+      extensionId,
+    });
+    let popup = await helper.openPopup();
+    await popup.evaluate(`
+      (() => {
+        const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Export ChatGPT to Markdown');
+        btn.click();
+      })()
+    `);
+    await expect
+      .poll(
+        () =>
+          popup.evaluate(
+            "chrome.runtime.sendMessage({ type: 'capture:status' }).then(r => r?.status)",
+          ),
+        { timeout: 10_000 },
+      )
+      .toMatch(/^(active|finalized|failed)$/);
+    await helper.closePopup();
+
+    await otherTab.bringToFront();
+    await expect
+      .poll(() => page.evaluate(() => document.visibilityState))
+      .toBe("hidden");
+    await expect
+      .poll(() => otherTab.evaluate(() => document.visibilityState))
+      .toBe("visible");
+
+    let terminalStatus;
+    await expect
+      .poll(
+        async () => {
+          terminalStatus = await otherTab.evaluate(() =>
+            chrome.runtime.sendMessage({ type: "capture:status" }),
+          );
+          return terminalStatus?.status;
+        },
+        { timeout: 35_000 },
+      )
+      .toMatch(/^(finalized|failed)$/);
+
+    expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
+    expect(await otherTab.evaluate(() => document.visibilityState)).toBe(
+      "visible",
+    );
+    expect(
+      await page.evaluate(() => document.getElementById("scroller").scrollTop),
+    ).toBe(originalScrollTop);
+
+    popup = await helper.openPopup();
+    const { trace } = await popup.evaluate(
+      "chrome.runtime.sendMessage({ type: 'capture:trace' })",
+    );
+    expect(trace.summary).toMatchObject({
+      stopReason: "loading-timeout",
+      coverage: "incomplete",
+      restoration: "restored",
+      cleanupCompleted: true,
+    });
+    expect(
+      trace.summary.diagnosticCodeCounts?.["readiness-stalled"] ?? 0,
+    ).toBeGreaterThan(0);
+    expect(helper.downloads).toHaveLength(0);
+    await helper.closePopup();
+    await otherTab.close();
+  });
 });

@@ -85,6 +85,12 @@ export type TraceEvent =
       extractedAliases: string[];
       domReplacedCount: number;
       fastPathSkipped: boolean;
+      ambiguousSubReason?: "role" | "nested-turn" | "no-content-root";
+      hasContentRoot?: boolean;
+      contentRootVisible?: boolean;
+      hydrating?: boolean;
+      hasPlaceholderSlot?: boolean;
+      readinessWatchdogActive?: boolean;
     }
   | {
       kind: "scroll";
@@ -176,8 +182,51 @@ export type TraceEvent =
       outcome: "retrying" | "exhausted";
     };
 
+export type CaptureStage =
+  | "initialize"
+  | "observe-conversation"
+  | "bind-scroll-container"
+  | "check-readiness"
+  | "wait-for-page"
+  | "extract-batch"
+  | "recover-code"
+  | "resolve-assets"
+  | "fingerprint-message"
+  | "compare-visuals"
+  | "revalidate-visual"
+  | "reconcile-window"
+  | "prepare-persistence"
+  | "validate-block-assets"
+  | "persist-block"
+  | "release-persisted-assets"
+  | "report-progress"
+  | "report-heartbeat"
+  | "scroll-traversal"
+  | "recover-window-gap"
+  | "validate-terminal-window"
+  | "extract-terminal-window";
+
+export type CaptureFailure =
+  | {
+      code: "capture-failed-ack-visual" | "capture-failed-missing-asset-blob";
+      stage: "validate-block-assets";
+    }
+  | {
+      code: "capture-failed-unexpected-exception";
+      stage: CaptureStage;
+      exceptionType:
+        | "TypeError"
+        | "RangeError"
+        | "ReferenceError"
+        | "SyntaxError"
+        | "DOMException"
+        | "Error"
+        | "unknown";
+    };
+
 export type TraceSummary = {
   stopReason: string;
+  failure?: CaptureFailure;
   coverage: CoverageStatus;
   topEdgeReached: boolean;
   bottomEdgeReached: boolean;
@@ -384,6 +433,7 @@ export class CaptureTraceRecorder {
 
   finalize(input: {
     stopReason: string;
+    failure?: CaptureFailure;
     coverage: CoverageStatus;
     topEdgeReached: boolean;
     bottomEdgeReached: boolean;

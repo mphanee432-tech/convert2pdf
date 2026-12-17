@@ -1,7 +1,37 @@
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
-import { observeChatGPT } from "../../src/adapters/chatgpt/static";
 
 test.use({ launchOptions: { chromiumSandbox: true } });
+
+let staticBundle = "";
+
+test.beforeAll(async () => {
+  const resolve = createRequire(import.meta.resolve("wxt"));
+  const { build } = await import(pathToFileURL(resolve.resolve("vite")).href);
+  const output = await build({
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      write: false,
+      target: "chrome130",
+      lib: {
+        entry: fileURLToPath(
+          new URL("../../src/adapters/chatgpt/static.ts", import.meta.url),
+        ),
+        formats: ["iife"],
+        name: "__gptToPdfStatic",
+      },
+    },
+  });
+  staticBundle = output[0].output[0].code;
+});
+
+function observe(target) {
+  return target.evaluate(
+    `(() => {\n${staticBundle}\nreturn __gptToPdfStatic.observeChatGPT();\n})()`,
+  );
+}
 
 const url = "https://chatgpt.com/c/synthetic-test";
 const pre = "  const café = 1;\n\tprint(café);  \n";
@@ -49,7 +79,7 @@ test("T01 T04 T05 T06 T08 T10 T11 T12 T13 T14 T19: ordered active source", async
     ${turn(3, "repeat", "user", "Copy")}
     <form>${turn(10, "composer", "user", "draft")}</form></main>`,
   );
-  const result = await page.evaluate(observeChatGPT);
+  const result = await observe(page);
   expect(result).toEqual({
     detection: "conversation",
     title: "Synthetic title",
@@ -78,7 +108,7 @@ test("T01 T04 T05 T06 T08 T10 T11 T12 T13 T14 T19: ordered active source", async
       },
     ],
   });
-  expect(await page.evaluate(observeChatGPT)).toEqual(result);
+  expect(await observe(page)).toEqual(result);
 });
 
 test("T02: unsupported sources, categories and frames", async ({ page }) => {
@@ -89,23 +119,114 @@ test("T02: unsupported sources, categories and frames", async ({ page }) => {
     "https://chatgpt.com:8443/c/example",
   ]) {
     await open(page, "<main></main>", target);
-    expect((await page.evaluate(observeChatGPT)).detection).toBe(
-      "unsupported-source",
-    );
+    expect((await observe(page)).detection).toBe("unsupported-source");
   }
   await page.goto("about:blank");
-  expect((await page.evaluate(observeChatGPT)).detection).toBe(
-    "unsupported-source",
-  );
+  expect((await observe(page)).detection).toBe("unsupported-source");
   await open(page, "<main></main>", "https://chatgpt.com/");
-  expect((await page.evaluate(observeChatGPT)).detection).toBe(
+  const emptyRoot = await observe(page);
+  expect(emptyRoot.detection).toBe("non-conversation");
+  expect(emptyRoot.diagnostics.map(({ code }) => code)).toContain(
     "non-conversation",
   );
   await page.setContent('<iframe srcdoc="<main></main>"></iframe>');
   const frame = page.frames()[1];
-  expect((await frame.evaluate(observeChatGPT)).detection).toBe(
-    "unsupported-source",
-  );
+  expect((await observe(frame)).detection).toBe("unsupported-source");
+});
+
+test("T02B (ADR 079/082): URL-path-independent conversation detection across regular, Project, custom GPT, shared, and unfamiliar paths", async ({
+  page,
+}) => {
+  const validConversationHtml = `<main>${turn(1, "u1", "user", "<p>Hello</p>")}${turn(2, "a1", "assistant", "<p>World</p>")}</main>`;
+  const expectedNoMessagesText =
+    "No conversation messages detected. Open a conversation or allow the conversation to finish loading, then try again.";
+
+  // 1. Identical DOM produces identical conversation detection results across all URL paths on https://chatgpt.com
+  const conversationPaths = [
+    "https://chatgpt.com/c/67f12345-abcd-4321-9876-abcdef123456",
+    "https://chatgpt.com/g/g-p-67ab12cd-my_project/c/67f12345-abcd",
+    "https://chatgpt.com/g/g-abc123-custom-gpt",
+    "https://chatgpt.com/g/g-abc123-custom-gpt/c/67f12345-abcd",
+    "https://chatgpt.com/uc/67f12345-abcd-4321-9876-abcdef123456",
+    "https://chatgpt.com/share/67f12345-abcd",
+    "https://chatgpt.com/?temporary-chat=true",
+    "https://chatgpt.com/workspace/custom/thread-42",
+  ];
+  let baselineConversation;
+  for (const target of conversationPaths) {
+    await open(page, validConversationHtml, target);
+    const obs = await observe(page);
+    expect(obs.detection).toBe("conversation");
+    expect(obs.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(obs.messages.map((m) => m.sourceId)).toEqual(["u1", "a1"]);
+    if (!baselineConversation) baselineConversation = obs;
+    else expect(obs).toEqual(baselineConversation);
+  }
+
+  // 2. Identical zero-turn DOM produces identical non-conversation diagnostics regardless of pathname
+  const emptyPaths = [
+    "https://chatgpt.com/",
+    "https://chatgpt.com/c/empty-conversation",
+    "https://chatgpt.com/g/g-p-67ab12cd-my_project/project",
+    "https://chatgpt.com/g/g-abc123-custom-gpt",
+    "https://chatgpt.com/uc/empty-landing",
+    "https://chatgpt.com/share/empty-share",
+    "https://chatgpt.com/workspace/empty",
+  ];
+  let baselineEmpty;
+  for (const target of emptyPaths) {
+    await open(
+      page,
+      "<main><h1>Welcome to ChatGPT</h1><p>Start a new chat.</p></main>",
+      target,
+    );
+    const obs = await observe(page);
+    expect(obs).toEqual({
+      detection: "non-conversation",
+      messages: [],
+      coverage: "incomplete",
+      diagnostics: [
+        {
+          code: "non-conversation",
+          message: expectedNoMessagesText,
+          severity: "warning",
+        },
+      ],
+    });
+    if (!baselineEmpty) baselineEmpty = obs;
+    else expect(obs).toEqual(baselineEmpty);
+  }
+
+  // 3. Untrusted origins with valid conversation markup are still rejected as unsupported-source
+  for (const target of [
+    "https://chat.openai.com/c/67f12345-abcd",
+    "https://chatgpt.com.example.test/uc/67f12345-abcd",
+    "https://example.test/c/67f12345-abcd",
+    "http://chatgpt.com/uc/67f12345-abcd",
+  ]) {
+    await open(page, validConversationHtml, target);
+    const obs = await observe(page);
+    expect(obs.detection).toBe("unsupported-source");
+    expect(obs.messages).toEqual([]);
+  }
+
+  // 4. Genuine ambiguous markup and unscoped roles remain rejected with structural diagnostics regardless of pathname
+  for (const [markup, expectedCode] of [
+    ["<section><p>No main landmark</p></section>", "conversation-boundary"],
+    [
+      `<main>${turn(1, "u1", "user", "<p>One</p>")}</main><main>${turn(2, "a1", "assistant", "<p>Two</p>")}</main>`,
+      "conversation-boundary",
+    ],
+    [
+      '<main><div data-message-author-role="user">Unscoped</div></main>',
+      "conversation-turns",
+    ],
+  ]) {
+    await open(page, markup, "https://chatgpt.com/uc/ambiguous-1");
+    const obs = await observe(page);
+    expect(obs.detection).toBe("ambiguous-markup");
+    expect(obs.diagnostics.map(({ code }) => code)).toContain(expectedCode);
+  }
 });
 
 test("T03 T07: uncertain boundaries, branch, identity and order", async ({
@@ -134,7 +255,7 @@ test("T03 T07: uncertain boundaries, branch, identity and order", async ({
     ],
   ]) {
     await page.setContent(markup);
-    const result = await page.evaluate(observeChatGPT);
+    const result = await observe(page);
     expect(result.messages).toEqual([]);
     expect(result.coverage).toBe("incomplete");
     expect(result.diagnostics.map(({ code }) => code)).toEqual([code]);
@@ -159,7 +280,7 @@ test("T09 T15 T16 T17: missing metadata, unsupported content and streaming", asy
     )}</main>`,
   );
   const before = requests.slice();
-  const result = await page.evaluate(observeChatGPT);
+  const result = await observe(page);
   expect(result.coverage).toBe("incomplete");
   expect(result.title).toBeUndefined();
   expect(result.messages).toHaveLength(1);
@@ -180,7 +301,7 @@ test("T18: bounded rejection without a partial message list", async ({
   await open(page, "<main></main>");
   const first = turn(1, "one", "user", "small");
   for (const input of [
-    turn(2, "two", "assistant", "a".repeat(120_001)),
+    turn(2, "two", "assistant", "a".repeat(200_001)),
     "<div>".repeat(60) + "deep" + "</div>".repeat(60),
     "<span></span>".repeat(21_000),
     Array.from({ length: 150 }, (_, i) =>
@@ -188,7 +309,7 @@ test("T18: bounded rejection without a partial message list", async ({
     ).join(""),
   ]) {
     await page.setContent(`<main>${first}${input}</main>`);
-    const result = await page.evaluate(observeChatGPT);
+    const result = await observe(page);
     expect(result.coverage).toBe("incomplete");
     expect(result.messages).toEqual([]);
     expect(result.diagnostics.at(-1).code).toBe("static-limit");
@@ -203,7 +324,7 @@ test("M2-R01: message-authored time remains exact text", async ({ page }) => {
     ${turn(2, "dated", "assistant", '<p>Café at <time datetime="10:30">10:30 AM</time>.</p>')}
   </main>`,
   );
-  const result = await page.evaluate(observeChatGPT);
+  const result = await observe(page);
   expect(result.messages).toEqual([
     {
       sourceId: "plain",
@@ -231,7 +352,7 @@ test("M2-R01: only turn metadata supplies source timestamps", async ({
     ${turn(3, "ambiguous", "user", "Question", date + '<time datetime="2026-12-06">Other date</time>')}
   </main>`,
   );
-  const result = await page.evaluate(observeChatGPT);
+  const result = await observe(page);
   expect(result.messages).toEqual([
     {
       sourceId: "both",
@@ -267,7 +388,7 @@ test("M2-R02: DOM order survives sparse turn markers and rejects CSS conflicts",
     page,
     `<main style="display:flex; flex-direction:column">${first}${second}${third}</main>`,
   );
-  const ordered = await page.evaluate(observeChatGPT);
+  const ordered = await observe(page);
   expect(ordered.messages).toEqual([
     {
       sourceId: "first",
@@ -303,7 +424,7 @@ test("M2-R02: DOM order survives sparse turn markers and rejects CSS conflicts",
       .nth(1)
       .evaluate((article) => article.offsetTop),
   );
-  const conflict = await page.evaluate(observeChatGPT);
+  const conflict = await observe(page);
   expect(conflict.coverage).toBe("incomplete");
   expect(conflict.messages).toEqual([]);
   expect(conflict.diagnostics.map(({ code }) => code)).toEqual([
@@ -349,7 +470,7 @@ test("M2-R03: widget controls produce diagnostics without interaction", async ({
       characterData: true,
     });
   });
-  const result = await page.evaluate(observeChatGPT);
+  const result = await observe(page);
   expect(result.messages).toEqual([
     {
       sourceId: "widget",

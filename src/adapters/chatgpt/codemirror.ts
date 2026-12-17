@@ -11,6 +11,13 @@
  * - maxOverlapRetries: 2 smaller-step retries on disjoint or ambiguous windows
  */
 
+import {
+  MAX_CAPTURE_CHARACTERS,
+  MAX_OBSERVATION_DEPTH,
+  MAX_OBSERVATION_NODES,
+  type ObservationWalkBudget,
+} from "./static";
+
 export const CODEMIRROR_RECOVERY_LIMITS = {
   maxSteps: 200,
   maxWaitMs: 6_000,
@@ -19,7 +26,29 @@ export const CODEMIRROR_RECOVERY_LIMITS = {
   settleMs: 24,
   maxNoProgressSteps: 4,
   maxOverlapRetries: 2,
+  // Overlapping windows can reread lines many times. Bound that work separately
+  // from the output size and the size of any individual snapshot.
+  maxReadCharacters: 8 * MAX_CAPTURE_CHARACTERS,
+  maxNodeVisits: 8 * MAX_OBSERVATION_NODES,
 } as const;
+
+export type CodeMirrorSnapshotBudget = ObservationWalkBudget & {
+  checkCharacters: (additional: number) => void;
+  addCharacters: (additional: number) => void;
+};
+
+class CodeMirrorReadLimit extends Error {
+  constructor(
+    limit:
+      | "snapshot depth"
+      | "snapshot nodes"
+      | "snapshot characters"
+      | "cumulative nodes"
+      | "cumulative characters",
+  ) {
+    super(`Virtualized code recovery exceeded its ${limit} read limit.`);
+  }
+}
 
 export type LineNumberToken =
   { kind: "none" } | { kind: "valid"; value: number } | { kind: "invalid" };
@@ -179,20 +208,34 @@ function sameLineArray(
   return true;
 }
 
-function isGapSpacerElement(el: Element): boolean {
+function isGapSpacerElement(
+  el: Element,
+  budget: CodeMirrorSnapshotBudget | undefined,
+): boolean {
   if (el.matches('.cm-gap, [class*="cm-gap"]')) return true;
   if (
-    el.localName.toLowerCase() === "div" &&
-    el.getAttribute("aria-hidden") === "true" &&
-    el.childElementCount === 0 &&
-    !(el.textContent ?? "").trim()
+    el.localName.toLowerCase() !== "div" ||
+    el.getAttribute("aria-hidden") !== "true" ||
+    el.childElementCount !== 0 ||
+    !/\bheight\s*:\s*[1-9]/iu.test(el.getAttribute("style") ?? "")
   ) {
-    const style = el.getAttribute("style") ?? "";
-    if (/\bheight\s*:\s*[1-9]/iu.test(style)) {
-      return true;
-    }
+    return false;
   }
-  return false;
+  if (!budget) return !(el.textContent ?? "").trim();
+
+  // Avoid assembling all descendant text just to recognize an empty spacer.
+  for (const node of el.childNodes) {
+    budget.visitNode();
+    if (
+      node.nodeType !== Node.TEXT_NODE &&
+      node.nodeType !== Node.CDATA_SECTION_NODE
+    )
+      continue;
+    const text = node.nodeValue ?? "";
+    budget.addCharacters(text.length);
+    if (text.trim()) return false;
+  }
+  return true;
 }
 
 function readExplicitLineNumberToken(lineEl: Element): LineNumberToken {
@@ -220,9 +263,10 @@ function readPaddingPx(
   }
   const style = el.getAttribute("style") ?? "";
   const cssProp = side === "paddingTop" ? "padding-top" : "padding-bottom";
-  const match = new RegExp(`(?:^|;)\\s*${cssProp}\\s*:\\s*([0-9.]+)px`, "iu").exec(
-    style,
-  );
+  const match = new RegExp(
+    `(?:^|;)\\s*${cssProp}\\s*:\\s*([0-9.]+)px`,
+    "iu",
+  ).exec(style);
   if (match) {
     const parsed = Number.parseFloat(match[1]!);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -236,6 +280,7 @@ export function extractCodeMirrorSnapshot(
     value: string;
     hadUnsupported: boolean;
   },
+  budget?: CodeMirrorSnapshotBudget,
 ): CodeMirrorLineExtraction {
   const lines: string[] = [];
   const lineNumbers: (number | null)[] = [];
@@ -248,7 +293,8 @@ export function extractCodeMirrorSnapshot(
   let pendingGapAfterLine = false;
 
   for (const child of cmContent.children) {
-    if (isGapSpacerElement(child)) {
+    budget?.visitNode();
+    if (isGapSpacerElement(child, budget)) {
       if (!seenLine) {
         hasLeadingGap = true;
       } else if (!hasIntermediateGap) {
@@ -264,17 +310,22 @@ export function extractCodeMirrorSnapshot(
       continue;
     }
     seenLine = true;
-    const meaningfulChildren = [...child.childNodes].filter(
-      (n) => n.nodeType !== Node.COMMENT_NODE,
-    );
-    if (
-      meaningfulChildren.length === 1 &&
-      meaningfulChildren[0] instanceof Element &&
-      meaningfulChildren[0].matches("br")
-    ) {
+    let onlyChild: Node | undefined;
+    for (const node of child.childNodes) {
+      budget?.visitNode();
+      if (node.nodeType === Node.COMMENT_NODE) continue;
+      if (onlyChild) {
+        onlyChild = undefined;
+        break;
+      }
+      onlyChild = node;
+    }
+    if (onlyChild instanceof Element && onlyChild.matches("br")) {
+      budget?.addCharacters(1);
       lines.push("");
     } else {
       const res = extractLineText(child);
+      budget?.addCharacters(res.value.length + 1);
       if (res.hadUnsupported) hadUnsupported = true;
       lines.push(res.value);
     }
@@ -434,10 +485,7 @@ function isVerifiedCodeSpecificWrapper(
         const txt = (child.nodeValue ?? "").trim();
         if (!txt) continue;
         nonButtonHeaderChars += txt.length;
-        if (
-          nonButtonHeaderChars > 64 ||
-          !/^[a-z0-9+#._/:() -]+$/iu.test(txt)
-        ) {
+        if (nonButtonHeaderChars > 64 || !/^[a-z0-9+#._/:() -]+$/iu.test(txt)) {
           valid = false;
           return;
         }
@@ -514,7 +562,10 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 
 export async function recoverVirtualizedCodeMirror(
   cmContent: Element,
-  extractLineText: (lineEl: Element) => {
+  extractLineText: (
+    lineEl: Element,
+    budget: CodeMirrorSnapshotBudget,
+  ) => {
     value: string;
     hadUnsupported: boolean;
   },
@@ -538,7 +589,59 @@ export async function recoverVirtualizedCodeMirror(
     options.deadline ?? Infinity,
   );
 
-  const initial = extractCodeMirrorSnapshot(cmContent, extractLineText);
+  let recoveryNodes = 0;
+  let recoveryCharacters = 0;
+  function readSnapshot(): CodeMirrorLineExtraction | CodeMirrorReadLimit {
+    let snapshotNodes = 0;
+    let snapshotCharacters = 0;
+    function checkCharacters(additional: number) {
+      if (snapshotCharacters + additional > MAX_CAPTURE_CHARACTERS)
+        throw new CodeMirrorReadLimit("snapshot characters");
+      if (
+        recoveryCharacters + additional >
+        CODEMIRROR_RECOVERY_LIMITS.maxReadCharacters
+      )
+        throw new CodeMirrorReadLimit("cumulative characters");
+    }
+    const budget: CodeMirrorSnapshotBudget = {
+      checkDepth(depth) {
+        if (depth > MAX_OBSERVATION_DEPTH)
+          throw new CodeMirrorReadLimit("snapshot depth");
+      },
+      visitNode() {
+        signal?.throwIfAborted();
+        if (++snapshotNodes > MAX_OBSERVATION_NODES)
+          throw new CodeMirrorReadLimit("snapshot nodes");
+        if (++recoveryNodes > CODEMIRROR_RECOVERY_LIMITS.maxNodeVisits)
+          throw new CodeMirrorReadLimit("cumulative nodes");
+      },
+      checkCharacters,
+      addCharacters(additional) {
+        checkCharacters(additional);
+        snapshotCharacters += additional;
+        recoveryCharacters += additional;
+      },
+    };
+    try {
+      return extractCodeMirrorSnapshot(
+        cmContent,
+        (line) => extractLineText(line, budget),
+        budget,
+      );
+    } catch (error) {
+      if (error instanceof CodeMirrorReadLimit) return error;
+      throw error;
+    }
+  }
+
+  const initial = readSnapshot();
+  if (initial instanceof CodeMirrorReadLimit)
+    return {
+      ok: false,
+      reason: initial.message,
+      partialValue: "",
+      hadUnsupported: false,
+    };
   const partialFallback = initial.lines.join("\n");
   let hadUnsupported = initial.hadUnsupported;
 
@@ -611,7 +714,16 @@ export async function recoverVirtualizedCodeMirror(
         };
       }
 
-      const snap = extractCodeMirrorSnapshot(cmContent, extractLineText);
+      const snap = readSnapshot();
+      if (snap instanceof CodeMirrorReadLimit)
+        return {
+          ok: false,
+          reason: snap.message,
+          partialValue: collected.length
+            ? collected.join("\n")
+            : partialFallback,
+          hadUnsupported,
+        };
       if (snap.hadUnsupported) hadUnsupported = true;
 
       if (snap.hasIntermediateGap) {

@@ -488,3 +488,185 @@ test("M4-01N (N11–N14, N18 / CODE-REG-08–10): explicitly diagnoses unrecover
   expect(out.cancelled.coverage).toBe("incomplete");
   expect(out.nestedScrollAfterCancel).toBe(20);
 });
+
+async function captureBudgetFixture(page, { layout, lines, scenario }) {
+  await mountShell(page);
+  return page.evaluate(
+    async ({ layout, lines, scenario }) => {
+      const { captureDynamicChatGPT } =
+        await import("https://chatgpt.com/bundle/dynamic.js");
+      const ordinary = "\tordinary  \n\n  code\t";
+      const editor = `<div class="cm-editor">
+        <div class="cm-scroller" style="overflow-anchor:none">
+          <div class="cm-content"></div>
+        </div>
+      </div>`;
+      const filler =
+        scenario === "isolation" ? "x".repeat(185_000) : "Plain prose.";
+      const prose = `<p style="height:20px;overflow:hidden;white-space:nowrap">${filler}</p>`;
+      const code = `<pre><code>${ordinary}</code></pre>${editor}`;
+      const wrappers = {
+        article: `<article data-testid="conversation-turn-1">
+          <div data-message-author-role="user" data-message-id="prose">${prose}</div>
+        </article><article data-testid="conversation-turn-2">
+          <div data-message-author-role="assistant" data-message-id="code">${code}</div>
+        </article>`,
+        virtualized: `<div data-virtualized-turn="" data-turn-key="v1">
+          <div data-accepted-prompt-id="prose">
+            <div data-user-message-bubble="">${prose}</div>
+          </div>
+          <div data-final-response="">
+            <div data-dil-response="" data-dil-message-id="code">${code}</div>
+          </div>
+        </div>`,
+        transcript: `<ol data-conversation-transcript="">
+          <li data-message-role="user" id="prose">
+            <div data-user-message-bubble=""><div data-user-message-copy="">${prose}</div></div>
+          </li>
+          <li data-message-role="assistant" id="code">
+            <div data-assistant-markdown-root="">${code}</div>
+          </li>
+        </ol>`,
+      };
+      const win = document.querySelector("#win");
+      win.innerHTML = wrappers[layout];
+      const scroller = win.querySelector(".cm-scroller");
+      const content = win.querySelector(".cm-content");
+      const windowSize = 14;
+      let scrollReads = 0;
+      function render() {
+        const top = scroller.scrollTop;
+        const first =
+          scenario === "isolation"
+            ? Math.min(lines.length - windowSize, Math.floor(top / 20))
+            : 0;
+        const mounted = lines.slice(first, first + windowSize);
+        if (top > 0 && scenario === "snapshot-limit") {
+          mounted[0] = "x".repeat(200_001);
+        }
+        const fragment = document.createDocumentFragment();
+        function gap(height) {
+          const spacer = document.createElement("div");
+          spacer.className = "cm-gap";
+          spacer.style.height = `${height}px`;
+          fragment.append(spacer);
+        }
+        if (first > 0) gap(first * 20);
+        for (const [index, text] of mounted.entries()) {
+          const line = document.createElement("div");
+          line.className = "cm-line";
+          line.dataset.lineNumber = String(first + index + 1);
+          line.style.cssText = "height:20px;overflow:hidden;white-space:pre";
+          line.append(text || document.createElement("br"));
+          fragment.append(line);
+        }
+        const trailing =
+          scenario === "isolation"
+            ? lines.length - first - mounted.length
+            : 500;
+        if (trailing > 0) gap(trailing * 20);
+        content.replaceChildren(fragment);
+      }
+      const scrollTo = scroller.scrollTo.bind(scroller);
+      scroller.scrollTo = (options) => {
+        scrollTo(options);
+        if (scroller.scrollTop > 0) scrollReads++;
+        render();
+      };
+      render();
+
+      const persisted = [];
+      const res = await captureDynamicChatGPT(document, {
+        collectAssets: true,
+        trace: true,
+        allowDetailsExpansion: false,
+        limits: { sampleMs: 40, timeMs: 15_000 },
+        async onPersistBlock({ block }) {
+          persisted.push(block);
+        },
+      });
+      return {
+        reason: res.reason,
+        coverage: res.coverage,
+        diagnostics: res.diagnostics,
+        traceFailure: res.trace.summary.failure,
+        observedBatchSizes: res.trace.events
+          .filter(
+            (event) => event.kind === "observation" && event.extractedTurns,
+          )
+          .map((event) => event.batchSize),
+        recoveredCode: persisted.flatMap(({ children }) =>
+          children
+            .filter(({ type }) => type === "code")
+            .map(({ value }) => value),
+        ),
+        prosePreserved:
+          persisted[0]?.children[0]?.children[0]?.value === filler,
+        scrollReads,
+        restoredTop: scroller.scrollTop,
+      };
+    },
+    { layout, lines, scenario },
+  );
+}
+
+for (const layout of ["article", "virtualized", "transcript"]) {
+  test(`isolates overlapping CodeMirror reads from the static batch in the ${layout} layout`, async ({
+    page,
+  }) => {
+    // Fourteen mounted lines leave less than one additional window in the
+    // static budget. Recovery must read that window twice, then stitch overlaps.
+    const lines = Array.from({ length: 36 }, (_, index) =>
+      index === 5 || index === 22 ? "" : `\t${index} ${"a".repeat(800)}  `,
+    );
+    const result = await captureBudgetFixture(page, {
+      layout,
+      lines,
+      scenario: "isolation",
+    });
+
+    expect(result.reason).toBe("unproven-edge");
+    expect(result.diagnostics).toEqual([]);
+    expect(result.observedBatchSizes).toContain(8);
+    expect(result.observedBatchSizes).not.toContain(1);
+    expect(result.scrollReads).toBeGreaterThan(1);
+    expect(result.recoveredCode).toEqual([
+      "\tordinary  \n\n  code\t",
+      lines.join("\n"),
+    ]);
+    expect(result.prosePreserved).toBe(true);
+    expect(result.restoredTop).toBe(0);
+  });
+}
+
+for (const [scenario, limit] of [
+  ["snapshot-limit", "snapshot characters"],
+  ["cumulative-limit", "cumulative characters"],
+]) {
+  test(`reports an incomplete code block on exhaustion of the ${limit} budget`, async ({
+    page,
+  }) => {
+    // The cumulative case rereads the same numbered window under an advancing
+    // scroller, keeping the stitched output below its own independent limit.
+    const lines = Array.from({ length: 14 }, (_, index) =>
+      scenario === "cumulative-limit"
+        ? `${index} ${"x".repeat(7_000)}`
+        : `line ${index}`,
+    );
+    const result = await captureBudgetFixture(page, {
+      layout: "article",
+      lines,
+      scenario,
+    });
+
+    expect(result.traceFailure).toBeUndefined();
+    expect(result.coverage).toBe("incomplete");
+    expect(result.diagnostics).toContainEqual({
+      code: "code-virtualized-incomplete",
+      message: `Virtualized code recovery exceeded its ${limit} read limit.`,
+      severity: "warning",
+    });
+    expect(result.scrollReads).toBeGreaterThan(0);
+    expect(result.restoredTop).toBe(0);
+  });
+}

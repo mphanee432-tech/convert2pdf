@@ -1,4 +1,8 @@
-import { parseDocumentChunk } from "../../document";
+import {
+  documentChunkSchema,
+  enforceUdmBudget,
+  UdmBudgetError,
+} from "../../document";
 import type { Block, DocumentChunk, Inline } from "../../document";
 import { StorageError } from "./types";
 
@@ -26,15 +30,26 @@ function collectInlineAssetIds(items: Inline[], target: Set<string>) {
 export function inspectChunkInvariants(
   rawChunk: unknown,
 ): ChunkInvariantSummary {
-  let chunk: DocumentChunk;
   try {
-    chunk = parseDocumentChunk(rawChunk);
-  } catch {
+    enforceUdmBudget(rawChunk);
+  } catch (error) {
+    const budgetCode =
+      error instanceof UdmBudgetError ? error.code : "schema-validation";
+    throw new StorageError(
+      "invalid-chunk",
+      "Chunk failed strict UDM resource budget validation.",
+      `storage-invariants capture:chunk ${budgetCode}`,
+    );
+  }
+  const parsed = documentChunkSchema.safeParse(rawChunk);
+  if (!parsed.success) {
     throw new StorageError(
       "invalid-chunk",
       "Chunk failed strict UDM structural validation.",
+      "storage-invariants capture:chunk schema-validation",
     );
   }
+  const chunk: DocumentChunk = parsed.data;
 
   const blockIdSet = new Set<string>();
   const assetIdSet = new Set<string>();

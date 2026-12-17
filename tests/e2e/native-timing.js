@@ -14,6 +14,9 @@ export async function usingNativeTiming(profile, build, use) {
       "--load-extension=" + build,
       "--no-first-run",
       "--no-default-browser-check",
+      // Prevent OS-level desktop window occlusion from marking the active Chromium tab "hidden"
+      // while preserving genuine background-tab visibility and timer throttling.
+      "--disable-features=CalculateNativeWinOcclusion",
       "about:blank",
     ],
     { stdio: "ignore" },

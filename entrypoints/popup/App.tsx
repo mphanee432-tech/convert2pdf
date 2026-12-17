@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { browser } from "wxt/browser";
+import { isTrustedChatGPTOrigin } from "../../src/adapters/chatgpt/static";
 import { parseMessageSelection } from "../../src/application/message-selection";
 import {
   evaluateStrictModePolicy,
@@ -27,19 +28,7 @@ const UNSUPPORTED_SITE_MESSAGE =
   "Open a ChatGPT conversation to start exporting.";
 
 function isSupportedChatGPTUrl(raw: string | undefined): boolean {
-  if (!raw) return false;
-  try {
-    const url = new URL(raw);
-    return (
-      url.protocol === "https:" &&
-      url.origin === "https://chatgpt.com" &&
-      !url.username &&
-      !url.password &&
-      /^(?:\/g\/[a-z0-9][a-z0-9_-]*)?\/c\/[a-z0-9-]+\/?$/iu.test(url.pathname)
-    );
-  } catch {
-    return false;
-  }
+  return isTrustedChatGPTOrigin(raw);
 }
 
 type SwStatusResponse =

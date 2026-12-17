@@ -71,7 +71,9 @@ test("installed popup renders in an isolated bundled Chromium profile", async ()
         page.getByRole("heading", { name: "GPT to PDF" }),
       ).toBeVisible();
       await expect(
-        page.getByText("Capture is available for the POC-01 localhost fixture."),
+        page.getByText(
+          "Capture is available for the POC-01 localhost fixture.",
+        ),
       ).toHaveCount(0);
       await expect(
         page.getByRole("button", {

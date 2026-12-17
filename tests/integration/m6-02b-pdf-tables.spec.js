@@ -241,6 +241,8 @@ test("M6-02B FX-09 oversized and wide tables through capture and print", async (
       ["NESTED", 1, 2, 0],
       ["WIDETOKENS", 2, 48, 1],
       ["MIXEDHEAD", 86, 258, 0],
+      ["COLGROUP", 1, 2, 0],
+      ["ROWSPANZERO", 2, 3, 0],
       ["TALLROW", 2, 2, 1],
     ]);
     for (const table of measures.tables) {

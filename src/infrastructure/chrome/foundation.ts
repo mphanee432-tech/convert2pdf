@@ -6,6 +6,7 @@ import {
   extensionMessageSchema,
   isAllowedMessageSender,
   SessionLifecycleManager,
+  summarizeValidationFailure,
   validateExtensionMessage,
 } from "../../application";
 import type {
@@ -33,7 +34,8 @@ import {
   StorageError,
 } from "../storage";
 
-const rejected = (code: string) => ({ ok: false as const, code });
+const rejected = (code: string, detail?: string) =>
+  detail ? { ok: false as const, code, detail } : { ok: false as const, code };
 const accepted = { ok: true as const };
 
 export function senderContext(
@@ -113,6 +115,14 @@ export function registerFoundation(): void {
     lastDiagnosticTrace = entry;
     (globalThis as Record<string, unknown>).__gptToPdfLastTrace =
       entry?.trace ?? null;
+  }
+
+  function recordRejection(code: string, detail?: string) {
+    (globalThis as Record<string, unknown>).__gptToPdfLastValidationError = {
+      code,
+      ...(detail ? { detail } : {}),
+      atMs: Date.now(),
+    };
   }
 
   function setBadge(state: "active" | "ready" | "attention" | "clear") {
@@ -330,7 +340,19 @@ export function registerFoundation(): void {
   async function dispatch(raw: unknown, sender: TrustedSenderContext) {
     // The listener has already checked the structural budget before queueing.
     const parsed = extensionMessageSchema.safeParse(raw);
-    if (!parsed.success) return rejected("malformed-message");
+    if (!parsed.success) {
+      const detail = summarizeValidationFailure({
+        stage: "initial-parse",
+        rawMessageType:
+          typeof raw === "object" && raw !== null && "type" in raw
+            ? (raw as { type?: unknown }).type
+            : undefined,
+        kind: "schema-validation",
+        issues: parsed.error.issues,
+      });
+      recordRejection("malformed-message", detail);
+      return rejected("malformed-message", detail);
+    }
     const request = parsed.data;
     if (!isAllowedMessageSender(request.type, sender.role))
       return rejected("unauthorized-sender-role");
@@ -607,7 +629,8 @@ export function registerFoundation(): void {
           }
           const step = await pendingChunks.receive(message);
           if (!step.ok) {
-            return rejected(step.code);
+            recordRejection(step.code, step.detail);
+            return rejected(step.code, step.detail);
           }
           if (!step.complete) {
             return { ...accepted, staged: true, partIndex: step.partIndex };
@@ -905,11 +928,11 @@ export function registerFoundation(): void {
     pendingMessages++;
     void enqueue(() => dispatch(message, sender))
       .then(respond, (error: unknown) => {
-        respond(
-          rejected(
-            error instanceof StorageError ? error.code : "operation-failed",
-          ),
-        );
+        const code =
+          error instanceof StorageError ? error.code : "operation-failed";
+        const detail = error instanceof StorageError ? error.detail : undefined;
+        recordRejection(code, detail);
+        respond(rejected(code, detail));
       })
       .finally(() => {
         pendingMessages--;

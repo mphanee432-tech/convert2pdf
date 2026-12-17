@@ -16,7 +16,10 @@ import type {
 import { observeChatGPT, type ExtractionBatch } from "./static";
 import { mathRoot, readMath } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
-import { extractCodeMirrorSnapshot } from "./codemirror";
+import {
+  extractCodeMirrorSnapshot,
+  type CodeMirrorSnapshotBudget,
+} from "./codemirror";
 import type { AssetReference } from "../../document";
 
 export type PendingVirtualizedCode = {
@@ -24,7 +27,10 @@ export type PendingVirtualizedCode = {
   messageId?: string;
   cmContent: Element;
   partialValue: string;
-  extractLineText: (lineEl: Element) => {
+  extractLineText: (
+    lineEl: Element,
+    budget: CodeMirrorSnapshotBudget,
+  ) => {
     value: string;
     hadUnsupported: boolean;
   };
@@ -788,27 +794,41 @@ export function captureChatGPTDocument(
         return supported ? declared : undefined;
       }
 
-      function codeText(element: Element): {
-        value: string;
-        hadUnsupported: boolean;
-      } {
+      function codeText(
+        element: Element,
+        recoveryBudget?: CodeMirrorSnapshotBudget,
+      ): { value: string; hadUnsupported: boolean } {
         const parts: string[] = [];
+        let length = 0;
         let hadUnsupported = false;
-        walk(element, (node) => {
-          if (node.nodeType === Node.TEXT_NODE)
-            parts.push(count(node.nodeValue) ?? "");
-          if (!(node instanceof Element)) return false;
-          if (isTurnAction(node)) return false;
-          if (node.matches("br")) parts.push("\n");
-          if (!opaque(node) && node.matches("br, code, span, time"))
-            return true;
-          hadUnsupported = true;
-          issue(
-            "unsupported-content",
-            "Structured content inside code was omitted.",
-          );
-          return false;
-        });
+        function append(value: string) {
+          if (recoveryBudget) {
+            length += value.length;
+            recoveryBudget.checkCharacters(length);
+          }
+          parts.push(value);
+        }
+        walk(
+          element,
+          (node) => {
+            if (node.nodeType === Node.TEXT_NODE)
+              append(
+                (recoveryBudget ? node.nodeValue : count(node.nodeValue)) ?? "",
+              );
+            if (!(node instanceof Element)) return false;
+            if (isTurnAction(node)) return false;
+            if (node.matches("br")) append("\n");
+            if (!opaque(node) && node.matches("br, code, span, time"))
+              return true;
+            hadUnsupported = true;
+            issue(
+              "unsupported-content",
+              "Structured content inside code was omitted.",
+            );
+            return false;
+          },
+          recoveryBudget,
+        );
         return { value: parts.join(""), hadUnsupported };
       }
 
@@ -1983,6 +2003,10 @@ export function captureChatGPTDocument(
       diagnostics: observed.diagnostics,
       totalVisibleMessages: observed.totalVisibleMessages,
       visibleMessageIds: observed.visibleMessageIds,
+      ...(observed.hydrating ? { hydrating: true } : {}),
+      ...(observed.ambiguousDiagnostic
+        ? { ambiguousDiagnostic: observed.ambiguousDiagnostic }
+        : {}),
     };
   }
 
@@ -2031,6 +2055,10 @@ export function captureChatGPTDocument(
       totalVisibleMessages: observed.totalVisibleMessages,
       visibleMessageIds: observed.visibleMessageIds,
       visualsByMessageId,
+      ...(observed.hydrating ? { hydrating: true } : {}),
+      ...(observed.ambiguousDiagnostic
+        ? { ambiguousDiagnostic: observed.ambiguousDiagnostic }
+        : {}),
     };
   }
   let snapshot: DocumentSnapshot;
@@ -2052,6 +2080,10 @@ export function captureChatGPTDocument(
     pendingVirtualizedCode,
     totalVisibleMessages: observed.totalVisibleMessages,
     visibleMessageIds: observed.visibleMessageIds,
+    ...(observed.hydrating ? { hydrating: true } : {}),
+    ...(observed.ambiguousDiagnostic
+      ? { ambiguousDiagnostic: observed.ambiguousDiagnostic }
+      : {}),
   };
 }
 

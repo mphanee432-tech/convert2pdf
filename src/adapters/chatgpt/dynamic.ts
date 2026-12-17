@@ -20,7 +20,9 @@ import {
 } from "./semantic";
 import {
   MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+  MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
   observeChatGPT,
+  type AmbiguousMessageDiagnostic,
 } from "./static";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
@@ -30,6 +32,8 @@ import {
   classifyScrollContainer,
   TRACE_BUILD_ID,
   TRACE_FORMAT_VERSION,
+  type CaptureFailure,
+  type CaptureStage,
   type CaptureTrace,
   type TraceBounds,
 } from "./trace";
@@ -169,9 +173,9 @@ type GapKind = "disjoint" | "internal-hole";
 type InsertionKind = "prepend" | "interior" | "tail-drop";
 
 const IGNORED_MUTATION_ANCESTOR_SELECTOR =
-  'form, textarea, [data-testid^="composer"], [role="tooltip"], [role="status"], [role="progressbar"], nav, header, footer';
+  'form, textarea, [data-testid^="composer"], [role="tooltip"], [role="status"], [role="progressbar"], nav, header, footer, [data-conversation-ads-supplement], [data-conversation-inline-beacon-slot]';
 const TURN_CONTAINER_SELECTOR =
-  "article, [data-virtualized-turn], [data-turn-key], [data-message-id], [data-message-author-role]";
+  "article, [data-virtualized-turn], [data-turn-key], [data-message-id], [data-message-author-role], li[data-message-role]";
 const INITIAL_LOADING_INDICATOR_SELECTOR =
   '[role="progressbar"], [aria-busy="true"], [data-testid*="loading"], .animate-pulse';
 
@@ -200,7 +204,7 @@ function measureReadinessProgress(
   let readyImageCount = 0;
   if (root) {
     const nodes = root.querySelectorAll(
-      '[data-message-id], article[data-testid^="conversation-turn-"], [data-virtualized-turn], [data-turn-key]',
+      '[data-message-id], article[data-testid^="conversation-turn-"], [data-virtualized-turn], [data-turn-key], ol[data-conversation-transcript] li[data-message-role]',
     );
     const limit = Math.min(nodes.length, 200);
     for (let i = 0; i < limit; i++) {
@@ -246,9 +250,35 @@ class CaptureStop extends Error {
   constructor(
     readonly reason: Stop,
     readonly detail?: GapKind,
+    readonly failure?: CaptureFailure,
   ) {
     super(reason);
   }
+}
+
+function asCaptureStop(error: unknown): CaptureStop | undefined {
+  try {
+    if (error instanceof CaptureStop) return error;
+  } catch {
+    // A thrown Proxy can reject prototype inspection.
+  }
+}
+
+function exceptionType(
+  error: unknown,
+): Extract<CaptureFailure, { exceptionType: string }>["exceptionType"] {
+  // Match built-in types without reading arbitrary names, messages or stacks.
+  try {
+    if (error instanceof TypeError) return "TypeError";
+    if (error instanceof RangeError) return "RangeError";
+    if (error instanceof ReferenceError) return "ReferenceError";
+    if (error instanceof SyntaxError) return "SyntaxError";
+    if (error instanceof DOMException) return "DOMException";
+    if (error instanceof Error) return "Error";
+  } catch {
+    // Inspecting an unusual thrown value (for example a Proxy) can itself fail.
+  }
+  return "unknown";
 }
 
 type CategoryFingerprints = {
@@ -990,6 +1020,38 @@ export function isMessageRectBelowViewport(
   );
 }
 
+function hasRenderedTurnInViewport(
+  turns: readonly Element[],
+  scrollHost: Element,
+  doc: Document,
+): boolean {
+  if (turns.length === 0) return false;
+  const isDocumentScroller =
+    scrollHost === doc.scrollingElement ||
+    scrollHost === doc.documentElement ||
+    scrollHost === doc.body;
+  let viewportTop: number;
+  let viewportBottom: number;
+  if (isDocumentScroller) {
+    viewportTop = 0;
+    viewportBottom = doc.defaultView?.innerHeight || scrollHost.clientHeight;
+  } else {
+    const hostRect = scrollHost.getBoundingClientRect();
+    viewportTop = hostRect.top;
+    viewportBottom = hostRect.bottom;
+  }
+  if (viewportBottom <= viewportTop) return true;
+  let hasLayoutRect = false;
+  for (const turn of turns) {
+    const rect = turn.getBoundingClientRect();
+    if (rect.height > 0 || rect.width > 0) hasLayoutRect = true;
+    if (rect.bottom > viewportTop + 1 && rect.top < viewportBottom - 1) {
+      return true;
+    }
+  }
+  return !hasLayoutRect;
+}
+
 export async function captureDynamicChatGPT(
   source: Document = document,
   options: {
@@ -1161,6 +1223,8 @@ export async function captureDynamicChatGPT(
   let changedAt = start;
   let movedAt = start;
   let scrollPending = false;
+  let movedWhileHidden = false;
+  let currentTurns: readonly Element[] = [];
   let scrollEvents: Document | Element | undefined;
   let expandedThisSample = false;
   let ordered: Record[] = [];
@@ -1168,10 +1232,36 @@ export async function captureDynamicChatGPT(
   let header: DocumentSnapshot["header"] | undefined;
   let restoration: RestorationReport = { status: "not-needed" };
   let reason: Stop = "unproven-edge";
+  let stage: CaptureStage = "initialize";
+  let failure: CaptureFailure | undefined;
 
   function scrolled() {
     scrollPending = false;
+    movedWhileHidden = false;
     movedAt = performance.now();
+  }
+
+  function isScrollPending(now: number): boolean {
+    if (!scrollPending) return false;
+    if (
+      source.visibilityState === "hidden" &&
+      now - movedAt >= limits.sampleMs
+    ) {
+      // Chromium defers paint-driven DOM scroll events on hidden tabs while
+      // scrollTo({ behavior: "instant" }) has already updated host.scrollTop.
+      scrollPending = false;
+      return false;
+    }
+    return true;
+  }
+
+  function isHiddenViewportUnrendered(): boolean {
+    if (source.visibilityState !== "hidden") {
+      movedWhileHidden = false;
+      return false;
+    }
+    if (!movedWhileHidden || !host || currentTurns.length === 0) return false;
+    return !hasRenderedTurnInViewport(currentTurns, host, source);
   }
 
   function pagehide() {
@@ -1273,6 +1363,8 @@ export async function captureDynamicChatGPT(
   }
 
   function progress(waiting: boolean) {
+    const previousStage = stage;
+    stage = "report-progress";
     onProgress?.({
       phase: waiting ? "waiting" : "capturing",
       capturedUnits: ordered.length,
@@ -1282,6 +1374,7 @@ export async function captureDynamicChatGPT(
       elapsedMs: Math.round(performance.now() - start),
       coverage: diagnostics.size ? "incomplete" : "unknown",
     });
+    stage = previousStage;
   }
 
   let lastHeartbeatAt = start;
@@ -1292,6 +1385,8 @@ export async function captureDynamicChatGPT(
     lastHeartbeatAt = now;
     const elapsedMs = Math.max(0, Math.round(now - start));
     const phase = topEdgeReached ? "extracting" : "positioning";
+    const previousStage = stage;
+    stage = "report-heartbeat";
     onHeartbeat({
       traversalPhase: phase,
       capturedUnits: ordered.length,
@@ -1299,6 +1394,7 @@ export async function captureDynamicChatGPT(
       tabHidden: source.visibilityState === "hidden",
       elapsedMs,
     });
+    stage = previousStage;
   }
 
   if (active.has(source)) {
@@ -1462,22 +1558,36 @@ export async function captureDynamicChatGPT(
       diffCategory?: DiffCategory,
       retryOutcome?: string,
       insertionKind?: InsertionKind,
+      ambiguousDetail?: AmbiguousMessageDiagnostic,
     ): never {
+      const watchdogActive = waitingSince !== undefined;
       const detail = [
         diffCategory ? `category ${diffCategory}` : "",
         insertionKind ? `insertion ${insertionKind}` : "",
         retryOutcome ? `retries ${retryOutcome}` : "",
+        ambiguousDetail ? `subReason ${ambiguousDetail.subReason}` : "",
+        ambiguousDetail ? `root ${ambiguousDetail.hasContentRoot}` : "",
+        ambiguousDetail ? `visible ${ambiguousDetail.contentRootVisible}` : "",
+        ambiguousDetail ? `hydrating ${ambiguousDetail.hydrating}` : "",
+        ambiguousDetail
+          ? `placeholder ${ambiguousDetail.hasPlaceholderSlot}`
+          : "",
+        ambiguousDetail ? `watchdog ${watchdogActive}` : "",
       ]
         .filter(Boolean)
         .join(", ");
+      const label = ambiguousDetail
+        ? `${category}: ${ambiguousDetail.subReason}`
+        : category;
       warn(
         "ordering-detail",
-        `Ordering conflict (${category}) at ${direction < 0 ? "upward" : "downward"} traversal. Window ${windowSize}, known ${ordered.length}, acknowledged ${persistedSequence}, processed prefix affected ${affectsProcessed}${detail ? `, ${detail}` : ""}.`,
+        `Ordering conflict (${label}) at ${direction < 0 ? "upward" : "downward"} traversal. Window ${windowSize}, known ${ordered.length}, acknowledged ${persistedSequence}, processed prefix affected ${affectsProcessed}${detail ? `, ${detail}` : ""}.`,
       );
       throw new CaptureStop("ordering-conflict");
     }
 
     while (true) {
+      stage = "observe-conversation";
       if (signal?.aborted) throw new CaptureStop("cancelled");
       if (!sameSource()) throw new CaptureStop("source-lost");
       if (performance.now() >= deadline) {
@@ -1497,13 +1607,17 @@ export async function captureDynamicChatGPT(
       let windowBusy = false;
       let windowAwaitingAsset = false;
       let windowAwaitingInitial = false;
+      let windowUnrenderedHidden = false;
       let windowVisibleIds: readonly string[] = [];
       let windowGapRetry = false;
       let windowReadinessRetry = false;
       const maxJobBatches = limits.messages * 4;
 
       const onRegion = (main: Element, turns: readonly Element[]) => {
+        const previousStage = stage;
+        stage = "bind-scroll-container";
         visibleTurnCount = turns.length;
+        currentTurns = turns;
         if (tracer) lastKnownTurns = turns;
         if (region && region !== main) throw new CaptureStop("source-lost");
         const candidate = turns[0]
@@ -1627,6 +1741,7 @@ export async function captureDynamicChatGPT(
             attributes: true,
           });
         }
+        stage = previousStage;
       };
 
       // Phase A (incremental): locate conversation beginning via lightweight discovery only
@@ -1636,6 +1751,7 @@ export async function captureDynamicChatGPT(
         const obs = observeChatGPT(source, signal, () => undefined, onRegion, {
           startMessageIndex: 0,
           maxMessages: 1,
+          maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
         });
         if (!sameSource()) throw new CaptureStop("source-lost");
         if (!host || !region) {
@@ -1646,6 +1762,7 @@ export async function captureDynamicChatGPT(
               : "invalid-source",
           );
         }
+        stage = "check-readiness";
         const now = performance.now();
         if (now >= deadline) {
           warn(
@@ -1664,8 +1781,11 @@ export async function captureDynamicChatGPT(
         const busy =
           region.closest('[aria-busy="true"]') ||
           host.closest('[aria-busy="true"]');
+        const unrenderedHiddenViewport = isHiddenViewportUnrendered();
         const unsettled =
-          scrollPending || now - Math.max(changedAt, movedAt) < limits.sampleMs;
+          isScrollPending(now) ||
+          unrenderedHiddenViewport ||
+          now - Math.max(changedAt, movedAt) < limits.sampleMs;
         if (tracer) {
           const visIds = obs.visibleMessageIds ?? [];
           tracer.record({
@@ -1692,49 +1812,54 @@ export async function captureDynamicChatGPT(
             extractedAliases: [],
             domReplacedCount: countTurnDomReplacements(visIds),
             fastPathSkipped: false,
+            hydrating: Boolean(obs.hydrating),
+            readinessWatchdogActive: waitingSince !== undefined,
+            ...(obs.ambiguousDiagnostic
+              ? {
+                  ambiguousSubReason: obs.ambiguousDiagnostic.subReason,
+                  hasContentRoot: obs.ambiguousDiagnostic.hasContentRoot,
+                  contentRootVisible:
+                    obs.ambiguousDiagnostic.contentRootVisible,
+                  hasPlaceholderSlot:
+                    obs.ambiguousDiagnostic.hasPlaceholderSlot,
+                }
+              : {}),
           });
         }
         const awaitingInitialContent =
-          ordered.length === 0 &&
-          visibleTurnCount === 0 &&
-          (Boolean(busy) || streaming || hasInitialLoadingIndicator(region));
+          (ordered.length === 0 &&
+            visibleTurnCount === 0 &&
+            (Boolean(busy) ||
+              streaming ||
+              hasInitialLoadingIndicator(region))) ||
+          Boolean(obs.hydrating);
         if (streaming || busy || unsettled || awaitingInitialContent) {
-          const hiddenSchedulingOnly =
-            source.visibilityState === "hidden" &&
-            !streaming &&
-            !busy &&
-            !awaitingInitialContent;
-          let remainingMs = limits.sampleMs;
-          if (hiddenSchedulingOnly) {
-            resetWaitWatchdog();
-          } else {
-            const waitEval = evaluateWaitWatchdog(
-              now,
-              obs.visibleMessageIds ?? [],
-            );
-            remainingMs = waitEval.remainingMs;
-            progress(true);
-            if (waitEval.stalled) {
-              const missingEvidence = streaming
-                ? "waiting for streaming completion"
-                : awaitingInitialContent
-                  ? "waiting for initial conversation content"
+          const waitEval = evaluateWaitWatchdog(
+            now,
+            obs.visibleMessageIds ?? [],
+          );
+          const remainingMs = waitEval.remainingMs;
+          progress(true);
+          if (waitEval.stalled) {
+            const missingEvidence = streaming
+              ? "waiting for streaming completion"
+              : awaitingInitialContent
+                ? "waiting for initial conversation content"
+                : unrenderedHiddenViewport
+                  ? "waiting for virtualized content to render in hidden tab"
                   : busy
                     ? "waiting for busy indicator to clear"
                     : "waiting for DOM stabilization";
-              diagnoseReadinessStall(
-                "top-positioning",
-                missingEvidence,
-                waitEval.stallElapsedMs,
-              );
-              throw new CaptureStop(
-                streaming ? "stream-timeout" : "loading-timeout",
-              );
-            }
+            diagnoseReadinessStall(
+              "top-positioning",
+              missingEvidence,
+              waitEval.stallElapsedMs,
+            );
+            throw new CaptureStop(
+              streaming ? "stream-timeout" : "loading-timeout",
+            );
           }
-          if (hiddenSchedulingOnly) {
-            progress(true);
-          }
+          stage = "wait-for-page";
           await pause(
             Math.max(0, Math.min(limits.sampleMs, deadline - now, remainingMs)),
             signal,
@@ -1748,7 +1873,17 @@ export async function captureDynamicChatGPT(
             code === "duplicate-identity" ||
             code === "ambiguous-message"
           )
-            orderingConflict(code, visibleTurnCount);
+            orderingConflict(
+              code,
+              visibleTurnCount,
+              false,
+              undefined,
+              undefined,
+              undefined,
+              code === "ambiguous-message"
+                ? obs.ambiguousDiagnostic
+                : undefined,
+            );
         }
         if (obs.detection !== "conversation") {
           for (const item of obs.diagnostics) warn(item.code, item.message);
@@ -1798,6 +1933,7 @@ export async function captureDynamicChatGPT(
             beforeTop < host.clientHeight * 3
               ? "phase-a-approach"
               : "phase-a-fast";
+          stage = "scroll-traversal";
           host.scrollTo({ top, behavior: "instant" });
           const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
           if (tracer) {
@@ -1817,6 +1953,7 @@ export async function captureDynamicChatGPT(
           }
           if (moved) {
             scrollPending = true;
+            if (source.visibilityState === "hidden") movedWhileHidden = true;
             consecutiveNoProgress = 0;
           } else {
             noProgressCount++;
@@ -1831,6 +1968,7 @@ export async function captureDynamicChatGPT(
           }
           movedAt = performance.now();
         }
+        stage = "wait-for-page";
         await pause(
           Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
           signal,
@@ -1840,6 +1978,7 @@ export async function captureDynamicChatGPT(
 
       // Phase B fast-path: skip redundant semantic re-extraction if the exact same
       // validated message set remains rendered and untouched since last extraction.
+      stage = "observe-conversation";
       let skipExtraction = false;
       if (
         incremental &&
@@ -1855,18 +1994,25 @@ export async function captureDynamicChatGPT(
           signal,
           () => undefined,
           onRegion,
-          { startMessageIndex: 0, maxMessages: 1 },
+          {
+            startMessageIndex: 0,
+            maxMessages: 1,
+            maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+          },
         );
         if (!sameSource()) throw new CaptureStop("source-lost");
+        stage = "check-readiness";
         const probeBusy =
           region?.closest('[aria-busy="true"]') ||
           host?.closest('[aria-busy="true"]');
         const probeStreaming = probe.diagnostics.some(
           ({ code }) => code === "streaming",
         );
+        const probeNow = performance.now();
         const probeUnsettled =
-          scrollPending ||
-          performance.now() - Math.max(changedAt, movedAt) < limits.sampleMs;
+          isScrollPending(probeNow) ||
+          isHiddenViewportUnrendered() ||
+          probeNow - Math.max(changedAt, movedAt) < limits.sampleMs;
         if (
           !probeBusy &&
           !probeStreaming &&
@@ -1939,6 +2085,8 @@ export async function captureDynamicChatGPT(
       ) {
         if (!onPersistBlock || !topEdgeReached || !header) return;
         if (!initialWindowConfirmed && holdBack > 0) return;
+        const previousStage = stage;
+        stage = "prepare-persistence";
         const ackBefore = persistedSequence;
         const retainedBefore = Math.max(0, ordered.length - nextPersistIndex);
         const flushedIds: string[] = [];
@@ -1976,6 +2124,7 @@ export async function captureDynamicChatGPT(
           }
         }
         while (nextPersistIndex < flushUntil) {
+          stage = "prepare-persistence";
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const rec = ordered[nextPersistIndex];
           const messageNumber = nextPersistIndex + 1;
@@ -2004,23 +2153,34 @@ export async function captureDynamicChatGPT(
           });
           const assetIds = collectBlockAssetIds(rec.block);
           const assetsToPersist: { ref: AssetReference; blob: Blob }[] = [];
+          stage = "validate-block-assets";
           for (const assetId of assetIds) {
             // Comparison-only placeholders must never enter persisted content.
             if (assetId.startsWith("ack-visual:")) {
-              throw new CaptureStop("capture-failed");
+              throw new CaptureStop("capture-failed", undefined, {
+                code: "capture-failed-ack-visual",
+                stage: "validate-block-assets",
+              });
             }
             if (persistedAssetIds.has(assetId)) continue;
             const ref = assetCollector?.getAssetRef(assetId);
             const blob = assetCollector?.getBlob(assetId);
-            if (!ref || !blob) throw new CaptureStop("capture-failed");
+            if (!ref || !blob) {
+              throw new CaptureStop("capture-failed", undefined, {
+                code: "capture-failed-missing-asset-blob",
+                stage: "validate-block-assets",
+              });
+            }
             assetsToPersist.push({ ref, blob });
             persistedAssetIds.add(assetId);
           }
+          stage = "persist-block";
           await onPersistBlock({
             sequence: persistedSequence,
             block: rec.block,
             assets: assetsToPersist,
           });
+          stage = "release-persisted-assets";
           durablyPersistedIds.add(rec.id);
           persistedSequence++;
           // Release acknowledged block tree and persisted binary blobs from content-script memory.
@@ -2029,6 +2189,7 @@ export async function captureDynamicChatGPT(
             assetCollector?.releaseBlob(ref.id);
           }
         }
+        stage = "release-persisted-assets";
         const retainedAssetIds = new Set<string>();
         for (let i = nextPersistIndex; i < ordered.length; i++) {
           const blk = ordered[i]?.block;
@@ -2050,9 +2211,11 @@ export async function captureDynamicChatGPT(
             blockedByGap: gapRecoveryAttempts > 0,
           });
         }
+        stage = previousStage;
       }
 
       while (!skipExtraction && batchStart < totalVisible) {
+        stage = "extract-batch";
         if (signal?.aborted) throw new CaptureStop("cancelled");
         if (!sameSource()) throw new CaptureStop("source-lost");
         if (performance.now() >= deadline) {
@@ -2081,7 +2244,10 @@ export async function captureDynamicChatGPT(
                   startMessageIndex: batchStart,
                   maxMessages: batchSize,
                   ...(batchSize === 1
-                    ? { maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS }
+                    ? {
+                        maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+                        maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+                      }
                     : {}),
                 },
                 acknowledgedIds,
@@ -2144,6 +2310,7 @@ export async function captureDynamicChatGPT(
               : "invalid-source",
           );
         }
+        stage = "check-readiness";
         const now = performance.now();
         if (now >= deadline) {
           warn(
@@ -2162,14 +2329,19 @@ export async function captureDynamicChatGPT(
         const busy =
           region.closest('[aria-busy="true"]') ||
           host.closest('[aria-busy="true"]');
+        const unrenderedHiddenViewport = isHiddenViewportUnrendered();
         const unsettled =
-          scrollPending ||
+          isScrollPending(now) ||
+          unrenderedHiddenViewport ||
           expandedThisSample ||
           now - Math.max(changedAt, movedAt) < limits.sampleMs;
         const awaitingInitialContent =
-          ordered.length === 0 &&
-          visibleTurnCount === 0 &&
-          (Boolean(busy) || streaming || hasInitialLoadingIndicator(region));
+          (ordered.length === 0 &&
+            visibleTurnCount === 0 &&
+            (Boolean(busy) ||
+              streaming ||
+              hasInitialLoadingIndicator(region))) ||
+          Boolean(result.hydrating);
         const awaitingAsset =
           assetCollector?.hasPendingImageWithoutSource() &&
           (lastProgressAt === undefined ||
@@ -2215,6 +2387,18 @@ export async function captureDynamicChatGPT(
               extractedAliases: [],
               domReplacedCount: countTurnDomReplacements(visIds),
               fastPathSkipped: false,
+              hydrating: Boolean(result.hydrating),
+              readinessWatchdogActive: waitingSince !== undefined,
+              ...(result.ambiguousDiagnostic
+                ? {
+                    ambiguousSubReason: result.ambiguousDiagnostic.subReason,
+                    hasContentRoot: result.ambiguousDiagnostic.hasContentRoot,
+                    contentRootVisible:
+                      result.ambiguousDiagnostic.contentRootVisible,
+                    hasPlaceholderSlot:
+                      result.ambiguousDiagnostic.hasPlaceholderSlot,
+                  }
+                : {}),
             });
           }
           assetCollector?.clearPending();
@@ -2223,6 +2407,7 @@ export async function captureDynamicChatGPT(
           windowBusy = Boolean(busy);
           windowAwaitingAsset = Boolean(awaitingAsset);
           windowAwaitingInitial = awaitingInitialContent;
+          windowUnrenderedHidden = unrenderedHiddenViewport;
           windowVisibleIds = result.visibleMessageIds ?? [];
           break;
         }
@@ -2233,7 +2418,17 @@ export async function captureDynamicChatGPT(
             code === "duplicate-identity" ||
             code === "ambiguous-message"
           )
-            orderingConflict(code, visibleTurnCount);
+            orderingConflict(
+              code,
+              visibleTurnCount,
+              false,
+              undefined,
+              undefined,
+              undefined,
+              code === "ambiguous-message"
+                ? result.ambiguousDiagnostic
+                : undefined,
+            );
         }
         if (!result.snapshot) {
           for (const item of result.diagnostics) warn(item.code, item.message);
@@ -2243,7 +2438,10 @@ export async function captureDynamicChatGPT(
         totalVisible =
           result.totalVisibleMessages ?? result.snapshot.blocks.length;
         const preRewriteBlocks = result.snapshot.blocks;
-        const visualsByMessageId = result.visualsByMessageId;
+        const visualsByMessageId =
+          "visualsByMessageId" in result
+            ? result.visualsByMessageId
+            : undefined;
         const mountedCodeMessageIds = new Set<string>();
         let windowBlocks = preRewriteBlocks;
         let effectivePreRewriteBlocks = preRewriteBlocks;
@@ -2251,6 +2449,7 @@ export async function captureDynamicChatGPT(
         // M4-01N Stage B: Bounded nested-scroll recovery for virtualized CodeMirror blocks
         // before asset resolution, readiness checks, or acknowledgment.
         if (result.pendingVirtualizedCode?.length) {
+          stage = "recover-code";
           const codeValueUpdates = new Map<string, string>();
           const replaceCodeValues = (list: Block[]): Block[] =>
             list.map((b): Block => {
@@ -2341,6 +2540,7 @@ export async function captureDynamicChatGPT(
             windowBlocks = effectivePreRewriteBlocks;
           }
         }
+        stage = "resolve-assets";
         const sourceOrigin =
           URL.parse(source.URL)?.origin ?? "https://chatgpt.com";
         const windowAssetDiags: Diagnostic[] = [];
@@ -2480,6 +2680,7 @@ export async function captureDynamicChatGPT(
         const window: Record[] = [];
         const windowIds = new Set<string>();
         for (let idx = 0; idx < windowBlocks.length; idx++) {
+          stage = "fingerprint-message";
           if (signal?.aborted) throw new CaptureStop("cancelled");
           const block = windowBlocks[idx]!;
           const preBlock = effectivePreRewriteBlocks[idx]!;
@@ -2516,6 +2717,7 @@ export async function captureDynamicChatGPT(
           // Option 1A: For already-acknowledged messages, verify semantic continuity and
           // visual occurrence descriptors, running bounded targeted revalidation only when
           // meaningful source/structural changes are indicated.
+          stage = "compare-visuals";
           let awaitingAckImage = false;
           let continuityDiag: ContinuityDiag | undefined;
           if (incremental && acknowledgedIds.has(id)) {
@@ -2570,11 +2772,13 @@ export async function captureDynamicChatGPT(
                           break;
                         }
                       }
+                      stage = "revalidate-visual";
                       const revalidated = await revalidateVisualElement(
                         b,
                         sourceOrigin,
                         signal,
                       );
+                      stage = "compare-visuals";
                       if (
                         !a.resolvedSha256 ||
                         revalidated !== a.resolvedSha256
@@ -2623,6 +2827,7 @@ export async function captureDynamicChatGPT(
               ...(resolvedSha256 ? { resolvedSha256 } : {}),
             }),
           );
+          stage = "fingerprint-message";
           const recDiagMap = new Map<string, Diagnostic>();
           for (const d of result.diagnosticsByMessageId?.get(id) ?? []) {
             if (recDiagMap.size < 32)
@@ -2689,9 +2894,12 @@ export async function captureDynamicChatGPT(
             extractedAliases: tracer.aliasIds(window.map((r) => r.id)),
             domReplacedCount: countTurnDomReplacements(visIds),
             fastPathSkipped: false,
+            hydrating: Boolean(result.hydrating),
+            readinessWatchdogActive: waitingSince !== undefined,
           });
         }
         const reconcileMetrics = buildReconcileMetrics(ordered, window);
+        stage = "reconcile-window";
         let merged: {
           ordered: Record[];
           duplicates: number;
@@ -2825,13 +3033,9 @@ export async function captureDynamicChatGPT(
             );
           }
         } catch (err) {
-          if (
-            err instanceof CaptureStop &&
-            err.reason === "window-gap" &&
-            tracer &&
-            reconcileMetrics
-          ) {
-            const gapKindTrace: GapKind = err.detail ?? "disjoint";
+          const stop = asCaptureStop(err);
+          if (stop?.reason === "window-gap" && tracer && reconcileMetrics) {
+            const gapKindTrace: GapKind = stop.detail ?? "disjoint";
             const gapSeq = tracer.record({
               kind: "reconcile",
               phase: topEdgeReached ? "phase-b" : "phase-a",
@@ -2853,13 +3057,9 @@ export async function captureDynamicChatGPT(
               currAliases: reconcileMetrics.currAliases,
             });
           }
-          if (
-            incremental &&
-            topEdgeReached &&
-            err instanceof CaptureStop &&
-            err.reason === "window-gap"
-          ) {
-            const gapKind: GapKind = err.detail ?? "disjoint";
+          if (incremental && topEdgeReached && stop?.reason === "window-gap") {
+            stage = "recover-window-gap";
+            const gapKind: GapKind = stop.detail ?? "disjoint";
             if (
               gapRecoveryAttempts < MAX_GAP_RECOVERY &&
               steps < limits.steps &&
@@ -3166,7 +3366,12 @@ export async function captureDynamicChatGPT(
               if (Math.abs(recoveryTop - beforeTop) >= 0.5) {
                 host.scrollTo({ top: recoveryTop, behavior: "instant" });
                 const moved = Math.abs(host.scrollTop - beforeTop) >= 0.5;
-                if (moved) scrollPending = true;
+                if (moved) {
+                  scrollPending = true;
+                  if (source.visibilityState === "hidden") {
+                    movedWhileHidden = true;
+                  }
+                }
                 const afterRecoveryTop = host.scrollTop;
                 if (
                   activeGapEpisode.visitedTops.every(
@@ -3257,6 +3462,7 @@ export async function captureDynamicChatGPT(
             });
           }
           assetCollector?.clearPending();
+          stage = "wait-for-page";
           await pause(
             Math.max(
               0,
@@ -3454,7 +3660,9 @@ export async function captureDynamicChatGPT(
         batchStart += batchSize > 1 ? batchSize - 1 : 1;
       }
 
+      stage = "check-readiness";
       if (windowGapRetry) {
+        stage = "wait-for-page";
         await pause(
           Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
           signal,
@@ -3465,6 +3673,7 @@ export async function captureDynamicChatGPT(
       if (windowReadinessRetry) {
         progress(true);
         maybeHeartbeat();
+        stage = "wait-for-page";
         await pause(
           Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
           signal,
@@ -3474,41 +3683,32 @@ export async function captureDynamicChatGPT(
 
       if (windowUnsettled) {
         const now = performance.now();
-        const hiddenSchedulingOnly =
-          source.visibilityState === "hidden" &&
-          !windowStreaming &&
-          !windowBusy &&
-          !windowAwaitingInitial;
-        let remainingMs = limits.sampleMs;
-        if (hiddenSchedulingOnly) {
-          resetWaitWatchdog();
-          progress(true);
-          maybeHeartbeat();
-        } else {
-          const waitEval = evaluateWaitWatchdog(now, windowVisibleIds);
-          remainingMs = waitEval.remainingMs;
-          progress(true);
-          maybeHeartbeat();
-          if (waitEval.stalled) {
-            const missingEvidence = windowStreaming
-              ? "waiting for streaming completion"
-              : windowAwaitingInitial
-                ? "waiting for initial conversation content"
+        const waitEval = evaluateWaitWatchdog(now, windowVisibleIds);
+        const remainingMs = waitEval.remainingMs;
+        progress(true);
+        maybeHeartbeat();
+        if (waitEval.stalled) {
+          const missingEvidence = windowStreaming
+            ? "waiting for streaming completion"
+            : windowAwaitingInitial
+              ? "waiting for initial conversation content"
+              : windowUnrenderedHidden
+                ? "waiting for virtualized content to render in hidden tab"
                 : windowAwaitingAsset
                   ? "waiting for accessible visual assets"
                   : windowBusy
                     ? "waiting for busy indicator to clear"
                     : "waiting for DOM stabilization";
-            diagnoseReadinessStall(
-              "downward-traversal",
-              missingEvidence,
-              waitEval.stallElapsedMs,
-            );
-            throw new CaptureStop(
-              windowStreaming ? "stream-timeout" : "loading-timeout",
-            );
-          }
+          diagnoseReadinessStall(
+            "downward-traversal",
+            missingEvidence,
+            waitEval.stallElapsedMs,
+          );
+          throw new CaptureStop(
+            windowStreaming ? "stream-timeout" : "loading-timeout",
+          );
         }
+        stage = "wait-for-page";
         await pause(
           Math.max(0, Math.min(limits.sampleMs, deadline - now, remainingMs)),
           signal,
@@ -3516,6 +3716,7 @@ export async function captureDynamicChatGPT(
         continue;
       }
 
+      stage = "scroll-traversal";
       if (skipExtraction && topEdgeReached && initialWindowConfirmed) {
         await flushPersistedBlocks();
       }
@@ -3539,10 +3740,12 @@ export async function captureDynamicChatGPT(
               initialConfirmationObservations++;
             }
             if (incremental) {
+              stage = "validate-terminal-window";
               const probeWindow = () =>
                 observeChatGPT(source, signal, () => undefined, undefined, {
                   startMessageIndex: 0,
                   maxMessages: 1,
+                  maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
                 });
               const checkSeal = () => {
                 if (signal?.aborted) throw new CaptureStop("cancelled");
@@ -3599,6 +3802,7 @@ export async function captureDynamicChatGPT(
                   invalidTerminalWindow();
                 batchCount++;
                 const checkRevision = sourceRevision;
+                stage = "extract-terminal-window";
                 const result = captureChatGPTDocument(source, signal, {
                   assets: new AssetCollector(),
                   acknowledgedIds,
@@ -3613,6 +3817,7 @@ export async function captureDynamicChatGPT(
                       : {}),
                   },
                 });
+                stage = "validate-terminal-window";
                 if (
                   result.visibleMessageIds?.join("\0") !== ids.join("\0") ||
                   result.diagnostics.some(({ code }) =>
@@ -3739,6 +3944,7 @@ export async function captureDynamicChatGPT(
         }
         if (moved) {
           scrollPending = true;
+          if (source.visibilityState === "hidden") movedWhileHidden = true;
           consecutiveNoProgress = 0;
         } else {
           noProgressCount++;
@@ -3753,19 +3959,26 @@ export async function captureDynamicChatGPT(
         }
         movedAt = performance.now();
       }
+      stage = "wait-for-page";
       await pause(
         Math.max(0, Math.min(limits.sampleMs, deadline - performance.now())),
         signal,
       );
     }
   } catch (error) {
-    reason = !sameSource()
-      ? "source-lost"
-      : signal?.aborted
-        ? "cancelled"
-        : error instanceof CaptureStop
-          ? error.reason
-          : "capture-failed";
+    if (!sameSource()) reason = "source-lost";
+    else if (signal?.aborted) reason = "cancelled";
+    else {
+      const stop = asCaptureStop(error);
+      reason = stop?.reason ?? "capture-failed";
+      if (reason === "capture-failed") {
+        failure = stop?.failure ?? {
+          code: "capture-failed-unexpected-exception",
+          stage,
+          exceptionType: exceptionType(error),
+        };
+      }
+    }
   } finally {
     observer?.disconnect();
     scrollEvents?.removeEventListener("scroll", scrolled);
@@ -3818,7 +4031,14 @@ export async function captureDynamicChatGPT(
       "restoration",
       "Original scroll or expanded details could not be restored.",
     );
-  if (reason !== "unproven-edge")
+  if (failure) {
+    const exception =
+      "exceptionType" in failure ? `, ${failure.exceptionType}` : "";
+    warn(
+      failure.code,
+      `Dynamic capture stopped before coverage could be established (${failure.code}, stage ${failure.stage}${exception}).`,
+    );
+  } else if (reason !== "unproven-edge")
     warn(
       reason,
       "Dynamic capture stopped before coverage could be established.",
@@ -3898,6 +4118,7 @@ export async function captureDynamicChatGPT(
   const diagTraceSummary = summarizeDiagnosticsForTrace(resolvedDiagnostics);
   const trace: CaptureTrace | undefined = tracer?.finalize({
     stopReason: reason,
+    ...(failure ? { failure } : {}),
     coverage,
     topEdgeReached,
     bottomEdgeReached,
@@ -3920,6 +4141,7 @@ export async function captureDynamicChatGPT(
     coverage,
     reason,
     diagnostics: resolvedDiagnostics,
+    failure,
     restoration,
     duplicateObservations,
     observedCount: ordered.length,

@@ -338,6 +338,7 @@ export class NativeDocumentStore {
       throw new StorageError(
         "invalid-chunk",
         "Supplied chunk digest does not match chunk payload.",
+        "storage-invariants capture:chunk chunk-digest-mismatch",
       );
     }
 

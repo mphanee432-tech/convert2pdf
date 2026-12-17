@@ -2,8 +2,11 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import oracle from "../../experiments/poc-04-07/oracle.json";
 import {
+  PROVISIONAL_VALIDATION_LIMITS,
   UDM_SCHEMA_VERSION,
+  UdmBudgetError,
   createDocumentReader,
+  enforceUdmBudget,
   parseDocumentChunk,
   parseDocumentSnapshot,
 } from "../../src/document";
@@ -662,4 +665,20 @@ test("enforces bounded recursion depth and provisional per-call validation budge
   expect(() => parseDocumentSnapshot(base, { maxNodesPerCall: 50 })).toThrow(
     /provisional node validation limit/u,
   );
+
+  // ADR 081: production node budget is 2,000,000 while maxDepth (64) and maxCharsPerCall (2,000,000) remain unchanged.
+  expect(PROVISIONAL_VALIDATION_LIMITS).toEqual({
+    maxDepth: 64,
+    maxNodesPerCall: 2_000_000,
+    maxCharsPerCall: 2_000_000,
+  });
+  expect(() => enforceUdmBudget(new Array(1_999_999).fill(0))).not.toThrow();
+  let overNodeErr: unknown;
+  try {
+    enforceUdmBudget(new Array(2_000_000).fill(0));
+  } catch (err) {
+    overNodeErr = err;
+  }
+  expect(overNodeErr).toBeInstanceOf(UdmBudgetError);
+  expect((overNodeErr as UdmBudgetError).code).toBe("budget-nodes");
 });

@@ -14,7 +14,7 @@ import type {
 // Provisional per-call validation bounds (not permanent production document capacity limits).
 export const PROVISIONAL_VALIDATION_LIMITS = {
   maxDepth: 64,
-  maxNodesPerCall: 100_000,
+  maxNodesPerCall: 2_000_000,
   maxCharsPerCall: 2_000_000,
 } as const;
 
@@ -478,7 +478,20 @@ export const documentSnapshotSchema: z.ZodType<DocumentSnapshot> = z
     }
   });
 
-function enforceBudget(value: unknown, budget?: ValidationBudget) {
+export type UdmBudgetViolationCode =
+  "budget-depth" | "budget-nodes" | "budget-chars";
+
+export class UdmBudgetError extends Error {
+  readonly code: UdmBudgetViolationCode;
+
+  constructor(code: UdmBudgetViolationCode, message: string) {
+    super(message);
+    this.name = "UdmBudgetError";
+    this.code = code;
+  }
+}
+
+export function enforceUdmBudget(value: unknown, budget?: ValidationBudget) {
   const maxDepth = budget?.maxDepth ?? PROVISIONAL_VALIDATION_LIMITS.maxDepth;
   const maxNodes =
     budget?.maxNodesPerCall ?? PROVISIONAL_VALIDATION_LIMITS.maxNodesPerCall;
@@ -489,15 +502,22 @@ function enforceBudget(value: unknown, budget?: ValidationBudget) {
 
   function visit(item: unknown, depth: number) {
     if (depth > maxDepth) {
-      throw new Error("UDM payload exceeds maximum recursion depth.");
+      throw new UdmBudgetError(
+        "budget-depth",
+        "UDM payload exceeds maximum recursion depth.",
+      );
     }
     if (++nodes > maxNodes) {
-      throw new Error("UDM payload exceeds provisional node validation limit.");
+      throw new UdmBudgetError(
+        "budget-nodes",
+        "UDM payload exceeds provisional node validation limit.",
+      );
     }
     if (typeof item === "string") {
       chars += item.length;
       if (chars > maxChars) {
-        throw new Error(
+        throw new UdmBudgetError(
+          "budget-chars",
           "UDM payload exceeds provisional character validation limit.",
         );
       }
@@ -514,6 +534,10 @@ function enforceBudget(value: unknown, budget?: ValidationBudget) {
   }
 
   visit(value, 0);
+}
+
+function enforceBudget(value: unknown, budget?: ValidationBudget) {
+  enforceUdmBudget(value, budget);
 }
 
 export function parseDocumentSnapshot(

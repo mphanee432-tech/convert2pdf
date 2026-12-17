@@ -674,16 +674,40 @@ test("M2-08D3: supports ChatGPT Project conversation routes, rejects invalid/lan
     ids: ["p-u1", "p-a1"],
   });
 
-  // 2. Project landing pages and malformed paths are rejected as non-conversation.
-  for (const invalidPath of [
+  // 2. /uc/<id> and unfamiliar ChatGPT paths WITH valid conversation turns are accepted (ADR 079 Option B).
+  for (const validPath of [
+    "/uc/67f12345-abcd-4321-9876-abcdef123456",
+    "/g/bad.slug/c/conv-1",
+    "/workspace/thread-42",
+  ]) {
+    await page.goto(`${origin}${validPath}`);
+    const detected = await page.evaluate(async () => {
+      const stat = await import("https://chatgpt.com/bundle/static.js");
+      const obs = stat.observeChatGPT(document);
+      return {
+        detection: obs.detection,
+        roles: obs.messages.map((m) => m.role),
+        ids: obs.messages.map((m) => m.sourceId),
+      };
+    });
+    expect(detected).toEqual({
+      detection: "conversation",
+      roles: ["user", "assistant"],
+      ids: ["p-u1", "p-a1"],
+    });
+  }
+
+  // 2b. Project landing pages WITHOUT conversation turns are rejected as non-conversation.
+  for (const landingPath of [
     "/g/g-p-67ab12cd-my_project",
     "/g/g-p-67ab12cd-my_project/project",
-    "/g/g-p-67ab12cd-my_project/c/",
-    "/g/g-p-67ab12cd-my_project/c/conv-1/extra",
-    "/g/bad.slug/c/conv-1",
-    "/g/a/g/b/c/conv-1",
   ]) {
-    await page.goto(`${origin}${invalidPath}`);
+    await page.goto(`${origin}${landingPath}`);
+    await page.evaluate(() => {
+      const main = document.querySelector("main");
+      if (main)
+        main.innerHTML = "<h1>Project Overview</h1><p>No active chat.</p>";
+    });
     const det = await page.evaluate(async () => {
       const stat = await import("https://chatgpt.com/bundle/static.js");
       return stat.observeChatGPT(document).detection;
@@ -4161,4 +4185,166 @@ test("M4-01E (E-AC-05–12): excludes confirmed h4[data-final-response] interfac
     return observeChatGPT(document).diagnostics.map((d) => d.code);
   });
   expect(dupRes).toContain("duplicate-identity");
+});
+
+test("ADR 083: single-message DOM-node fallback covers legacy, virtualized, and transcript layouts while preserving 200,000 cap, unbatched 20,000 cap, and turn-discovery 20,000 cap", async ({
+  page,
+}) => {
+  await mountFixture(page, "");
+
+  const outcome = await page.evaluate(async () => {
+    const dyn = await import("https://chatgpt.com/bundle/dynamic.js");
+    const { observeChatGPT } =
+      await import("https://chatgpt.com/bundle/static.js");
+
+    const tokens12k = Array.from(
+      { length: 12_000 },
+      (_, i) =>
+        `<span class="tok">${i === 0 ? "HEAD_TOK" : i === 11_999 ? "TAIL_TOK" : "x"}</span>`,
+    ).join("");
+    const codeHtml = `<pre><code class="language-python">${tokens12k}</code></pre>`;
+
+    const layouts = [
+      {
+        name: "legacy",
+        html: `<main>
+          <article data-testid="conversation-turn-1">
+            <div data-message-author-role="user" data-message-id="n83-leg-u1"><p>Explain dense code</p></div>
+          </article>
+          <article data-testid="conversation-turn-2">
+            <div data-message-author-role="assistant" data-message-id="n83-leg-a1">${codeHtml}</div>
+          </article>
+        </main>`,
+      },
+      {
+        name: "virtualized",
+        html: `<main>
+          <div data-virtualized-turn="" data-turn-key="n83-vt-1" data-talvt-turn-state="idle">
+            <div data-accepted-prompt-id="n83-vt-u1">
+              <div data-user-message-bubble="" data-user-message-has-prompt="true">
+                <div data-thread-reading-passage=""><p>Explain dense code</p></div>
+              </div>
+            </div>
+            <div data-final-response="">
+              <div data-response-body="">
+                <div data-dil-response="" data-dil-message-id="n83-vt-a1">${codeHtml}</div>
+              </div>
+            </div>
+          </div>
+        </main>`,
+      },
+      {
+        name: "transcript",
+        html: `<main>
+          <ol data-conversation-transcript="">
+            <li id="n83-tr-u1" data-message-role="user">
+              <div data-user-message-bubble=""><div data-user-message-copy=""><p>Explain dense code</p></div></div>
+            </li>
+            <li id="n83-tr-a1" data-message-role="assistant" data-message-complete="">
+              <div data-assistant-markdown-root=""><div data-assistant-markdown="">${codeHtml}</div></div>
+            </li>
+          </ol>
+        </main>`,
+      },
+    ];
+
+    const layoutResults = {};
+    for (const layout of layouts) {
+      document.body.innerHTML = layout.html;
+      const unbatched = observeChatGPT(document);
+      const persistedBlocks = [];
+      const incrementalOk = await dyn.captureDynamicChatGPT(document, {
+        allowDetailsExpansion: false,
+        limits: { sampleMs: 20, waitMs: 500, timeMs: 10_000, steps: 10 },
+        async onPersistBlock(entry) {
+          persistedBlocks.push(entry.block);
+        },
+      });
+      const codeBlock = persistedBlocks
+        .flatMap((b) => b.children ?? [])
+        .find((b) => b.type === "code");
+      layoutResults[layout.name] = {
+        unbatchedDiag: unbatched.diagnostics.at(-1)?.message ?? "",
+        unbatchedMessages: unbatched.messages.length,
+        okReason: incrementalOk.reason,
+        okPersistedCount: incrementalOk.persistedCount,
+        codeHasHead: codeBlock?.value?.startsWith("HEAD_TOK") ?? false,
+        codeHasTail: codeBlock?.value?.endsWith("TAIL_TOK") ?? false,
+      };
+    }
+
+    // Turn discovery with >20,000 sibling nodes outside turns still rejects at 20,000.
+    document.body.innerHTML = `<main>
+      ${"<span></span>".repeat(20_500)}
+      <article data-testid="conversation-turn-1">
+        <div data-message-author-role="user" data-message-id="n83-td-1"><p>After bloat</p></div>
+      </article>
+    </main>`;
+    const turnDiscoveryFail = await dyn.captureDynamicChatGPT(document, {
+      allowDetailsExpansion: false,
+      limits: { sampleMs: 20, waitMs: 500, timeMs: 5_000, steps: 10 },
+      async onPersistBlock() {},
+    });
+
+    // Single message exceeding 200,000 DOM nodes (~210,000 nodes) still rejects cleanly at 200,000.
+    const tokens105k = '<span class="tok">x</span>'.repeat(105_000);
+    document.body.innerHTML = `<main>
+      <div data-virtualized-turn="" data-turn-key="n83-over-1" data-talvt-turn-state="idle">
+        <div data-final-response="">
+          <div data-response-body="">
+            <div data-dil-response="" data-dil-message-id="n83-over-a1">
+              <pre><code class="language-python">${tokens105k}</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>`;
+    const overCeiling = await dyn.captureDynamicChatGPT(document, {
+      allowDetailsExpansion: false,
+      limits: { sampleMs: 20, waitMs: 500, timeMs: 10_000, steps: 10 },
+      async onPersistBlock() {},
+    });
+
+    return {
+      layoutResults,
+      turnDiscoveryReason: turnDiscoveryFail.reason,
+      turnDiscoveryDiag:
+        turnDiscoveryFail.diagnostics.find((d) => d.code === "static-limit")
+          ?.message ?? "",
+      overReason: overCeiling.reason,
+      overDiag:
+        overCeiling.diagnostics.find((d) => d.code === "static-limit")
+          ?.message ?? "",
+    };
+  });
+
+  // Legacy <article> walks turn subtree in turn-inspection; virtualized and transcript fail in message-read.
+  expect(outcome.layoutResults.legacy.unbatchedMessages).toBe(0);
+  expect(outcome.layoutResults.legacy.unbatchedDiag).toMatch(
+    /Static observation exceeded nodes limit \(20001 > 20000\) during turn-inspection\./u,
+  );
+  expect(outcome.layoutResults.virtualized.unbatchedMessages).toBe(0);
+  expect(outcome.layoutResults.virtualized.unbatchedDiag).toMatch(
+    /Static observation exceeded nodes limit \(20001 > 20000\) during message-read\./u,
+  );
+  expect(outcome.layoutResults.transcript.unbatchedMessages).toBe(0);
+  expect(outcome.layoutResults.transcript.unbatchedDiag).toMatch(
+    /Static observation exceeded nodes limit \(20001 > 20000\) during message-read\./u,
+  );
+
+  for (const name of ["legacy", "virtualized", "transcript"]) {
+    expect(outcome.layoutResults[name].okReason).toBe("unproven-edge");
+    expect(outcome.layoutResults[name].okPersistedCount).toBe(2);
+    expect(outcome.layoutResults[name].codeHasHead).toBe(true);
+    expect(outcome.layoutResults[name].codeHasTail).toBe(true);
+  }
+
+  expect(outcome.turnDiscoveryReason).toBe("data-limit");
+  expect(outcome.turnDiscoveryDiag).toMatch(
+    /Static observation exceeded nodes limit \(20001 > 20000\) during turn-discovery\./u,
+  );
+  expect(outcome.overReason).toBe("data-limit");
+  expect(outcome.overDiag).toMatch(
+    /Static observation exceeded nodes limit \(200001 > 200000\) during message-read\./u,
+  );
 });

@@ -296,6 +296,182 @@ export function isAllowedMessageSender(
   return ALLOWED_ROLES[type].has(role);
 }
 
+const ALLOWED_SCHEMA_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  "type",
+  "sessionId",
+  "jobId",
+  "documentId",
+  "targetTabId",
+  "scope",
+  "sourceUrl",
+  "adapter",
+  "selectedMessageIndices",
+  "clear",
+  "traceJson",
+  "sequence",
+  "chunk",
+  "assets",
+  "chunkDigest",
+  "partIndex",
+  "totalParts",
+  "totalBytes",
+  "sha256",
+  "base64",
+  "ref",
+  "assetId",
+  "blockIndex",
+  "stage",
+  "duplicate",
+  "progress",
+  "phase",
+  "capturedUnits",
+  "chunksValidated",
+  "chunksPersisted",
+  "estimatedTotal",
+  "elapsedMs",
+  "coverage",
+  "traversalPhase",
+  "tabHidden",
+  "reason",
+  "finalSequence",
+  "header",
+  "diagnostics",
+  "restoration",
+  "code",
+  "message",
+  "exportJobId",
+  "format",
+  "allowIncomplete",
+  "state",
+  "captureCoverage",
+  "fileSavedVerified",
+  "diagnosticCodes",
+  "chunkIndex",
+  "blocks",
+  "id",
+  "role",
+  "provenance",
+  "sourceId",
+  "sourceOrder",
+  "sourceTimestamp",
+  "children",
+  "level",
+  "ordered",
+  "start",
+  "items",
+  "value",
+  "language",
+  "rows",
+  "caption",
+  "rowSpan",
+  "colSpan",
+  "isHeader",
+  "alt",
+  "width",
+  "height",
+  "mime",
+  "bytes",
+  "provenanceNote",
+  "href",
+  "label",
+  "marks",
+  "math",
+  "displayMode",
+  "originalLatex",
+  "originalMathml",
+  "derivedMathml",
+  "fallbackAssetId",
+  "diagnostic",
+  "inertText",
+  "widgetKind",
+  "snapshotAssetId",
+  "dataAssetId",
+  "schemaVersion",
+  "metadata",
+  "title",
+  "capturedAt",
+  "lang",
+  "dir",
+  "source",
+  "adapterId",
+  "safeUrl",
+  "stopReason",
+  "severity",
+  "styles",
+  "status",
+]);
+
+const ALLOWED_VALIDATION_ISSUE_CODES: ReadonlySet<string> = new Set([
+  "invalid_type",
+  "too_small",
+  "too_big",
+  "invalid_format",
+  "invalid_value",
+  "unrecognized_keys",
+  "invalid_union",
+  "custom",
+  "not_multiple_of",
+  "invalid_key",
+  "invalid_element",
+]);
+
+export type ValidationFailureStage =
+  "initial-parse" | "chunk-reassembly" | "storage-invariants";
+
+export type ValidationFailureKind =
+  | "json-decode"
+  | "schema-validation"
+  | "budget-depth"
+  | "budget-nodes"
+  | "budget-chars"
+  | "chunk-digest-mismatch";
+
+/**
+ * Produces a strictly privacy-safe, bounded validation diagnostic string using
+ * allowlisted message types, allowlisted schema property names + numeric indices,
+ * and allowlisted Zod issue codes. Never echoes raw payloads or field values.
+ */
+export function summarizeValidationFailure(input: {
+  stage: ValidationFailureStage;
+  rawMessageType?: unknown;
+  kind: ValidationFailureKind;
+  issues?: readonly { path: readonly PropertyKey[]; code: string }[];
+}): string {
+  const msgType =
+    typeof input.rawMessageType === "string" &&
+    Object.prototype.hasOwnProperty.call(ALLOWED_ROLES, input.rawMessageType)
+      ? input.rawMessageType
+      : "unknown";
+  if (input.kind !== "schema-validation") {
+    return `${input.stage} ${msgType} ${input.kind}`;
+  }
+  const first = input.issues?.[0];
+  const issueCode =
+    first && ALLOWED_VALIDATION_ISSUE_CODES.has(first.code)
+      ? first.code
+      : "invalid";
+  const rawPath = first?.path ?? [];
+  const safeSegments: string[] = [];
+  for (let i = 0; i < Math.min(rawPath.length, 12); i++) {
+    const seg = rawPath[i];
+    if (typeof seg === "number" && Number.isInteger(seg) && seg >= 0) {
+      safeSegments.push(String(seg));
+    } else if (
+      typeof seg === "string" &&
+      ALLOWED_SCHEMA_PATH_SEGMENTS.has(seg)
+    ) {
+      safeSegments.push(seg);
+    } else {
+      safeSegments.push("<unknown>");
+    }
+  }
+  const pathStr = safeSegments.length > 0 ? safeSegments.join(".") : "root";
+  const full = `${input.stage} ${msgType} ${pathStr} (${issueCode})`;
+  return full.length <= 100
+    ? full
+    : `${input.stage} ${msgType} ${pathStr.slice(0, Math.max(8, 100 - input.stage.length - msgType.length - issueCode.length - 8))}... (${issueCode})`;
+}
+
 export type SequenceClassification =
   | "in-order"
   | "idempotent-retry"

@@ -36,6 +36,9 @@ test.beforeAll(async () => {
       },
       rollupOptions: {
         input: {
+          assets: fileURLToPath(
+            new URL("../../src/adapters/chatgpt/assets.ts", import.meta.url),
+          ),
           semantic: fileURLToPath(
             new URL("../../src/adapters/chatgpt/semantic.ts", import.meta.url),
           ),
@@ -752,4 +755,112 @@ test("IMG-12B (B-R04/B-R05/B-R06/B-R11/B-R12/B-R16): cancels stalled image body 
   expect(result.freshAssetBytes).toBe(validPng.byteLength);
   expect(result.freshDiagCodes).toContain("asset-inaccessible");
   expect(result.freshDiagCodes).toContain("asset-cross-origin-inaccessible");
+});
+
+for (const code of [
+  "capture-failed-ack-visual",
+  "capture-failed-missing-asset-blob",
+]) {
+  test(`propagates ${code} from block asset validation to the trace`, async ({
+    page,
+  }) => {
+    await mountFixture(
+      page,
+      `<article data-testid="conversation-turn-1">
+        <div data-message-author-role="assistant" data-message-id="private-fixture-id">
+          <p>Private fixture text.</p>
+          <img src="/media/same-origin.png" alt="Example image">
+        </div>
+      </article>`,
+    );
+    const result = await page.evaluate(async (code) => {
+      const { AssetCollector } =
+        await import("https://chatgpt.com/bundle/assets.js");
+      const { captureDynamicChatGPT } =
+        await import("https://chatgpt.com/bundle/dynamic.js");
+      if (code === "capture-failed-ack-visual") {
+        const resolvePending = AssetCollector.prototype.resolvePending;
+        AssetCollector.prototype.resolvePending = async function (options) {
+          const resolved = await resolvePending.call(this, options);
+          for (const id of resolved.idMap.keys()) {
+            resolved.idMap.set(id, "ack-visual:private-fixture-marker");
+          }
+          return resolved;
+        };
+      } else {
+        AssetCollector.prototype.getBlob = () => undefined;
+      }
+      let persistenceCalls = 0;
+      const { reason, coverage, diagnostics, trace } =
+        await captureDynamicChatGPT(document, {
+          trace: true,
+          collectAssets: true,
+          limits: { sampleMs: 30, timeMs: 5_000 },
+          async onPersistBlock() {
+            persistenceCalls++;
+          },
+        });
+      return { reason, coverage, diagnostics, trace, persistenceCalls };
+    }, code);
+
+    const stage = "validate-block-assets";
+    expect(result).toMatchObject({
+      reason: "capture-failed",
+      coverage: "incomplete",
+      persistenceCalls: 0,
+      diagnostics: expect.arrayContaining([
+        expect.objectContaining({
+          code,
+          message: expect.stringContaining(stage),
+        }),
+      ]),
+      trace: {
+        summary: {
+          stopReason: "capture-failed",
+          failure: { code, stage },
+          diagnosticCodeCounts: { [code]: 1 },
+          cleanupCompleted: true,
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(
+      /private-fixture|Private fixture text|same-origin\.png|https:\/\//u,
+    );
+  });
+}
+
+test("labels a rejected persistence operation without inspecting the thrown value", async ({
+  page,
+}) => {
+  await mountFixture(
+    page,
+    `<article data-testid="conversation-turn-1">
+      <div data-message-author-role="user" data-message-id="private-fixture-id">
+        <p>Private fixture text.</p>
+      </div>
+    </article>`,
+  );
+  const result = await page.evaluate(async () => {
+    const { captureDynamicChatGPT } =
+      await import("https://chatgpt.com/bundle/dynamic.js");
+    const { diagnostics, trace } = await captureDynamicChatGPT(document, {
+      trace: { maxHeadEvents: 0, maxTailEvents: 0 },
+      limits: { sampleMs: 30, timeMs: 5_000 },
+      async onPersistBlock() {
+        throw { name: "TypeError", message: "private-fixture-message" };
+      },
+    });
+    return { diagnostics, trace };
+  });
+
+  expect(result.trace.summary).toMatchObject({
+    failure: {
+      code: "capture-failed-unexpected-exception",
+      stage: "persist-block",
+      exceptionType: "unknown",
+    },
+    stopReason: "capture-failed",
+    cleanupCompleted: true,
+  });
+  expect(JSON.stringify(result)).not.toContain("private-fixture-message");
 });
