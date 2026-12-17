@@ -43,6 +43,7 @@ export type ExtractionBatch = {
   maxMessages: number;
   maxCharacters?: number;
   maxNodes?: number;
+  maxTurns?: number;
 };
 
 export type ObservationWalkBudget = {
@@ -80,6 +81,13 @@ export const MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS = 2_000_000;
 // turn-discovery remain capped at MAX_OBSERVATION_NODES (20_000).
 export const MAX_SINGLE_MESSAGE_OBSERVATION_NODES = 200_000;
 
+// Mounted conversation turn limits (ADR 085):
+// - Unbatched static capture retains MAX_STATIC_TURNS (150).
+// - Incremental batched capture supports up to MAX_INCREMENTAL_MOUNTED_TURNS (2_000)
+//   mounted turns, aligned with dynamic.ts incremental message budget.
+export const MAX_STATIC_TURNS = 150;
+export const MAX_INCREMENTAL_MOUNTED_TURNS = 2_000;
+
 export function isWithinCaptureCharacterLimit(characters: number): boolean {
   return characters <= MAX_CAPTURE_CHARACTERS;
 }
@@ -110,6 +118,18 @@ export function resolveEffectiveObservationNodeLimit(
     return Math.min(batch.maxNodes, MAX_SINGLE_MESSAGE_OBSERVATION_NODES);
   }
   return MAX_OBSERVATION_NODES;
+}
+
+export function resolveEffectiveTurnLimit(batch?: ExtractionBatch): number {
+  if (
+    batch &&
+    typeof batch.maxTurns === "number" &&
+    Number.isInteger(batch.maxTurns) &&
+    batch.maxTurns >= MAX_STATIC_TURNS
+  ) {
+    return Math.min(batch.maxTurns, MAX_INCREMENTAL_MOUNTED_TURNS);
+  }
+  return MAX_STATIC_TURNS;
 }
 
 // Kept self-contained so the same code can run in the source document's isolated world.
@@ -290,6 +310,14 @@ export function observeChatGPT(
   let nodes = 0;
   const effectiveMaxCharacters = resolveEffectiveCaptureCharacterLimit(batch);
   const effectiveMessageReadNodes = resolveEffectiveObservationNodeLimit(batch);
+  const effectiveMaxTurns = resolveEffectiveTurnLimit(batch);
+  const effectiveTurnInspectionNodes =
+    effectiveMaxTurns > MAX_STATIC_TURNS
+      ? Math.max(
+          effectiveMessageReadNodes,
+          MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+        )
+      : effectiveMessageReadNodes;
   let characters = 0;
   function count(value: string | null) {
     characters += value?.length ?? 0;
@@ -345,9 +373,11 @@ export function observeChatGPT(
     for (let node = parent.firstChild; node; node = node.nextSibling) {
       signal?.throwIfAborted();
       const maxNodesForStage =
-        stage === "message-read" || stage === "turn-inspection"
+        stage === "message-read"
           ? effectiveMessageReadNodes
-          : MAX_OBSERVATION_NODES;
+          : stage === "turn-inspection"
+            ? effectiveTurnInspectionNodes
+            : MAX_OBSERVATION_NODES;
       if (recoveryBudget) recoveryBudget.visitNode();
       else if (++nodes > maxNodesForStage)
         throw new LimitExceededError("nodes", nodes, maxNodesForStage, stage);
@@ -412,8 +442,13 @@ export function observeChatGPT(
           Boolean(node.querySelector('[data-message-complete="false"]'))
         )
           streaming = true;
-        if (turns.length === 150)
-          throw new LimitExceededError("turns", 151, 150, stage);
+        if (turns.length === effectiveMaxTurns)
+          throw new LimitExceededError(
+            "turns",
+            turns.length + 1,
+            effectiveMaxTurns,
+            stage,
+          );
         turns.push(node);
         return false;
       }
@@ -641,7 +676,20 @@ export function observeChatGPT(
           if (!(node instanceof Element) || node.matches(controls))
             return false;
           if (node.matches(turnSelector)) nestedTurn = true;
-          if (node.matches(legacyRoleSelector)) roles.push(node);
+          if (node.matches(legacyRoleSelector)) {
+            roles.push(node);
+            // During incremental capture with >150 mounted turns, avoid walking
+            // inside every message body on every batch unless a nested turn or
+            // role marker exists inside (ADR 085). Preserve exact unbatched
+            // static turn-inspection behavior when effectiveMaxTurns <= 150.
+            if (
+              effectiveMaxTurns > MAX_STATIC_TURNS &&
+              !node.querySelector(turnSelector) &&
+              !node.querySelector(legacyRoleSelector)
+            ) {
+              return false;
+            }
+          }
           if (node.matches("time[datetime]")) timeElements.push(node);
           return true;
         });

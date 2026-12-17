@@ -2,11 +2,11 @@
  * M4-01N / M6-01: Virtualized CodeMirror 6 detection (Stage A) and verified
  * bounded nested-scroll recovery (Stage B).
  *
- * Resource bounds (within outer job deadline & cancellation signal):
- * - maxSteps: 200 nested scroll steps per code block
- * - maxWaitMs: 6,000 ms per code block (clamped by outer job deadline)
- * - maxChars: 120,000 chars per code block (matches static per-operation budget)
- * - maxLines: 10,000 lines per code block
+ * Resource bounds (within outer job deadline & cancellation signal, ADR 085):
+ * - maxSteps: 2,000 nested scroll steps per code block
+ * - maxWaitMs: 60,000 ms per code block (clamped by outer job deadline)
+ * - maxChars: 2,000,000 chars per code block (aligned with single-message capture budget)
+ * - maxLines: 50,000 lines per code block
  * - maxNoProgressSteps: 4 consecutive non-advancing nested scroll ticks
  * - maxOverlapRetries: 2 smaller-step retries on disjoint or ambiguous windows
  */
@@ -15,21 +15,22 @@ import {
   MAX_CAPTURE_CHARACTERS,
   MAX_OBSERVATION_DEPTH,
   MAX_OBSERVATION_NODES,
+  MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
   type ObservationWalkBudget,
 } from "./static";
 
 export const CODEMIRROR_RECOVERY_LIMITS = {
-  maxSteps: 200,
-  maxWaitMs: 6_000,
-  maxChars: 120_000,
-  maxLines: 10_000,
+  maxSteps: 2_000,
+  maxWaitMs: 60_000,
+  maxChars: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+  maxLines: 50_000,
   settleMs: 24,
   maxNoProgressSteps: 4,
   maxOverlapRetries: 2,
-  // Overlapping windows can reread lines many times. Bound that work separately
-  // from the output size and the size of any individual snapshot.
-  maxReadCharacters: 8 * MAX_CAPTURE_CHARACTERS,
-  maxNodeVisits: 8 * MAX_OBSERVATION_NODES,
+  // Overlapping windows reread ~25-33% of lines at 0.75 viewport steps. Bound
+  // cumulative work at 2x the single-message character ceiling and 1M node visits.
+  maxReadCharacters: 2 * MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
+  maxNodeVisits: 1_000_000,
 } as const;
 
 export type CodeMirrorSnapshotBudget = ObservationWalkBudget & {

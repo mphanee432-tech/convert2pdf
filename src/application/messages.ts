@@ -21,10 +21,13 @@ export const MESSAGE_BOUNDS = {
   maxEstimatedBytes: 512 * 1024,
 } as const;
 
-// Derived segmented chunk transfer bounds (ADR 076, mirroring ADR 044 90 KiB base64 segments
-// and aligned with UDM PROVISIONAL_VALIDATION_LIMITS.maxCharsPerCall = 2_000_000).
+// Derived segmented chunk transfer bounds (ADR 076 / ADR 085):
+// - Keeps per-segment IPC size at 90 KiB raw (120 KiB base64 <= 128 KiB cap) and
+//   MESSAGE_BOUNDS (512 KiB / 25,000 nodes / 64 depth) unchanged.
+// - 8 MiB ceiling accommodates 2,000,000-character 3-byte UTF-8 scripts (Telugu,
+//   Hindi, CJK ~5.2-6.1 MiB) plus UDM JSON structure and escaping overhead.
 export const CHUNK_SEGMENT_BYTES = 90 * 1024;
-export const MAX_SEGMENTED_CHUNK_BYTES = 2 * 1024 * 1024;
+export const MAX_SEGMENTED_CHUNK_BYTES = 8 * 1024 * 1024;
 export const MAX_CHUNK_PARTS = Math.ceil(
   MAX_SEGMENTED_CHUNK_BYTES / CHUNK_SEGMENT_BYTES,
 );

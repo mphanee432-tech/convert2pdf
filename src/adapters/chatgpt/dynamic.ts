@@ -23,14 +23,19 @@ import {
   type VisualOccurrenceDescriptor,
 } from "./semantic";
 import {
+  MAX_INCREMENTAL_MOUNTED_TURNS,
   MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
   MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+  MAX_STATIC_TURNS,
   observeChatGPT,
   type AmbiguousMessageDiagnostic,
 } from "./static";
 import { mathRoot } from "./math";
 import { AssetCollector, rewriteBlockAssetIds } from "./assets";
-import { recoverVirtualizedCodeMirror } from "./codemirror";
+import {
+  CODEMIRROR_RECOVERY_LIMITS,
+  recoverVirtualizedCodeMirror,
+} from "./codemirror";
 import {
   CaptureTraceRecorder,
   classifyScrollContainer,
@@ -1762,12 +1767,17 @@ export async function captureDynamicChatGPT(
 
       // Phase A (incremental): locate conversation beginning via lightweight discovery only
       // (no semantic extraction, asset resolution, or hash accumulation during upward scroll).
+      const incrementalMaxTurns = Math.max(
+        MAX_STATIC_TURNS,
+        Math.min(limits.messages, MAX_INCREMENTAL_MOUNTED_TURNS),
+      );
       maybeHeartbeat();
       if (incremental && !topEdgeReached) {
         const obs = observeChatGPT(source, signal, () => undefined, onRegion, {
           startMessageIndex: 0,
           maxMessages: 1,
           maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+          maxTurns: incrementalMaxTurns,
         });
         if (!sameSource()) throw new CaptureStop("source-lost");
         if (!host || !region) {
@@ -2014,6 +2024,7 @@ export async function captureDynamicChatGPT(
             startMessageIndex: 0,
             maxMessages: 1,
             maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+            maxTurns: incrementalMaxTurns,
           },
         );
         if (!sameSource()) throw new CaptureStop("source-lost");
@@ -2264,6 +2275,7 @@ export async function captureDynamicChatGPT(
                 batch: {
                   startMessageIndex: batchStart,
                   maxMessages: batchSize,
+                  maxTurns: incrementalMaxTurns,
                   ...(batchSize === 1
                     ? {
                         maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
@@ -2524,7 +2536,12 @@ export async function captureDynamicChatGPT(
               {
                 signal,
                 deadline,
-                maxChars: Math.min(120_000, limits.characters),
+                maxChars: Math.min(
+                  CODEMIRROR_RECOVERY_LIMITS.maxChars,
+                  incremental
+                    ? MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS
+                    : limits.characters,
+                ),
               },
             );
             if (!sameSource()) throw new CaptureStop("source-lost");
@@ -3789,6 +3806,7 @@ export async function captureDynamicChatGPT(
                   startMessageIndex: 0,
                   maxMessages: 1,
                   maxNodes: MAX_SINGLE_MESSAGE_OBSERVATION_NODES,
+                  maxTurns: incrementalMaxTurns,
                 });
               const checkSeal = () => {
                 if (signal?.aborted) throw new CaptureStop("cancelled");
@@ -3853,6 +3871,7 @@ export async function captureDynamicChatGPT(
                   batch: {
                     startMessageIndex: 0,
                     maxMessages: batchSize,
+                    maxTurns: incrementalMaxTurns,
                     ...(batchSize === 1
                       ? {
                           maxCharacters: MAX_SINGLE_MESSAGE_CAPTURE_CHARACTERS,
