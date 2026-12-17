@@ -114,26 +114,49 @@ type SessionVerificationResult =
 
 async function waitForPreviewImages(
   host: HTMLElement,
-  timeoutMs = 4_000,
+  timeoutMs?: number,
 ): Promise<{ failedCount: number }> {
   const imgs = [...host.querySelectorAll("img")];
   if (imgs.length === 0) return { failedCount: 0 };
-  const waitOne = (img: HTMLImageElement) =>
-    img.complete
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => {
-          const done = () => {
-            img.removeEventListener("load", done);
-            img.removeEventListener("error", done);
-            resolve();
-          };
-          img.addEventListener("load", done, { once: true });
-          img.addEventListener("error", done, { once: true });
-        });
-  await Promise.race([
-    Promise.all(imgs.map(waitOne)),
-    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-  ]);
+  // Scale bounded readiness timeout with image count (4 s base + 25 ms/image,
+  // capped at 30 s) so 500-1,000 local blob: images decode before printing (ADR 087).
+  const effectiveTimeoutMs =
+    timeoutMs ?? Math.min(30_000, Math.max(4_000, 4_000 + imgs.length * 25));
+  const waitOne = async (img: HTMLImageElement) => {
+    if (!img.complete) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          img.removeEventListener("load", done);
+          img.removeEventListener("error", done);
+          resolve();
+        };
+        img.addEventListener("load", done, { once: true });
+        img.addEventListener("error", done, { once: true });
+      });
+    }
+    if (
+      img.complete &&
+      img.naturalWidth > 0 &&
+      typeof img.decode === "function"
+    ) {
+      try {
+        await img.decode();
+      } catch {
+        // Ignore decode rejection here; naturalWidth/complete check below reports failures.
+      }
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(imgs.map(waitOne)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, effectiveTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
   let failedCount = 0;
   for (const img of imgs) {
     if (!img.complete || img.naturalWidth === 0) {

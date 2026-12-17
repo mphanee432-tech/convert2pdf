@@ -3,11 +3,16 @@ import type { AssetKind, AssetReference, Block } from "../../document";
 import { sha256HexFromBlob } from "../../infrastructure/storage/invariants";
 import { safeHttpUrl } from "../../poc-01/udm";
 
-// Provisional asset capture bounds (not permanent production capacity promises).
+// Bounded visual asset capture limits (ADR 087):
+// - 1,000 unique assets / 100 MiB aggregate support representative 1,000-page
+//   image-heavy and diagram-heavy conversations (e.g. ~589+ SVGs or mixed
+//   raster + SVG workloads) with SHA-256 deduplication and immediate blob release.
+// - Individual asset size (5 MiB), SVG node/depth/char caps, canvas/image
+//   dimension/pixel caps, and 10 s fetch timeout remain unchanged.
 export const ASSET_LIMITS = {
-  maxAssets: 64,
+  maxAssets: 1_000,
   maxAssetBytes: 5 * 1024 * 1024,
-  maxTotalBytes: 25 * 1024 * 1024,
+  maxTotalBytes: 100 * 1024 * 1024,
   maxSvgNodes: 2_048,
   maxSvgDepth: 32,
   maxSvgChars: 262_144,

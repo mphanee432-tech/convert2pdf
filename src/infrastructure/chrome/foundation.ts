@@ -21,7 +21,7 @@ import {
 import { safeHttpUrl } from "../../poc-01/udm";
 
 const MAX_ASSET_BYTES = 5 * 1024 * 1024;
-const MAX_TOTAL_ASSET_BYTES = 25 * 1024 * 1024;
+const MAX_TOTAL_ASSET_BYTES = 100 * 1024 * 1024;
 
 type PendingAssetTransfer = {
   sessionId: string;

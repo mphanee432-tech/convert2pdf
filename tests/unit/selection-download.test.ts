@@ -27,9 +27,10 @@ test("buildSafeMarkdownFilename rejects traversal, control chars, and Windows re
   expect(buildSafeMarkdownFilename("   ")).toBe("chatgpt-export.md");
 });
 
-test("ASSET_LIMITS enforces 5 MiB per asset and 25 MiB total asset bounds", () => {
+test("ASSET_LIMITS enforces 1,000 unique assets, 5 MiB per asset, and 100 MiB total asset bounds", () => {
+  expect(ASSET_LIMITS.maxAssets).toBe(1_000);
   expect(ASSET_LIMITS.maxAssetBytes).toBe(5 * 1024 * 1024);
-  expect(ASSET_LIMITS.maxTotalBytes).toBe(25 * 1024 * 1024);
+  expect(ASSET_LIMITS.maxTotalBytes).toBe(100 * 1024 * 1024);
 });
 
 test("verifyRasterMagicBytes validates PNG, JPEG, WebP, BMP, AVIF and rejects spoofed text", () => {

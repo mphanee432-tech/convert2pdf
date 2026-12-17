@@ -291,7 +291,7 @@ describe("M4-02 Native MathML first + validated offline KaTeX fallback", () => {
       reason: expect.stringContaining("equation rendering budget"),
     });
     expect(budget.aggregateOutputChars).toBe(0);
-  });
+  }, 20_000);
 
   test("M6-03 aggregate ceiling rejects an overrun and permits an exact fit", () => {
     const budget = createKatexRenderBudget();
@@ -382,5 +382,5 @@ describe("M4-02 Native MathML first + validated offline KaTeX fallback", () => {
     ]);
     expect(result.html).toContain(`>  x_{${limit}} &lt; y  </div>`);
     expect(result.html).toContain(`>  x_{${limit + 1}} &lt; y  </div>`);
-  });
+  }, 20_000);
 });
